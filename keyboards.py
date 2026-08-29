@@ -19,24 +19,10 @@ def back(data: str = "menu") -> InlineKeyboardButton:
     return btn("⬅️ Назад", data)
 
 
-# ---------- главное меню ----------
-
-def main_menu(team_id: int, show_teams: bool = False) -> InlineKeyboardMarkup:
-    auto = "🤖 Автопилот: вкл" if db.get_flag(team_id, "auto_enabled") else "🤖 Автопилот: выкл"
-    rows = [
-        [btn("📋 Расписания", "sched"), btn("👥 Команда", "list")],
-        [btn(auto, "auto")],
-        [btn("🧠 Чему я научился", "learn"), btn("❓ Как это работает", "howto")],
-    ]
-    if show_teams:
-        rows.append([btn("🏘 Команды", "teams")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def learned_menu() -> InlineKeyboardMarkup:
+def learned_menu(team_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("🗑 Забыть всё выученное", "learn:forget")],
-        [back()],
+        [back(f"tm:{team_id}")],
     ])
 
 
@@ -78,7 +64,7 @@ def roster(team_id: int) -> InlineKeyboardMarkup:
         mark = "" if p["active"] else "🚫 "
         rows.append([btn(f"{mark}{label(p)} · {skills_short(p['id'], team_id)}", f"pp:{p['id']}")])
     rows.append([btn("➕ Добавить человека", "add"), btn("🔄 Подтянуть имена", "sync")])
-    rows.append([back()])
+    rows.append([back(f"tm:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -151,7 +137,7 @@ def schedules_menu(team_id: int) -> InlineKeyboardMarkup:
             f"{_sched_mark(team_id, iso)}",
             f"sc:{iso}",
         )])
-    rows.append([back()])
+    rows.append([back(f"tm:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -220,7 +206,7 @@ def auto_menu(team_id: int) -> InlineKeyboardMarkup:
         [btn(f"📤 Публикация: {pub}", "a:pub")],
         [btn(f"🕐 Публиковать за {db.get_int(team_id, 'publish_hours')} ч.", "a:hours")],
         [btn(f"📢 Чат: {chat}", "a:chat")],
-        [back()],
+        [back(f"tm:{team_id}")],
     ])
 
 
@@ -261,9 +247,10 @@ def publish_prompt(iso: str) -> InlineKeyboardMarkup:
     ]])
 
 
-# ---------- команды (для суперадминов/кураторов с несколькими командами) ----------
+# ---------- команды ----------
 
 def teams_menu(teams: list, is_superadmin: bool) -> InlineKeyboardMarkup:
+    """Стартовый экран: список команд. Дальше всё — через карточку команды."""
     rows = []
     for t in teams:
         mark = "👤" if t["curator_tg_id"] else "—"
@@ -271,19 +258,24 @@ def teams_menu(teams: list, is_superadmin: bool) -> InlineKeyboardMarkup:
         rows.append([btn(f"{group} {t['name']} · куратор {mark}", f"tm:{t['id']}")])
     if is_superadmin:
         rows.append([btn("➕ Создать команду", "team_add")])
-    rows.append([back()])
+    rows.append([btn("❓ Как это работает", "howto")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def team_card(team_id: int, is_superadmin: bool) -> InlineKeyboardMarkup:
-    rows = [[btn("⚙️ Роли", f"tm:{team_id}:roles")]]
+    rows = [
+        [btn("📋 Расписания", "sched"), btn("👥 Люди", "list")],
+        [btn("🤖 Автопилот", "auto")],
+        [btn("🧠 Чему я научился", "learn")],
+    ]
     if is_superadmin:
+        rows.append([btn("⚙️ Роли", f"tm:{team_id}:roles")])
         rows.append([btn("👤 Назначить куратора", f"tm:{team_id}:curator")])
         rows.append([btn("🔗 Привязка группы", f"tm:{team_id}:group")])
         rows.append([btn("🗑 Удалить команду", f"tm:{team_id}:del")])
     else:
         rows.append([btn("🔗 Привязка группы", f"tm:{team_id}:group")])
-    rows.append([back("teams")])
+    rows.append([back("menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

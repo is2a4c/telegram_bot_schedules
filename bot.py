@@ -1,9 +1,9 @@
 """Телеграм-бот: сам составляет расписание служений, опрашивает людей, ищет замену.
 
-Мультикомандный: у каждой команды свой ростер, роли и настройки. Суперадмины
-(`config.ADMINS`) видят и настраивают всё; куратор — только свою команду.
-Куратор с одной командой работает так же, как раньше — она подставляется
-автоматически, без выбора.
+Мультикомандный: у каждой команды свой ростер, роли и настройки. Навигация —
+явная иерархия: список команд («menu») → карточка команды → внутри неё уже
+расписание/люди/автопилот этой команды. Суперадмины (`config.ADMINS`) видят
+и настраивают все команды; куратор — только свою (свои).
 """
 import asyncio
 import html
@@ -59,10 +59,10 @@ BOT_USERNAME = ""  # заполняется в main() — нужен для ди
 
 HEARTBEAT = Path(os.getenv("HEARTBEAT_FILE", "/opt/media_bot/heartbeat"))
 
-MENU_TEXT = (
+TEAMS_INTRO = (
     "<b>Медиа-расписание</b>\n\n"
-    "Тут собирается расписание служений. Настрой команду и автопилот — "
-    "дальше я сам соберу расписание, спрошу каждого и напомню молчунам."
+    "Выбери команду — внутри её карточки «📋 Расписания», «👥 Люди» и "
+    "«🤖 Автопилот» работают с ней."
 )
 
 HOWTO = (
@@ -145,44 +145,33 @@ def accessible_teams(user_id: int) -> list:
     return [t for t in db.all_teams() if t["curator_tg_id"] == user_id]
 
 
-async def resolve_team(event: Union[CallbackQuery, Message], state: FSMContext) -> Optional[int]:
-    """Разрешить team_id для текущего пользователя.
-
-    Куратор с одной командой получает её сразу, без всякого выбора — так
-    интерфейс не меняется для обычного случая «одна команда — один бот».
-    Суперадмину с несколькими командами показываем переключатель и
-    запоминаем выбор в FSM-контексте (он общий в пределах одного чата с
-    ботом, поэтому все экраны меню — Расписания/Команда/Автопилот — дальше
-    работают с выбранной командой)."""
-    user_id = event.from_user.id
+async def show_teams_screen(event: Union[CallbackQuery, Message], user_id: int):
+    """Список команд — точка входа. Дальше всё (расписание/люди/автопилот)
+    открывается только через карточку конкретной команды, никакого
+    неявного «текущего» выбора."""
     teams = accessible_teams(user_id)
-    if not teams:
-        if is_superadmin(user_id):
-            # свежая установка без единой команды — суперадмину нужно попасть
-            # в управление командами, чтобы создать первую
-            text = "<b>Команд пока нет</b>\nСоздай первую, чтобы начать."
-            markup = kb.teams_menu([], True)
-            if isinstance(event, CallbackQuery):
-                await event.message.edit_text(text, reply_markup=markup)
-                await event.answer()
-            else:
-                await event.answer(text, reply_markup=markup)
-        elif isinstance(event, CallbackQuery):
-            await event.answer()
-        return None
-    if len(teams) == 1:
-        return teams[0]["id"]
-    data = await state.get_data()
-    tid = data.get("team_id")
-    if tid and any(t["id"] == tid for t in teams):
-        return tid
-    text = "<b>Несколько команд — выбери, с какой работать</b>"
-    markup = kb.teams_menu(teams, is_superadmin(user_id))
+    su = is_superadmin(user_id)
+    text = "<b>Команд пока нет</b>\nСоздай первую, чтобы начать." if (not teams and su) else TEAMS_INTRO
+    markup = kb.teams_menu(teams, su)
     if isinstance(event, CallbackQuery):
         await event.message.edit_text(text, reply_markup=markup)
-        await event.answer()
     else:
         await event.answer(text, reply_markup=markup)
+
+
+async def require_team(event: Union[CallbackQuery, Message], state: FSMContext) -> Optional[int]:
+    """Команда должна быть выбрана заранее — тапом по ней в списке команд
+    (это записывается в FSM-контекст при открытии карточки команды, см. cb_team).
+    Если контекст потерян или доступ к этой команде пропал — просто
+    возвращаем к списку команд."""
+    data = await state.get_data()
+    team_id = data.get("team_id")
+    uid = event.from_user.id
+    if team_id is not None and can_manage(team_id, uid):
+        return team_id
+    await show_teams_screen(event, uid)
+    if isinstance(event, CallbackQuery):
+        await event.answer()
     return None
 
 
@@ -403,10 +392,7 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject 
     if row:
         db.update_identity(row["id"], u.first_name, u.username)
     if has_console_access(u.id):
-        team_id = await resolve_team(message, state)
-        if team_id is None:
-            return
-        await message.answer(MENU_TEXT, reply_markup=kb.main_menu(team_id, is_superadmin(u.id)))
+        await show_teams_screen(message, u.id)
         return
     if row:
         row = db.get_person(row["id"])
@@ -428,17 +414,16 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject 
 
 
 @dp.callback_query(F.data == "menu")
-async def cb_menu(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
-    if team_id is None:
+async def cb_menu(cb: CallbackQuery):
+    if not has_console_access(cb.from_user.id):
         return
-    await cb.message.edit_text(MENU_TEXT, reply_markup=kb.main_menu(team_id, is_superadmin(cb.from_user.id)))
+    await show_teams_screen(cb, cb.from_user.id)
     await cb.answer()
 
 
 @dp.callback_query(F.data == "howto")
-async def cb_howto(cb: CallbackQuery, state: FSMContext):
-    if await resolve_team(cb, state) is None:
+async def cb_howto(cb: CallbackQuery):
+    if not has_console_access(cb.from_user.id):
         return
     await cb.message.edit_text(
         HOWTO,
@@ -449,21 +434,21 @@ async def cb_howto(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "learn")
 async def cb_learn(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
-    await cb.message.edit_text(learned_text(team_id), reply_markup=kb.learned_menu())
+    await cb.message.edit_text(learned_text(team_id), reply_markup=kb.learned_menu(team_id))
     await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("learn:forget"))
 async def cb_forget(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     if cb.data.endswith(":yes"):
         db.clear_signals(team_id)
-        await cb.message.edit_text(learned_text(team_id), reply_markup=kb.learned_menu())
+        await cb.message.edit_text(learned_text(team_id), reply_markup=kb.learned_menu(team_id))
         await cb.answer("Забыл. Составляю с чистого листа.")
         return
     await cb.message.edit_text(
@@ -530,15 +515,15 @@ def learned_text(team_id: int) -> str:
 
 @dp.callback_query(F.data == "list")
 async def cb_list(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     if not db.all_people(team_id):
         await cb.message.edit_text(
-            "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🏘 Команды» "
-            "у суперадмина), либо добавь вручную кнопкой ниже.",
+            "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🔗 Привязка "
+            "группы» в карточке команды), либо добавь вручную кнопкой ниже.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [kb.btn("➕ Добавить человека", "add")], [kb.back()],
+                [kb.btn("➕ Добавить человека", "add")], [kb.back(f"tm:{team_id}")],
             ]),
         )
         await cb.answer()
@@ -604,7 +589,7 @@ async def cb_toggle_active(cb: CallbackQuery):
 
 @dp.callback_query(F.data == "sync")
 async def cb_sync(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     await cb.answer("Спрашиваю Telegram…")
@@ -633,7 +618,7 @@ class AddPerson(StatesGroup):
 
 @dp.callback_query(F.data == "add")
 async def cb_add(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     await state.set_state(AddPerson.waiting)
@@ -650,7 +635,7 @@ async def cb_add_cancel(cb: CallbackQuery, state: FSMContext):
     if team_id is not None:
         await state.update_data(team_id=team_id)
     else:
-        team_id = await resolve_team(cb, state)
+        team_id = await require_team(cb, state)
         if team_id is None:
             return
     await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(team_id))
@@ -766,7 +751,7 @@ async def cb_delete_person(cb: CallbackQuery):
 
 @dp.callback_query(F.data == "sched")
 async def cb_sched(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     await cb.message.edit_text(
@@ -810,7 +795,7 @@ async def show_card(cb: CallbackQuery, team_id: int, iso: str):
 
 @dp.callback_query(F.data.startswith("sc:"))
 async def cb_card(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     await show_card(cb, team_id, cb.data.split(":", 1)[1])
@@ -819,7 +804,7 @@ async def cb_card(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("mk:"))
 async def cb_make(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -831,7 +816,7 @@ async def cb_make(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("as:"))
 async def cb_ask_all(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -849,7 +834,7 @@ async def cb_ask_all(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("rm:"))
 async def cb_remind(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -866,7 +851,7 @@ async def cb_remind(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("pb:"))
 async def cb_publish(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -892,7 +877,7 @@ async def cb_publish(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("dl:"))
 async def cb_delete(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -909,7 +894,7 @@ async def cb_delete(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("ch:"))
 async def cb_change(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -924,7 +909,7 @@ async def cb_change(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("cs:"))
 async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     _, iso, role_key, slot = cb.data.split(":")
@@ -944,7 +929,7 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("cp:"))
 async def cb_change_person(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     _, iso, role_key, slot, pid = cb.data.split(":")
@@ -1001,7 +986,7 @@ def auto_text(team_id: int) -> str:
 
 @dp.callback_query(F.data == "auto")
 async def cb_auto(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
@@ -1010,7 +995,7 @@ async def cb_auto(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("a:"))
 async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
-    team_id = await resolve_team(cb, state)
+    team_id = await require_team(cb, state)
     if team_id is None:
         return
     parts = cb.data.split(":")
@@ -1199,18 +1184,6 @@ def team_text(team) -> str:
     )
 
 
-@dp.callback_query(F.data == "teams")
-async def cb_teams(cb: CallbackQuery):
-    if not is_superadmin(cb.from_user.id):
-        return
-    await cb.message.edit_text(
-        "<b>Команды</b>\nВыбери команду — дальше «Расписания», «Команда» и «Автопилот» "
-        "в главном меню будут работать с ней.",
-        reply_markup=kb.teams_menu(db.all_teams(), True),
-    )
-    await cb.answer()
-
-
 @dp.callback_query(F.data == "team_add")
 async def cb_team_add(cb: CallbackQuery, state: FSMContext):
     if not is_superadmin(cb.from_user.id):
@@ -1218,7 +1191,7 @@ async def cb_team_add(cb: CallbackQuery, state: FSMContext):
     await state.set_state(TeamForm.waiting_name)
     await cb.message.edit_text(
         "<b>Новая команда</b>\n\nКак назвать? Например «Молодёжное служение».",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.btn("Отмена", "teams")]]),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.btn("Отмена", "menu")]]),
     )
     await cb.answer()
 
@@ -1257,9 +1230,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         team = db.get_team(team_id)
         if not team:
             await cb.answer("Команда уже удалена", show_alert=True)
-            await cb.message.edit_text(
-                "<b>Команды</b>", reply_markup=kb.teams_menu(db.all_teams(), True)
-            )
+            await show_teams_screen(cb, cb.from_user.id)
             return
         await state.update_data(team_id=team_id)
         await cb.message.edit_text(
@@ -1368,9 +1339,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             return
         if confirmed:
             db.delete_team(team_id)
-            await cb.message.edit_text(
-                "<b>Команды</b>", reply_markup=kb.teams_menu(db.all_teams(), True)
-            )
+            await show_teams_screen(cb, cb.from_user.id)
             await cb.answer(f"«{team['name']}» удалена")
             return
         await cb.message.edit_text(
@@ -1489,14 +1458,11 @@ async def on_rename_input(message: Message, state: FSMContext):
 # ---------- служебные команды ----------
 
 @dp.message(Command("help"))
-async def cmd_help(message: Message, state: FSMContext):
+async def cmd_help(message: Message):
     if not has_console_access(message.from_user.id):
         await message.answer("Я напишу тебе, когда нужно будет послужить 🙂")
         return
-    team_id = await resolve_team(message, state)
-    if team_id is None:
-        return
-    await message.answer(HOWTO, reply_markup=kb.main_menu(team_id, is_superadmin(message.from_user.id)))
+    await message.answer(HOWTO, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back()]]))
 
 
 @dp.errors()
@@ -1515,13 +1481,10 @@ async def on_error(event: ErrorEvent):
 
 
 @dp.message(F.chat.type == "private")
-async def fallback(message: Message, state: FSMContext):
+async def fallback(message: Message):
     if not has_console_access(message.from_user.id):
         return
-    team_id = await resolve_team(message, state)
-    if team_id is None:
-        return
-    await message.answer(MENU_TEXT, reply_markup=kb.main_menu(team_id, is_superadmin(message.from_user.id)))
+    await show_teams_screen(message, message.from_user.id)
 
 
 async def main():
