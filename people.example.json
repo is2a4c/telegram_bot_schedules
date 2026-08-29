@@ -1,0 +1,10 @@
+[
+  {"name": "Данил",   "username": "DDD76WWW",     "roles": ["director", "camera?"]},
+  {"name": "Даниэль", "username": "lew48",        "roles": ["camera", "stream?"]},
+  {"name": "Данил",   "username": "bannov_danil", "roles": ["camera"]},
+  {"name": "Паша",    "username": "is2a4c",       "roles": ["sound", "stream?"]},
+  {"name": "Влад",    "username": "Vladislove48", "roles": ["stream", "sound?"]},
+  {"name": "Матвей",  "username": "bot4e",        "roles": ["words"]},
+  {"name": "Аня",     "username": "anya_media",   "roles": ["words", "camera?"]},
+  {"name": "Кирилл",  "username": "kirill_m",     "roles": ["camera", "director?"]}
+]

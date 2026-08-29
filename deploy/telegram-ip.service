@@ -1,0 +1,7 @@
+[Unit]
+Description=Проверка живого IP api.telegram.org
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/media_bot/deploy/telegram_ip.py

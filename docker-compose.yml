@@ -1,0 +1,11 @@
+services:
+  bot:
+    build: .
+    container_name: media-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_PATH: /data/media_bot.db
+      TZ: Europe/Moscow
+    volumes:
+      - ./data:/data

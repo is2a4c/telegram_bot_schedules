@@ -1,0 +1,24 @@
+[Unit]
+Description=Медиа-бот расписаний служений
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mediabot
+WorkingDirectory=/opt/media_bot
+EnvironmentFile=/opt/media_bot/.env
+Environment=TZ=Europe/Moscow
+ExecStart=/opt/media_bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+# бот пишет только в свою папку
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/media_bot
+
+[Install]
+WantedBy=multi-user.target

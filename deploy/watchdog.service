@@ -1,0 +1,6 @@
+[Unit]
+Description=Сторож связи медиа-бота с Telegram
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/media_bot/deploy/watchdog.py
