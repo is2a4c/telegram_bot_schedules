@@ -355,9 +355,12 @@ async def heartbeat_loop():
     Внешний сторож смотрит на возраст файла: если бот залип на оборванном
     соединении и не может ни принять, ни отправить, сервис перезапустят.
     """
+    global BOT_USERNAME
     while True:
         try:
-            await bot.get_me()
+            me = await bot.get_me()
+            if not BOT_USERNAME:
+                BOT_USERNAME = me.username
             HEARTBEAT.write_text(str(int(time.time())))
         except Exception as e:
             log.warning("сердцебиение не прошло: %s", e)
@@ -1082,6 +1085,7 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         return
 
     if what == "chat":
+        PENDING_GROUP_LINK[cb.from_user.id] = ("pub", team_id)
         rows = [[InlineKeyboardButton(
             text="➕ Добавить/сменить группу для публикации",
             url=group_link_url("pub", team_id),
@@ -1091,7 +1095,8 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         rows.append([kb.back("auto")])
         await cb.message.edit_text(
             "<b>Чат для публикации</b>\n\nЖми кнопку — Telegram сам предложит выбрать "
-            "или создать чат, и добавит меня туда.",
+            "или создать чат, и добавит меня туда. Если бот уже там — просто "
+            "повысь его до администратора (или добавь ещё раз через кнопку), я это увижу.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
         await cb.answer()
@@ -1103,9 +1108,37 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
 def group_link_url(kind: str, team_id: int) -> str:
     """Диплинк ?startgroup=... — тап открывает выбор чата и сам добавляет бота в него.
 
-    Telegram присылает боту в этот чат «/start <payload>» сразу после добавления,
-    это ловит cmd_start ниже и довязывает группу к команде."""
+    Telegram присылает боту в этот чат «/start <payload>» сразу после добавления —
+    это ловит cmd_start/handle_group_start. Но если бот в этой группе уже состоял
+    (с прошлой попытки), повторное «добавление» через диплинк ничего не шлёт —
+    поэтому есть и второй, независимый путь: PENDING_GROUP_LINK + my_chat_member
+    ниже, который срабатывает на любое изменение статуса бота в группе, включая
+    просто повышение до администратора."""
     return f"https://t.me/{BOT_USERNAME}?startgroup={kind}_{team_id}"
+
+
+# user_id суперадмина -> (kind, team_id), выставляется в момент показа кнопки
+# привязки, довязывается при первом же my_chat_member-событии от этого юзера
+PENDING_GROUP_LINK: dict = {}
+
+
+def _complete_group_link(kind: str, team_id: int, chat_id: int, chat_title: Optional[str]) -> str:
+    team = db.get_team(team_id)
+    if not team:
+        return ""
+    if kind == "link":
+        db.set_team_group(team_id, chat_id, chat_title)
+        if not db.get_setting(team_id, "publish_chat"):
+            db.set_setting(team_id, "publish_chat", chat_id)
+            db.set_setting(team_id, "publish_chat_title", chat_title or "")
+        return (
+            f"Готово: группа «{esc(chat_title or chat_id)}» привязана к команде "
+            f"«{esc(team['name'])}». Как только сделаешь меня там администратором "
+            "(если ещё нет) — начну собирать людей."
+        )
+    db.set_setting(team_id, "publish_chat", chat_id)
+    db.set_setting(team_id, "publish_chat_title", chat_title or str(chat_id))
+    return f"Готово: расписание «{esc(team['name'])}» буду публиковать сюда."
 
 
 async def handle_group_start(message: Message, command: Optional[CommandObject]):
@@ -1117,23 +1150,34 @@ async def handle_group_start(message: Message, command: Optional[CommandObject])
     kind, _, raw_id = args.partition("_")
     if kind not in ("link", "pub") or not raw_id.isdigit():
         return
-    team = db.get_team(int(raw_id))
-    if not team:
+    text = _complete_group_link(kind, int(raw_id), message.chat.id, message.chat.title)
+    if text:
+        PENDING_GROUP_LINK.pop(message.from_user.id, None)
+        await message.answer(text)
+
+
+@dp.my_chat_member()
+async def on_bot_membership_changed(event):
+    """Резервный путь привязки: срабатывает на любое изменение статуса бота в
+    группе (добавили, повысили до админа) — в том числе когда бот уже состоял
+    в группе и обычное «добавление» через диплинк не генерирует событий."""
+    if event.chat.type not in ("group", "supergroup"):
         return
-    if kind == "link":
-        db.set_team_group(team["id"], message.chat.id, message.chat.title)
-        if not db.get_setting(team["id"], "publish_chat"):
-            db.set_setting(team["id"], "publish_chat", message.chat.id)
-            db.set_setting(team["id"], "publish_chat_title", message.chat.title or "")
-        await message.answer(
-            f"Готово: эта группа привязана к команде «{esc(team['name'])}».\n\n"
-            "Последний шаг (руками, в настройках Telegram-группы): сделай меня "
-            "администратором — иначе я не увижу сообщения и не соберу людей."
-        )
-    else:
-        db.set_setting(team["id"], "publish_chat", message.chat.id)
-        db.set_setting(team["id"], "publish_chat_title", message.chat.title or str(message.chat.id))
-        await message.answer(f"Готово: расписание «{esc(team['name'])}» буду публиковать сюда.")
+    if event.new_chat_member.status not in ("member", "administrator", "creator"):
+        return
+    actor = event.from_user
+    if not actor or actor.id not in PENDING_GROUP_LINK:
+        return
+    kind, team_id = PENDING_GROUP_LINK[actor.id]
+    text = _complete_group_link(kind, team_id, event.chat.id, event.chat.title)
+    if not text:
+        PENDING_GROUP_LINK.pop(actor.id, None)
+        return
+    PENDING_GROUP_LINK.pop(actor.id, None)
+    try:
+        await bot.send_message(actor.id, text)
+    except Exception as e:
+        log.warning("не отправил подтверждение привязки группы %s: %s", actor.id, e)
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
@@ -1310,6 +1354,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         if not can_manage(team_id, cb.from_user.id):
             return
         team = db.get_team(team_id)
+        PENDING_GROUP_LINK[cb.from_user.id] = ("link", team_id)
         linked = (
             f"привязана: {esc(team['group_chat_title'] or team['group_chat_id'])}"
             if team["group_chat_id"] else "не привязана"
@@ -1317,8 +1362,9 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(
             f"<b>Группа команды «{esc(team['name'])}»</b>\nСейчас {linked}.\n\n"
             "Жми кнопку — выберешь группу (или создашь новую), я сам в неё добавлюсь. "
-            "Дальше зайди в настройки этой группы и сделай меня администратором вручную "
-            "— иначе я не увижу сообщения и не соберу людей.",
+            "Если бот там уже состоит — просто сделай его администратором вручную "
+            "(в настройках группы), я это увижу сам и довяжу. Иначе я не увижу "
+            "сообщения и не соберу людей.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
                     text="➕ Добавить бота в группу",
@@ -1492,8 +1538,19 @@ async def main():
     db.init()
     if not BOT_TOKEN:
         raise SystemExit("Не задан BOT_TOKEN")
-    me = await bot.get_me()
-    BOT_USERNAME = me.username
+    # Сеть здесь бывает нестабильна (см. deploy/README.md) — если get_me не
+    # прошёл, не роняем весь процесс, а пробуем ещё несколько раз. Диплинк-
+    # кнопки заработают чуть позже (username подхватится и в heartbeat_loop).
+    for attempt in range(5):
+        try:
+            me = await bot.get_me()
+            BOT_USERNAME = me.username
+            break
+        except Exception as e:
+            log.warning("get_me не прошёл при старте (попытка %s/5): %s", attempt + 1, e)
+            await asyncio.sleep(3)
+    else:
+        log.warning("не получил username бота при старте — диплинк-кнопки временно недоступны")
     log.info(
         "бот запущен; напоминание через %g ч. (до %s раз), фоновая проверка каждые %g мин.",
         REMIND_AFTER_HOURS, REMIND_MAX, REMIND_CHECK_MINUTES,
