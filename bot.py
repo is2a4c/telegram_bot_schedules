@@ -1,6 +1,9 @@
 """Телеграм-бот: сам составляет расписание служений, опрашивает людей, ищет замену.
 
-Админ работает кнопками: настроил команду и автопилот — дальше бот ведёт всё сам.
+Мультикомандный: у каждой команды свой ростер, роли и настройки. Суперадмины
+(`config.ADMINS`) видят и настраивают всё; куратор — только свою команду.
+Куратор с одной командой работает так же, как раньше — она подставляется
+автоматически, без выбора.
 """
 import asyncio
 import html
@@ -9,6 +12,7 @@ import os
 import time
 from pathlib import Path
 from datetime import date as date_cls, datetime, timedelta
+from typing import Optional, Union
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -33,14 +37,13 @@ import scheduler
 from config import (
     ADMINS,
     BOT_TOKEN,
+    DEFAULT_ROLES,
     LEARN_HALF_LIFE_DAYS,
     REMIND_AFTER_HOURS,
     REMIND_CHECK_MINUTES,
     POLLING_TIMEOUT,
     REMIND_MAX,
     REQUEST_TIMEOUT,
-    ROLES,
-    ROLES_BY_KEY,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -62,7 +65,8 @@ MENU_TEXT = (
 
 HOWTO = (
     "<b>Как это работает</b>\n\n"
-    "1. <b>Команда</b> — добавь людей и назначь каждому служения: "
+    "1. <b>Команда</b> — люди подтягиваются сами из привязанной телеграм-группы "
+    "(добавь меня туда админом), либо добавляй вручную. Каждому назначь служения: "
     "<b>основное</b> (ставим в первую очередь) и <b>подмена</b> (умеет, зовём при нехватке).\n"
     "2. <b>Автопилот</b> — выбери дни служений и за сколько дней собирать расписание.\n"
     "3. Дальше я сам: составляю расписание из основных так, чтобы нагрузка "
@@ -78,14 +82,106 @@ HOWTO = (
     "не даст мне им написать."
 )
 
+ADD_HELP = (
+    "<b>Добавить человека</b>\n\n"
+    "Самый надёжный способ — <b>перешли мне любое его сообщение</b>: "
+    "я сразу возьму имя и смогу ему писать.\n\n"
+    "Иначе пришли одно из:\n"
+    "• <code>@ник</code> — привяжу, когда он нажмёт «Старт»\n"
+    "• его telegram id числом\n"
+    "• просто имя — если его нет в Telegram; "
+    "тогда про него я буду спрашивать тебя\n"
+)
+
+ROLE_HELP = (
+    "Пришли одной строкой: <b>эмодзи название количество</b>\n"
+    "Например: <code>📹 Оператор 2</code>\n"
+    "Количество слотов можно не указывать — возьму 1."
+)
+
+CURATOR_HELP = (
+    "<b>Назначить куратора</b>\n\n"
+    "Перешли мне любое его сообщение — самый надёжный способ, id возьму сразу.\n"
+    "Либо пришли <code>@ник</code> — сработает, если он уже нажимал «Старт» у бота "
+    "(иначе я не узнаю его id)."
+)
+
+ROSTER_TEXT = (
+    "<b>Кто в команде</b>\nВыбери человека, чтобы назначить служения.\n"
+    "<i>* — подмена</i>"
+)
+
 
 def esc(text) -> str:
     """Экранировать имя/ник: у людей в Telegram встречаются < > &."""
     return html.escape(str(text or ""), quote=False)
 
 
-def is_admin(user_id: int) -> bool:
+# ---------- права ----------
+
+def is_superadmin(user_id: int) -> bool:
     return not ADMINS or user_id in ADMINS
+
+
+def can_manage(team_id: int, user_id: int) -> bool:
+    if is_superadmin(user_id):
+        return True
+    team = db.get_team(team_id)
+    return bool(team and team["curator_tg_id"] == user_id)
+
+
+def has_console_access(user_id: int) -> bool:
+    if is_superadmin(user_id):
+        return True
+    return any(t["curator_tg_id"] == user_id for t in db.all_teams())
+
+
+def accessible_teams(user_id: int) -> list:
+    """Команды, которыми может управлять этот пользователь."""
+    if is_superadmin(user_id):
+        return db.all_teams()
+    return [t for t in db.all_teams() if t["curator_tg_id"] == user_id]
+
+
+async def resolve_team(event: Union[CallbackQuery, Message], state: FSMContext) -> Optional[int]:
+    """Разрешить team_id для текущего пользователя.
+
+    Куратор с одной командой получает её сразу, без всякого выбора — так
+    интерфейс не меняется для обычного случая «одна команда — один бот».
+    Суперадмину с несколькими командами показываем переключатель и
+    запоминаем выбор в FSM-контексте (он общий в пределах одного чата с
+    ботом, поэтому все экраны меню — Расписания/Команда/Автопилот — дальше
+    работают с выбранной командой)."""
+    user_id = event.from_user.id
+    teams = accessible_teams(user_id)
+    if not teams:
+        if is_superadmin(user_id):
+            # свежая установка без единой команды — суперадмину нужно попасть
+            # в управление командами, чтобы создать первую
+            text = "<b>Команд пока нет</b>\nСоздай первую, чтобы начать."
+            markup = kb.teams_menu([], True)
+            if isinstance(event, CallbackQuery):
+                await event.message.edit_text(text, reply_markup=markup)
+                await event.answer()
+            else:
+                await event.answer(text, reply_markup=markup)
+        elif isinstance(event, CallbackQuery):
+            await event.answer()
+        return None
+    if len(teams) == 1:
+        return teams[0]["id"]
+    data = await state.get_data()
+    tid = data.get("team_id")
+    if tid and any(t["id"] == tid for t in teams):
+        return tid
+    text = "<b>Несколько команд — выбери, с какой работать</b>"
+    markup = kb.teams_menu(teams, is_superadmin(user_id))
+    if isinstance(event, CallbackQuery):
+        await event.message.edit_text(text, reply_markup=markup)
+        await event.answer()
+    else:
+        await event.answer(text, reply_markup=markup)
+    return None
 
 
 def ask_keyboard(assignment_id: int) -> InlineKeyboardMarkup:
@@ -95,13 +191,17 @@ def ask_keyboard(assignment_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
-async def notify_admins(text: str, markup=None):
-    """Написать всем админам; недоступность одного не мешает остальным."""
-    for admin_id in ADMINS:
+async def notify_team(team_id: int, text: str, markup=None):
+    """Написать куратору команды и всем суперадминам; недоступность одного не мешает остальным."""
+    team = db.get_team(team_id)
+    recipients = set(ADMINS)
+    if team and team["curator_tg_id"]:
+        recipients.add(team["curator_tg_id"])
+    for admin_id in recipients:
         try:
             await bot.send_message(admin_id, text, reply_markup=markup)
         except Exception as e:
-            log.warning("не отправил админу %s: %s", admin_id, e)
+            log.warning("не отправил %s: %s", admin_id, e)
 
 
 # ---------- опрос людей ----------
@@ -111,25 +211,29 @@ async def ask_person(assignment_id: int) -> bool:
     a = db.get_assignment(assignment_id)
     if not a or not a["person_id"]:
         return False
-    role = ROLES_BY_KEY[a["role"]]
+    role = db.role_by_key(a["team_id"], a["role"])
+    title = role.title if role else a["role"]
+    emoji = role.emoji if role else ""
     if not a["tg_id"]:
-        await notify_admins(
+        await notify_team(
+            a["team_id"],
             f"⚠️ {esc(a['name'])} не нажимал «Старт» у бота — спроси его сам "
-            f"про «{role.title}» на {scheduler.human_date(a['date'])}."
+            f"про «{title}» на {scheduler.human_date(a['date'])}.",
         )
         return False
     text = (
         f"Привет, {esc(a['name'])}! 🙌\n\n"
         f"На <b>{scheduler.human_date(a['date'])}</b> тебя ставим на служение: "
-        f"{role.emoji} <b>{role.title}</b>.\n\nСможешь послужить?"
+        f"{emoji} <b>{title}</b>.\n\nСможешь послужить?"
     )
     try:
         await bot.send_message(a["tg_id"], text, reply_markup=ask_keyboard(assignment_id))
     except Exception as e:
         log.warning("не отправил %s: %s", a["name"], e)
-        await notify_admins(
+        await notify_team(
+            a["team_id"],
             f"⚠️ Не смог написать {esc(a['name'])} — скорее всего, он не нажимал «Старт». "
-            "Спроси его сам."
+            "Спроси его сам.",
         )
         return False
     db.mark_asked(assignment_id, datetime.now().isoformat(timespec="seconds"))
@@ -161,16 +265,17 @@ async def on_answer(cb: CallbackQuery):
         await cb.answer("Ты уже отвечал на этот вопрос", show_alert=True)
         return
 
-    role = ROLES_BY_KEY[a["role"]]
+    role = db.role_by_key(a["team_id"], a["role"])
+    title = role.title if role else a["role"]
     human = scheduler.human_date(a["date"])
 
     if verdict == "yes":
         db.set_assignment_status(a["id"], "confirmed")
         db.add_signal("confirm", a["person_id"], a["role"], a["date"])
         await cb.message.edit_text(
-            f"{cb.message.html_text}\n\n✅ Записал: ты служишь <b>{role.title}</b> {human}. Спасибо!"
+            f"{cb.message.html_text}\n\n✅ Записал: ты служишь <b>{title}</b> {human}. Спасибо!"
         )
-        await notify_admins(f"✅ {esc(a['name'])} подтвердил «{role.title}» на {human}.")
+        await notify_team(a["team_id"], f"✅ {esc(a['name'])} подтвердил «{title}» на {human}.")
         await cb.answer()
         return
 
@@ -185,8 +290,9 @@ async def on_answer(cb: CallbackQuery):
     replacement_id = scheduler.find_replacement(a["schedule_id"], a["role"], a["date"])
     if replacement_id is None:
         db.put_assignment(a["schedule_id"], a["role"], a["slot"], None, "vacant")
-        await notify_admins(
-            f"🚨 {esc(a['name'])} не может «{role.title}» на {human}, "
+        await notify_team(
+            a["team_id"],
+            f"🚨 {esc(a['name'])} не может «{title}» на {human}, "
             "а замены среди умеющих нет. Нужно решить вручную.",
             markup=kb.open_schedule(a["date"]),
         )
@@ -198,9 +304,9 @@ async def on_answer(cb: CallbackQuery):
         if x["role"] == a["role"] and x["slot"] == a["slot"]
     )
     person = db.get_person(replacement_id)
-    await notify_admins(
-        f"🔄 {esc(a['name'])} не может «{role.title}» на {human}. "
-        f"Спрашиваю {esc(person['name'])}."
+    await notify_team(
+        a["team_id"],
+        f"🔄 {esc(a['name'])} не может «{title}» на {human}. Спрашиваю {esc(person['name'])}.",
     )
     await ask_person(new_a["id"])
 
@@ -208,13 +314,15 @@ async def on_answer(cb: CallbackQuery):
 # ---------- напоминания ----------
 
 async def send_reminder(a) -> bool:
-    role = ROLES_BY_KEY[a["role"]]
+    role = db.role_by_key(a["team_id"], a["role"])
+    title = role.title if role else a["role"]
+    emoji = role.emoji if role else ""
     human = scheduler.human_date(a["date"])
     left = (date_cls.fromisoformat(a["date"]) - date_cls.today()).days
     when = "уже завтра" if left == 1 else ("сегодня" if left == 0 else f"через {left} дн.")
     text = (
         f"{esc(a['name'])}, напоминаю про вопрос 🙏\n\n"
-        f"<b>{human}</b> ({when}) тебя ставим на {role.emoji} <b>{role.title}</b>.\n"
+        f"<b>{human}</b> ({when}) тебя ставим на {emoji} <b>{title}</b>.\n"
         "Ответь, пожалуйста — если не сможешь, я успею найти замену."
     )
     try:
@@ -224,9 +332,10 @@ async def send_reminder(a) -> bool:
         return False
     db.mark_reminded(a["id"], datetime.now().isoformat(timespec="seconds"))
     if a["remind_count"] + 1 >= REMIND_MAX:
-        await notify_admins(
-            f"🔔 {esc(a['name'])} молчит про «{role.title}» на {human} "
-            f"после {REMIND_MAX} напоминани(й). Дальше не тревожу — стоит спросить лично."
+        await notify_team(
+            a["team_id"],
+            f"🔔 {esc(a['name'])} молчит про «{title}» на {human} "
+            f"после {REMIND_MAX} напоминани(й). Дальше не тревожу — стоит спросить лично.",
         )
     return True
 
@@ -265,7 +374,7 @@ async def heartbeat_loop():
 
 
 async def background_loop():
-    """Напоминания и автопилот."""
+    """Напоминания (по всем командам разом) и автопилот."""
     while True:
         await asyncio.sleep(REMIND_CHECK_MINUTES * 60)
         try:
@@ -283,20 +392,23 @@ async def background_loop():
 # ---------- вход ----------
 
 @dp.message(Command("start", "menu"))
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, state: FSMContext):
     u = message.from_user
     row = db.link_person(u.id, u.username, u.first_name)
     if row:
         db.update_identity(row["id"], u.first_name, u.username)
-    if is_admin(u.id):
-        # админ тоже может служить — привязали выше, дальше показываем меню
-        await message.answer(MENU_TEXT, reply_markup=kb.main_menu())
+    if has_console_access(u.id):
+        team_id = await resolve_team(message, state)
+        if team_id is None:
+            return
+        await message.answer(MENU_TEXT, reply_markup=kb.main_menu(team_id, is_superadmin(u.id)))
         return
     if row:
         row = db.get_person(row["id"])
         names = ", ".join(
-            ROLES_BY_KEY[s["role"]].title for s in db.skills_of(row["id"])
-            if s["role"] in ROLES_BY_KEY
+            role.title for role in (
+                db.role_by_key(row["team_id"], s["role"]) for s in db.skills_of(row["id"])
+            ) if role
         )
         await message.answer(
             f"Привет, {esc(row['name'])}! Я тебя записал.\n"
@@ -306,21 +418,22 @@ async def cmd_start(message: Message):
     else:
         await message.answer(
             "Привет! Я бот расписаний медиа-служения.\n"
-            "Тебя пока нет в списке — попроси администратора добавить."
+            "Тебя пока нет в списке — попроси куратора добавить."
         )
 
 
 @dp.callback_query(F.data == "menu")
-async def cb_menu(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_menu(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
-    await cb.message.edit_text(MENU_TEXT, reply_markup=kb.main_menu())
+    await cb.message.edit_text(MENU_TEXT, reply_markup=kb.main_menu(team_id, is_superadmin(cb.from_user.id)))
     await cb.answer()
 
 
 @dp.callback_query(F.data == "howto")
-async def cb_howto(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_howto(cb: CallbackQuery, state: FSMContext):
+    if await resolve_team(cb, state) is None:
         return
     await cb.message.edit_text(
         HOWTO,
@@ -330,20 +443,22 @@ async def cb_howto(cb: CallbackQuery):
 
 
 @dp.callback_query(F.data == "learn")
-async def cb_learn(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_learn(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
-    await cb.message.edit_text(learned_text(), reply_markup=kb.learned_menu())
+    await cb.message.edit_text(learned_text(team_id), reply_markup=kb.learned_menu())
     await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("learn:forget"))
-async def cb_forget(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_forget(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     if cb.data.endswith(":yes"):
-        db.clear_signals()
-        await cb.message.edit_text(learned_text(), reply_markup=kb.learned_menu())
+        db.clear_signals(team_id)
+        await cb.message.edit_text(learned_text(team_id), reply_markup=kb.learned_menu())
         await cb.answer("Забыл. Составляю с чистого листа.")
         return
     await cb.message.edit_text(
@@ -359,12 +474,12 @@ async def cb_noop(cb: CallbackQuery):
     await cb.answer()
 
 
-def learned_text() -> str:
+def learned_text(team_id: int) -> str:
     """Что бот вынес из правок оператора — человеческим языком."""
-    summary = scheduler.learned_summary()
-    recent = db.recent_schedules(5, "2100-01-01")
+    summary = scheduler.learned_summary(team_id)
+    recent = db.recent_schedules(team_id, 5, "2100-01-01")
     since = recent[-1]["date"] if recent else date_cls.today().isoformat()
-    edits = db.manual_edits_count(since)
+    edits = db.manual_edits_count(team_id, since)
 
     head = "<b>🧠 Чему я научился</b>\n\n"
     if recent:
@@ -390,7 +505,7 @@ def learned_text() -> str:
             else:
                 why = f"убирал отсюда ({times})" if times else "часто отказывается"
                 lines.append(f"   ⛔ {esc(name)} — {why}")
-    hints = scheduler.promotion_hints()
+    hints = scheduler.promotion_hints(team_id)
     if hints:
         lines.append("\n<b>Может, перевести в основные?</b>")
         for role, name, times in hints:
@@ -408,25 +523,23 @@ def learned_text() -> str:
 
 # ---------- команда ----------
 
-ROSTER_TEXT = (
-    "<b>Кто в команде</b>\nВыбери человека, чтобы назначить служения.\n"
-    "<i>* — подмена</i>"
-)
-
-
 @dp.callback_query(F.data == "list")
-async def cb_list(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_list(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
-    if not db.all_people():
+    if not db.all_people(team_id):
         await cb.message.edit_text(
-            "Список пуст. Добавь людей: <code>/import 123456 789012</code> "
-            "(их telegram id через пробел).",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back()]]),
+            "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🏘 Команды» "
+            "у суперадмина), либо добавь вручную кнопкой ниже или "
+            "<code>/import 123456 789012</code>.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [kb.btn("➕ Добавить человека", "add")], [kb.back()],
+            ]),
         )
         await cb.answer()
         return
-    await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster())
+    await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(team_id))
     await cb.answer()
 
 
@@ -445,19 +558,21 @@ def person_text(person_id: int) -> str:
 
 @dp.callback_query(F.data.startswith("pp:"))
 async def cb_person(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return
     pid = int(cb.data.split(":")[1])
-    await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid))
+    p = db.get_person(pid)
+    if not p or not can_manage(p["team_id"], cb.from_user.id):
+        return
+    await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid, p["team_id"]))
     await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("sk:"))
 async def cb_skill(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return
     _, pid, role_key = cb.data.split(":")
     pid = int(pid)
+    p = db.get_person(pid)
+    if not p or not can_manage(p["team_id"], cb.from_user.id):
+        return
     st = kb.skill_state(pid, role_key)
     if st is None:
         db.set_skill(pid, role_key, True)
@@ -468,28 +583,30 @@ async def cb_skill(cb: CallbackQuery):
     else:
         db.drop_skill(pid, role_key)
         note = "убрал"
-    await cb.message.edit_reply_markup(reply_markup=kb.person(pid))
-    await cb.answer(f"{ROLES_BY_KEY[role_key].title}: {note}")
+    await cb.message.edit_reply_markup(reply_markup=kb.person(pid, p["team_id"]))
+    role = db.role_by_key(p["team_id"], role_key)
+    await cb.answer(f"{role.title if role else role_key}: {note}")
 
 
 @dp.callback_query(F.data.startswith("tg:"))
 async def cb_toggle_active(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return
     pid = int(cb.data.split(":")[1])
     person = db.get_person(pid)
+    if not person or not can_manage(person["team_id"], cb.from_user.id):
+        return
     db.set_active(pid, not person["active"])
-    await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid))
+    await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid, person["team_id"]))
     await cb.answer("Вернул в расписание" if not person["active"] else "Убрал из расписания")
 
 
 @dp.callback_query(F.data == "sync")
-async def cb_sync(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_sync(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     await cb.answer("Спрашиваю Telegram…")
     updated = 0
-    for p in db.all_people():
+    for p in db.all_people(team_id):
         if not p["tg_id"]:
             continue
         try:
@@ -501,7 +618,7 @@ async def cb_sync(cb: CallbackQuery):
     await cb.message.edit_text(
         f"{ROSTER_TEXT}\n\nОбновил: {updated} чел. Остальные подтянутся, "
         "когда нажмут «Старт».",
-        reply_markup=kb.roster(),
+        reply_markup=kb.roster(team_id),
     )
 
 
@@ -511,33 +628,29 @@ class AddPerson(StatesGroup):
     waiting = State()
 
 
-ADD_HELP = (
-    "<b>Добавить человека</b>\n\n"
-    "Самый надёжный способ — <b>перешли мне любое его сообщение</b>: "
-    "я сразу возьму имя и смогу ему писать.\n\n"
-    "Иначе пришли одно из:\n"
-    "• <code>@ник</code> — привяжу, когда он нажмёт «Старт»\n"
-    "• его telegram id числом\n"
-    "• просто имя — если его нет в Telegram; "
-    "тогда про него я буду спрашивать тебя\n"
-)
-
-
 @dp.callback_query(F.data == "add")
 async def cb_add(cb: CallbackQuery, state: FSMContext):
-    if not is_admin(cb.from_user.id):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     await state.set_state(AddPerson.waiting)
+    await state.update_data(team_id=team_id)
     await cb.message.edit_text(ADD_HELP, reply_markup=kb.cancel_add())
     await cb.answer()
 
 
 @dp.callback_query(F.data == "add:cancel")
 async def cb_add_cancel(cb: CallbackQuery, state: FSMContext):
-    if not is_admin(cb.from_user.id):
-        return
+    data = await state.get_data()
+    team_id = data.get("team_id")
     await state.clear()
-    await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster())
+    if team_id is not None:
+        await state.update_data(team_id=team_id)
+    else:
+        team_id = await resolve_team(cb, state)
+        if team_id is None:
+            return
+    await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(team_id))
     await cb.answer("Отменил")
 
 
@@ -557,7 +670,10 @@ def _from_forward(message: Message):
 
 @dp.message(AddPerson.waiting)
 async def on_add_input(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
+    data = await state.get_data()
+    team_id = data.get("team_id")
+    if team_id is None or not can_manage(team_id, message.from_user.id):
+        await state.clear()
         return
     tg_id, username, name = _from_forward(message)
 
@@ -574,22 +690,29 @@ async def on_add_input(message: Message, state: FSMContext):
             name = text
 
     # не заводим второго такого же
-    if tg_id and db.get_person_by_tg_id(tg_id):
-        await state.clear()
-        p = db.get_person_by_tg_id(tg_id)
-        await message.answer(f"{esc(p['name'])} уже в команде.", reply_markup=kb.person(p["id"]))
-        return
+    if tg_id:
+        existing = db.get_person_by_tg_id(tg_id)
+        if existing:
+            await state.clear()
+            if existing["team_id"] == team_id:
+                await message.answer(
+                    f"{esc(existing['name'])} уже в команде.",
+                    reply_markup=kb.person(existing["id"], team_id),
+                )
+            else:
+                await message.answer("Этот telegram-аккаунт уже состоит в другой команде.")
+            return
     if username:
-        for p in db.all_people():
+        for p in db.all_people(team_id):
             if (p["username"] or "").lower() == username.lower():
                 await state.clear()
                 await message.answer(
-                    f"{esc(p['name'])} уже в команде.", reply_markup=kb.person(p["id"])
+                    f"{esc(p['name'])} уже в команде.", reply_markup=kb.person(p["id"], team_id)
                 )
                 return
 
     if tg_id:
-        pid = db.add_person_by_tg_id(tg_id)
+        pid = db.add_person_by_tg_id(team_id, tg_id)
         if not name or not username:
             try:
                 chat = await bot.get_chat(tg_id)
@@ -599,7 +722,7 @@ async def on_add_input(message: Message, state: FSMContext):
                 pass
         db.update_identity(pid, name, username)
     else:
-        pid = db.add_person(name or f"@{username}", username, [])
+        pid = db.add_person(team_id, name or f"@{username}", username, [])
 
     await state.clear()
     p = db.get_person(pid)
@@ -611,23 +734,20 @@ async def on_add_input(message: Message, state: FSMContext):
         )
     await message.answer(
         f"Добавил: <b>{esc(p['name'])}</b>{hint}\n\nТеперь отметь служения.",
-        reply_markup=kb.person(pid),
+        reply_markup=kb.person(pid, team_id),
     )
 
 
 @dp.callback_query(F.data.startswith("del:"))
 async def cb_delete_person(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
-        return
     parts = cb.data.split(":")
     pid = int(parts[1])
     p = db.get_person(pid)
-    if not p:
-        await cb.answer("Уже удалён", show_alert=True)
+    if not p or not can_manage(p["team_id"], cb.from_user.id):
         return
     if len(parts) > 2 and parts[2] == "yes":
         db.delete_person(pid)
-        await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster())
+        await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(p["team_id"]))
         await cb.answer(f"{p['name']} удалён")
         return
     await cb.message.edit_text(
@@ -642,19 +762,20 @@ async def cb_delete_person(cb: CallbackQuery):
 # ---------- расписания ----------
 
 @dp.callback_query(F.data == "sched")
-async def cb_sched(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_sched(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     await cb.message.edit_text(
         "<b>Ближайшие служения</b>\nВыбери дату.\n"
         "<i>Дни служений настраиваются в автопилоте.</i>",
-        reply_markup=kb.schedules_menu(),
+        reply_markup=kb.schedules_menu(team_id),
     )
     await cb.answer()
 
 
-def card_text(iso: str) -> str:
-    s = db.get_schedule(iso)
+def card_text(team_id: int, iso: str) -> str:
+    s = db.get_schedule(team_id, iso)
     head = f"<b>{scheduler.human_date(iso)}</b>"
     if not s:
         return f"{head}\n\nРасписания ещё нет. Нажми «Собрать» — подберу людей сам."
@@ -669,51 +790,54 @@ def card_text(iso: str) -> str:
     return f"<pre>{body}</pre>{legend}{tail}"
 
 
-async def need_schedule(cb: CallbackQuery, iso: str):
+async def need_schedule(cb: CallbackQuery, team_id: int, iso: str):
     """Достать расписание или честно сказать, что его больше нет."""
-    s = db.get_schedule(iso)
+    s = db.get_schedule(team_id, iso)
     if not s:
         await cb.answer("Этого расписания уже нет — открой список заново", show_alert=True)
         await cb.message.edit_text(
-            "<b>Ближайшие служения</b>\nВыбери дату.", reply_markup=kb.schedules_menu()
+            "<b>Ближайшие служения</b>\nВыбери дату.", reply_markup=kb.schedules_menu(team_id)
         )
     return s
 
 
-async def show_card(cb: CallbackQuery, iso: str):
-    await cb.message.edit_text(card_text(iso), reply_markup=kb.schedule_card(iso))
+async def show_card(cb: CallbackQuery, team_id: int, iso: str):
+    await cb.message.edit_text(card_text(team_id, iso), reply_markup=kb.schedule_card(team_id, iso))
 
 
 @dp.callback_query(F.data.startswith("sc:"))
-async def cb_card(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_card(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
-    await show_card(cb, cb.data.split(":", 1)[1])
+    await show_card(cb, team_id, cb.data.split(":", 1)[1])
     await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("mk:"))
-async def cb_make(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_make(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
-    existed = db.get_schedule(iso) is not None
-    scheduler.build_draft(iso, keep_confirmed=True)
-    await show_card(cb, iso)
+    existed = db.get_schedule(team_id, iso) is not None
+    scheduler.build_draft(team_id, iso, keep_confirmed=True)
+    await show_card(cb, team_id, iso)
     await cb.answer("Пересобрал, подтверждённых не трогал" if existed else "Собрал")
 
 
 @dp.callback_query(F.data.startswith("as:"))
-async def cb_ask_all(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_ask_all(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
-    s = await need_schedule(cb, iso)
+    s = await need_schedule(cb, team_id, iso)
     if not s:
         return
     await cb.answer("Рассылаю…")
     sent = await ask_everyone(s["id"])
-    await show_card(cb, iso)
+    await show_card(cb, team_id, iso)
     await cb.message.answer(
         f"Спросил {sent} чел."
         + ("" if sent else " — похоже, никто не нажимал «Старт» у бота.")
@@ -721,11 +845,12 @@ async def cb_ask_all(cb: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("rm:"))
-async def cb_remind(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_remind(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
-    s = await need_schedule(cb, iso)
+    s = await need_schedule(cb, team_id, iso)
     if not s:
         return
     sent = await run_reminders(s["id"])
@@ -737,15 +862,16 @@ async def cb_remind(cb: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("pb:"))
-async def cb_publish(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_publish(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
-    s = await need_schedule(cb, iso)
+    s = await need_schedule(cb, team_id, iso)
     if not s:
         return
     text = scheduler.render(s["id"], draft=False)
-    chat = db.get_setting("publish_chat")
+    chat = db.get_setting(team_id, "publish_chat")
     await cb.message.answer(text, parse_mode=None)
     if not chat:
         db.set_schedule_status(s["id"], "published")
@@ -762,15 +888,16 @@ async def cb_publish(cb: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("dl:"))
-async def cb_delete(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_delete(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
-    s = db.get_schedule(iso)
+    s = db.get_schedule(team_id, iso)
     if s:
         db.delete_schedule(s["id"])
     await cb.message.edit_text(
-        "<b>Ближайшие служения</b>\nВыбери дату.", reply_markup=kb.schedules_menu()
+        "<b>Ближайшие служения</b>\nВыбери дату.", reply_markup=kb.schedules_menu(team_id)
     )
     await cb.answer("Удалил")
 
@@ -778,31 +905,34 @@ async def cb_delete(cb: CallbackQuery):
 # ---------- ручная замена ----------
 
 @dp.callback_query(F.data.startswith("ch:"))
-async def cb_change(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_change(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
-    if not await need_schedule(cb, iso):
+    if not await need_schedule(cb, team_id, iso):
         return
     await cb.message.edit_text(
         f"<b>{scheduler.human_date(iso)}</b>\nКого меняем?",
-        reply_markup=kb.slots_menu(iso),
+        reply_markup=kb.slots_menu(team_id, iso),
     )
     await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("cs:"))
-async def cb_change_slot(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     _, iso, role_key, slot = cb.data.split(":")
-    s = await need_schedule(cb, iso)
+    s = await need_schedule(cb, team_id, iso)
     if not s:
         return
     exclude = db.busy_people(s["id"])
-    candidates = scheduler.rank_candidates(role_key, iso, exclude)
+    candidates = scheduler.rank_candidates(team_id, role_key, iso, exclude)
+    role = db.role_by_key(team_id, role_key)
     await cb.message.edit_text(
-        f"<b>{ROLES_BY_KEY[role_key].title}</b> на {scheduler.human_date(iso)}\n"
+        f"<b>{esc(role.title if role else role_key)}</b> на {scheduler.human_date(iso)}\n"
         "Кого поставить? Я сразу спрошу его.\n<i>* — подмена</i>",
         reply_markup=kb.candidates_menu(iso, role_key, int(slot), candidates),
     )
@@ -810,14 +940,20 @@ async def cb_change_slot(cb: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("cp:"))
-async def cb_change_person(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_change_person(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     _, iso, role_key, slot, pid = cb.data.split(":")
-    s = await need_schedule(cb, iso)
+    s = await need_schedule(cb, team_id, iso)
     if not s:
         return
     slot, pid = int(slot), int(pid)
+    if pid:
+        person = db.get_person(pid)
+        if not person or person["team_id"] != team_id:
+            await cb.answer("Этого человека уже нет в команде", show_alert=True)
+            return
     was = next(
         (a["person_id"] for a in db.assignments_of(s["id"])
          if a["role"] == role_key and a["slot"] == slot),
@@ -828,7 +964,7 @@ async def cb_change_person(cb: CallbackQuery):
         db.add_signal("manual_remove", was, role_key, iso)
     if pid == 0:
         db.put_assignment(s["id"], role_key, slot, None, "vacant")
-        await show_card(cb, iso)
+        await show_card(cb, team_id, iso)
         await cb.answer("Оставил пустым")
         return
     if was != pid:
@@ -839,68 +975,71 @@ async def cb_change_person(cb: CallbackQuery):
         if x["role"] == role_key and x["slot"] == slot
     )
     ok = await ask_person(a["id"])
-    await show_card(cb, iso)
+    await show_card(cb, team_id, iso)
     await cb.answer("Поставил и спросил" if ok else "Поставил, но написать не смог")
 
 
 # ---------- автопилот ----------
 
-def auto_text() -> str:
-    days = db.service_days()
+def auto_text(team_id: int) -> str:
+    days = db.service_days(team_id)
     days_text = ", ".join(kb.WEEKDAYS_FULL[d] for d in days) if days else "не выбраны"
-    state = "включён ✅" if db.get_flag("auto_enabled") else "выключен"
+    status = "включён ✅" if db.get_flag(team_id, "auto_enabled") else "выключен"
     return (
-        f"<b>Автопилот {state}</b>\n\n"
+        f"<b>Автопилот {status}</b>\n\n"
         f"Служения: {days_text}.\n"
-        f"За {db.get_int('lead_days')} дн. до служения я сам соберу расписание "
+        f"За {db.get_int(team_id, 'lead_days')} дн. до служения я сам соберу расписание "
         "и спрошу каждого.\n"
-        f"За {db.get_int('publish_hours')} ч. до начала — "
-        + ("опубликую сам." if db.get_flag("auto_publish") else "спрошу тебя, публиковать ли.")
+        f"За {db.get_int(team_id, 'publish_hours')} ч. до начала — "
+        + ("опубликую сам." if db.get_flag(team_id, "auto_publish") else "спрошу тебя, публиковать ли.")
         + "\n\nНажимай на строки, чтобы менять."
     )
 
 
 @dp.callback_query(F.data == "auto")
-async def cb_auto(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_auto(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
-    await cb.message.edit_text(auto_text(), reply_markup=kb.auto_menu())
+    await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
     await cb.answer()
 
 
 @dp.callback_query(F.data.startswith("a:"))
-async def cb_auto_set(cb: CallbackQuery):
-    if not is_admin(cb.from_user.id):
+async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
+    team_id = await resolve_team(cb, state)
+    if team_id is None:
         return
     parts = cb.data.split(":")
     what = parts[1]
     value = parts[2] if len(parts) > 2 else None
 
     if what == "toggle":
-        new = not db.get_flag("auto_enabled")
-        if new and not db.service_days():
+        new = not db.get_flag(team_id, "auto_enabled")
+        if new and not db.service_days(team_id):
             await cb.answer("Сначала выбери дни служений", show_alert=True)
             return
-        db.set_setting("auto_enabled", 1 if new else 0)
-        await cb.message.edit_text(auto_text(), reply_markup=kb.auto_menu())
+        db.set_setting(team_id, "auto_enabled", 1 if new else 0)
+        await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
         await cb.answer("Автопилот включён" if new else "Автопилот выключен")
         if new:
-            await auto.tick()
+            await auto.create_due_schedules(team_id)
+            await auto.publish_due(team_id)
         return
 
     if what == "days" and value is None:
         await cb.message.edit_text(
             "<b>Дни служений</b>\nОтметь дни, когда бывает служение.",
-            reply_markup=kb.days_menu(),
+            reply_markup=kb.days_menu(team_id),
         )
         await cb.answer()
         return
 
     if what == "day":
-        chosen = set(db.service_days())
+        chosen = set(db.service_days(team_id))
         chosen.symmetric_difference_update({int(value)})
-        db.set_setting("service_days", ",".join(str(x) for x in sorted(chosen)))
-        await cb.message.edit_reply_markup(reply_markup=kb.days_menu())
+        db.set_setting(team_id, "service_days", ",".join(str(x) for x in sorted(chosen)))
+        await cb.message.edit_reply_markup(reply_markup=kb.days_menu(team_id))
         await cb.answer()
         return
 
@@ -908,14 +1047,16 @@ async def cb_auto_set(cb: CallbackQuery):
         await cb.message.edit_text(
             "<b>За сколько дней собирать расписание</b>\n"
             "Чем раньше — тем больше времени найти замену.",
-            reply_markup=kb.choice_menu("lead", [2, 3, 4, 5, 7, 10], db.get_int("lead_days"), "дн."),
+            reply_markup=kb.choice_menu(
+                "lead", [2, 3, 4, 5, 7, 10], db.get_int(team_id, "lead_days"), "дн."
+            ),
         )
         await cb.answer()
         return
 
     if what == "lead":
-        db.set_setting("lead_days", int(value))
-        await cb.message.edit_text(auto_text(), reply_markup=kb.auto_menu())
+        db.set_setting(team_id, "lead_days", int(value))
+        await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
         await cb.answer(f"Буду собирать за {value} дн.")
         return
 
@@ -923,33 +1064,39 @@ async def cb_auto_set(cb: CallbackQuery):
         await cb.message.edit_text(
             "<b>За сколько часов до служения публиковать</b>",
             reply_markup=kb.choice_menu(
-                "hours", [3, 6, 12, 24, 36, 48], db.get_int("publish_hours"), "ч."
+                "hours", [3, 6, 12, 24, 36, 48], db.get_int(team_id, "publish_hours"), "ч."
             ),
         )
         await cb.answer()
         return
 
     if what == "hours":
-        db.set_setting("publish_hours", int(value))
-        await cb.message.edit_text(auto_text(), reply_markup=kb.auto_menu())
+        db.set_setting(team_id, "publish_hours", int(value))
+        await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
         await cb.answer(f"Публикация за {value} ч.")
         return
 
     if what == "pub":
-        new = not db.get_flag("auto_publish")
-        if new and not db.get_setting("publish_chat"):
+        new = not db.get_flag(team_id, "auto_publish")
+        if new and not db.get_setting(team_id, "publish_chat"):
             await cb.answer("Сначала задай чат для публикации", show_alert=True)
             return
-        db.set_setting("auto_publish", 1 if new else 0)
-        await cb.message.edit_text(auto_text(), reply_markup=kb.auto_menu())
+        db.set_setting(team_id, "auto_publish", 1 if new else 0)
+        await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
         await cb.answer("Буду публиковать сам" if new else "Буду спрашивать тебя")
         return
 
     if what == "chat":
+        team = db.get_team(team_id)
+        hint = (
+            f"Отправь <code>/link_team {team_id}</code> в группе команды, если ещё "
+            "не привязана — чат для публикации подставится сам."
+            if not team["group_chat_id"] else
+            "Можно опубликовать в другую группу: добавь меня туда админом и отправь там "
+            "<code>/here</code>."
+        )
         await cb.message.edit_text(
-            "<b>Чат для публикации</b>\n\n"
-            "Добавь меня в чат, где висит расписание, и отправь там команду "
-            "<code>/here</code> — я запомню этот чат.\n\n"
+            f"<b>Чат для публикации</b>\n\n{hint}\n\n"
             "Чтобы убрать чат, отправь мне <code>/here</code> здесь, в личке.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back("auto")]]),
         )
@@ -958,42 +1105,398 @@ async def cb_auto_set(cb: CallbackQuery):
 
 
 @dp.message(Command("here"))
-async def cmd_here(message: Message):
-    if not is_admin(message.from_user.id):
-        return
+async def cmd_here(message: Message, state: FSMContext):
     if message.chat.type == "private":
-        db.set_setting("publish_chat", "")
-        db.set_setting("publish_chat_title", "")
+        team_id = await resolve_team(message, state)
+        if team_id is None:
+            return
+        db.set_setting(team_id, "publish_chat", "")
+        db.set_setting(team_id, "publish_chat_title", "")
         await message.answer("Убрал чат публикации. Буду показывать расписание тут.")
         return
-    db.set_setting("publish_chat", message.chat.id)
-    db.set_setting("publish_chat_title", message.chat.title or str(message.chat.id))
-    await message.answer("Запомнил: расписание буду публиковать сюда.")
+    team = db.team_by_group(message.chat.id)
+    if not team:
+        await message.answer(
+            "Эта группа ещё не привязана ни к одной команде — сначала суперадмин "
+            "должен выполнить здесь <code>/link_team &lt;id команды&gt;</code>."
+        )
+        return
+    if not can_manage(team["id"], message.from_user.id):
+        return
+    db.set_setting(team["id"], "publish_chat", message.chat.id)
+    db.set_setting(team["id"], "publish_chat_title", message.chat.title or str(message.chat.id))
+    await message.answer(f"Запомнил: расписание «{esc(team['name'])}» буду публиковать сюда.")
+
+
+# ---------- привязка группы и пассивный сбор ростера ----------
+
+@dp.message(Command("link_team"))
+async def cmd_link_team(message: Message, command: CommandObject):
+    if message.chat.type not in ("group", "supergroup"):
+        await message.answer("Эту команду нужно отправить в группе, которую привязываешь.")
+        return
+    if not is_superadmin(message.from_user.id):
+        return
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        await message.answer(
+            "Формат: <code>/link_team id_команды</code> — id смотри в карточке команды "
+            "(«🏘 Команды» в личке с ботом)."
+        )
+        return
+    team = db.get_team(int(arg))
+    if not team:
+        await message.answer("Такой команды нет.")
+        return
+    try:
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+        if member.status not in ("administrator", "creator"):
+            await message.answer("Привязать группу может только её админ.")
+            return
+        me = await bot.get_chat_member(message.chat.id, bot.id)
+        if me.status != "administrator":
+            await message.answer(
+                "Сначала сделай меня администратором этой группы — иначе я не буду "
+                "видеть сообщения и не смогу собрать людей."
+            )
+            return
+    except Exception as e:
+        await message.answer(f"Не смог проверить права: {e}")
+        return
+    db.set_team_group(team["id"], message.chat.id, message.chat.title)
+    if not db.get_setting(team["id"], "publish_chat"):
+        db.set_setting(team["id"], "publish_chat", message.chat.id)
+        db.set_setting(team["id"], "publish_chat_title", message.chat.title or "")
+    await message.answer(
+        f"Готово: группа привязана к команде «{esc(team['name'])}». "
+        "Буду собирать людей отсюда — как только кто-то напишет здесь (или войдёт в "
+        "группу), добавлю его в ростер. Дальше пусть каждый один раз нажмёт «Старт» "
+        "у меня в личке — иначе я не смогу ему писать."
+    )
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
+async def on_group_join(message: Message):
+    team = db.team_by_group(message.chat.id)
+    if not team:
+        return
+    for u in message.new_chat_members:
+        if u.is_bot:
+            continue
+        db.upsert_passive_person(team["id"], u.id, u.username, u.first_name)
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
+async def on_group_message(message: Message):
+    """Пассивный сбор ростера: кто пишет в привязанной группе — тот в команде."""
+    team = db.team_by_group(message.chat.id)
+    if not team or not message.from_user or message.from_user.is_bot:
+        return
+    db.upsert_passive_person(
+        team["id"], message.from_user.id, message.from_user.username, message.from_user.first_name
+    )
+
+
+# ---------- команды: создание, роли, куратор ----------
+
+class TeamForm(StatesGroup):
+    waiting_name = State()
+
+
+class RoleForm(StatesGroup):
+    waiting = State()
+
+
+class CuratorForm(StatesGroup):
+    waiting = State()
+
+
+def team_text(team) -> str:
+    group = (
+        esc(team["group_chat_title"] or team["group_chat_id"])
+        if team["group_chat_id"] else "не привязана"
+    )
+    curator = f"<code>{team['curator_tg_id']}</code>" if team["curator_tg_id"] else "не назначен"
+    return (
+        f"<b>{esc(team['name'])}</b>\n\n"
+        f"Группа: {group}\nКуратор: {curator}\n\n"
+        f"id команды (для <code>/link_team</code>): <code>{team['id']}</code>"
+    )
+
+
+@dp.callback_query(F.data == "teams")
+async def cb_teams(cb: CallbackQuery):
+    if not is_superadmin(cb.from_user.id):
+        return
+    await cb.message.edit_text(
+        "<b>Команды</b>\nВыбери команду — дальше «Расписания», «Команда» и «Автопилот» "
+        "в главном меню будут работать с ней.",
+        reply_markup=kb.teams_menu(db.all_teams(), True),
+    )
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "team_add")
+async def cb_team_add(cb: CallbackQuery, state: FSMContext):
+    if not is_superadmin(cb.from_user.id):
+        return
+    await state.set_state(TeamForm.waiting_name)
+    await cb.message.edit_text(
+        "<b>Новая команда</b>\n\nКак назвать? Например «Молодёжное служение».",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.btn("Отмена", "teams")]]),
+    )
+    await cb.answer()
+
+
+@dp.message(TeamForm.waiting_name)
+async def on_team_name(message: Message, state: FSMContext):
+    if not is_superadmin(message.from_user.id):
+        return
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("Пусто. Пришли название текстом.")
+        return
+    team_id = db.create_team(name)
+    for role in DEFAULT_ROLES:
+        db.add_role(team_id, role.emoji, role.title, role.slots, role.plural, key=role.key)
+    await state.clear()
+    await state.update_data(team_id=team_id)
+    await message.answer(
+        f"Команда «{esc(name)}» создана — начал с типового набора ролей, поправь под "
+        "себя в «⚙️ Роли».\n\n"
+        "Дальше: добавь меня администратором в группу этой команды и отправь там "
+        f"<code>/link_team {team_id}</code> — привяжу и начну собирать людей.",
+        reply_markup=kb.team_card(team_id, True),
+    )
+
+
+@dp.callback_query(F.data.startswith("tm:"))
+async def cb_team(cb: CallbackQuery, state: FSMContext):
+    parts = cb.data.split(":")
+    team_id = int(parts[1])
+    action = parts[2] if len(parts) > 2 else None
+    arg = parts[3] if len(parts) > 3 else None
+    confirmed = len(parts) > 4 and parts[4] == "yes"
+
+    if action is None:
+        if not can_manage(team_id, cb.from_user.id):
+            return
+        team = db.get_team(team_id)
+        if not team:
+            await cb.answer("Команда уже удалена", show_alert=True)
+            await cb.message.edit_text(
+                "<b>Команды</b>", reply_markup=kb.teams_menu(db.all_teams(), True)
+            )
+            return
+        await state.update_data(team_id=team_id)
+        await cb.message.edit_text(
+            team_text(team), reply_markup=kb.team_card(team_id, is_superadmin(cb.from_user.id))
+        )
+        await cb.answer()
+        return
+
+    if action == "roles":
+        if not is_superadmin(cb.from_user.id):
+            return
+        await cb.message.edit_text(
+            "<b>Роли команды</b>\nЖми ✏️, чтобы поменять эмодзи/название/кол-во слотов, "
+            "🗑, чтобы убрать.",
+            reply_markup=kb.roles_menu(team_id),
+        )
+        await cb.answer()
+        return
+
+    if action == "role_add":
+        if not is_superadmin(cb.from_user.id):
+            return
+        await state.set_state(RoleForm.waiting)
+        await state.update_data(team_id=team_id, role_key=None)
+        await cb.message.edit_text(ROLE_HELP, reply_markup=kb.role_form_cancel(team_id))
+        await cb.answer()
+        return
+
+    if action == "role_edit":
+        if not is_superadmin(cb.from_user.id):
+            return
+        role = db.role_by_key(team_id, arg)
+        if not role:
+            await cb.answer("Роли уже нет", show_alert=True)
+            return
+        await state.set_state(RoleForm.waiting)
+        await state.update_data(team_id=team_id, role_key=arg)
+        await cb.message.edit_text(
+            f"Меняю «{esc(role.title)}».\n\n{ROLE_HELP}\n\n"
+            f"Сейчас: {role.emoji} {esc(role.title)} {role.slots}",
+            reply_markup=kb.role_form_cancel(team_id),
+        )
+        await cb.answer()
+        return
+
+    if action == "role_del":
+        if not is_superadmin(cb.from_user.id):
+            return
+        role = db.role_by_key(team_id, arg)
+        if not role:
+            await cb.answer("Роли уже нет", show_alert=True)
+            await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
+            return
+        if confirmed:
+            db.delete_role(team_id, arg)
+            await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
+            await cb.answer("Удалил")
+            return
+        await cb.message.edit_text(
+            f"Удалить роль «{esc(role.title)}»?\nПрошлые назначения не тронутся — просто "
+            "не будет предлагаться дальше.",
+            reply_markup=kb.role_delete_confirm(team_id, arg),
+        )
+        await cb.answer()
+        return
+
+    if action == "curator":
+        if not is_superadmin(cb.from_user.id):
+            return
+        await state.set_state(CuratorForm.waiting)
+        await state.update_data(team_id=team_id)
+        await cb.message.edit_text(CURATOR_HELP, reply_markup=kb.curator_form_cancel(team_id))
+        await cb.answer()
+        return
+
+    if action == "group":
+        if not can_manage(team_id, cb.from_user.id):
+            return
+        team = db.get_team(team_id)
+        linked = (
+            f"привязана: {esc(team['group_chat_title'] or team['group_chat_id'])}"
+            if team["group_chat_id"] else "не привязана"
+        )
+        await cb.message.edit_text(
+            f"<b>Группа команды «{esc(team['name'])}»</b>\nСейчас {linked}.\n\n"
+            "Чтобы привязать (или переподключить): добавь меня администратором в "
+            f"нужную группу и отправь там <code>/link_team {team_id}</code>.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back(f"tm:{team_id}")]]),
+        )
+        await cb.answer()
+        return
+
+    if action == "del":
+        if not is_superadmin(cb.from_user.id):
+            return
+        team = db.get_team(team_id)
+        if not team:
+            await cb.answer("Уже удалена", show_alert=True)
+            return
+        if confirmed:
+            db.delete_team(team_id)
+            await cb.message.edit_text(
+                "<b>Команды</b>", reply_markup=kb.teams_menu(db.all_teams(), True)
+            )
+            await cb.answer(f"«{team['name']}» удалена")
+            return
+        await cb.message.edit_text(
+            f"Удалить команду «{esc(team['name'])}» целиком?\n\n"
+            "Пропадут все люди, роли, расписания и настройки этой команды — без возврата.",
+            reply_markup=kb.team_delete_confirm(team_id),
+        )
+        await cb.answer()
+        return
+
+
+@dp.message(RoleForm.waiting)
+async def on_role_input(message: Message, state: FSMContext):
+    if not is_superadmin(message.from_user.id):
+        return
+    data = await state.get_data()
+    team_id, key = data.get("team_id"), data.get("role_key")
+    parts = (message.text or "").split()
+    if not parts:
+        await message.answer("Не понял. " + ROLE_HELP)
+        return
+    emoji = parts[0]
+    rest = parts[1:]
+    slots = 1
+    if rest and rest[-1].isdigit():
+        slots = max(1, int(rest[-1]))
+        rest = rest[:-1]
+    title = " ".join(rest) or emoji
+    if key:
+        db.update_role(team_id, key, emoji=emoji, title=title, slots=slots, plural=title)
+        note = f"Поменял: {emoji} {esc(title)} ({slots})"
+    else:
+        db.add_role(team_id, emoji, title, slots, title)
+        note = f"Добавил: {emoji} {esc(title)} ({slots})"
+    await state.clear()
+    await message.answer(note, reply_markup=kb.roles_menu(team_id))
+
+
+@dp.message(CuratorForm.waiting)
+async def on_curator_input(message: Message, state: FSMContext):
+    if not is_superadmin(message.from_user.id):
+        return
+    data = await state.get_data()
+    team_id = data.get("team_id")
+    tg_id, username, _name = _from_forward(message)
+    if tg_id is None and username is None:
+        text = (message.text or "").strip()
+        if text.startswith("@"):
+            username = text[1:]
+        elif text.lstrip("-").isdigit():
+            tg_id = int(text)
+        else:
+            await message.answer("Не понял. Перешли сообщение или пришли @ник/id.")
+            return
+    if tg_id is None and username:
+        person = next(
+            (p for p in db.all_people(team_id) if (p["username"] or "").lower() == username.lower()),
+            None,
+        )
+        tg_id = person["tg_id"] if person else None
+        if tg_id is None:
+            await message.answer(
+                f"Пока не знаю id @{username} — он должен хотя бы раз нажать «Старт» у "
+                "бота. Попроси его сделать это и пришли ник ещё раз."
+            )
+            return
+    db.set_team_curator(team_id, tg_id)
+    await state.clear()
+    team = db.get_team(team_id)
+    await message.answer(
+        f"Куратор команды «{esc(team['name'])}» назначен.",
+        reply_markup=kb.team_card(team_id, True),
+    )
 
 
 # ---------- служебные команды ----------
 
 @dp.message(Command("import"))
-async def cmd_import(message: Message, command: CommandObject):
-    if not is_admin(message.from_user.id):
+async def cmd_import(message: Message, command: CommandObject, state: FSMContext):
+    team_id = await resolve_team(message, state)
+    if team_id is None:
         return
     ids = [t for t in (command.args or "").replace(",", " ").split() if t.lstrip("-").isdigit()]
     if not ids:
         await message.answer("Формат: /import 5389372901 1690221568 …")
         return
+    added = 0
     for raw in ids:
-        pid = db.add_person_by_tg_id(int(raw))
+        tg_id = int(raw)
+        existing = db.get_person_by_tg_id(tg_id)
+        if existing and existing["team_id"] != team_id:
+            continue  # уже в другой команде — не трогаем
+        pid = db.add_person_by_tg_id(team_id, tg_id)
+        added += 1
         try:
-            chat = await bot.get_chat(int(raw))
+            chat = await bot.get_chat(tg_id)
             db.update_identity(pid, chat.first_name or chat.title, chat.username)
         except Exception:
             pass
-    await message.answer(f"Добавил {len(ids)} чел.", reply_markup=kb.roster())
+    await message.answer(f"Добавил {added} чел.", reply_markup=kb.roster(team_id))
 
 
 @dp.message(Command("name"))
-async def cmd_name(message: Message, command: CommandObject):
-    if not is_admin(message.from_user.id):
+async def cmd_name(message: Message, command: CommandObject, state: FSMContext):
+    team_id = await resolve_team(message, state)
+    if team_id is None:
         return
     args = (command.args or "").split(maxsplit=1)
     if len(args) != 2:
@@ -1002,23 +1505,28 @@ async def cmd_name(message: Message, command: CommandObject):
     key, new_name = args
     person = None
     if key.lstrip("-").isdigit():
-        person = db.get_person_by_tg_id(int(key)) or db.get_person(int(key))
+        p = db.get_person_by_tg_id(int(key)) or db.get_person(int(key))
+        if p and p["team_id"] == team_id:
+            person = p
     if not person:
-        rows = db.find_people(key.lstrip("@"))
+        rows = db.find_people(team_id, key.lstrip("@"))
         person = rows[0] if rows else None
     if not person:
         await message.answer("Не нашёл человека.")
         return
     db.rename(person["id"], new_name)
-    await message.answer(f"Теперь это <b>{esc(new_name)}</b>.", reply_markup=kb.roster())
+    await message.answer(f"Теперь это <b>{esc(new_name)}</b>.", reply_markup=kb.roster(team_id))
 
 
 @dp.message(Command("help"))
-async def cmd_help(message: Message):
-    if not is_admin(message.from_user.id):
+async def cmd_help(message: Message, state: FSMContext):
+    if not has_console_access(message.from_user.id):
         await message.answer("Я напишу тебе, когда нужно будет послужить 🙂")
         return
-    await message.answer(HOWTO, reply_markup=kb.main_menu())
+    team_id = await resolve_team(message, state)
+    if team_id is None:
+        return
+    await message.answer(HOWTO, reply_markup=kb.main_menu(team_id, is_superadmin(message.from_user.id)))
 
 
 @dp.errors()
@@ -1037,9 +1545,13 @@ async def on_error(event: ErrorEvent):
 
 
 @dp.message(F.chat.type == "private")
-async def fallback(message: Message):
-    if is_admin(message.from_user.id):
-        await message.answer(MENU_TEXT, reply_markup=kb.main_menu())
+async def fallback(message: Message, state: FSMContext):
+    if not has_console_access(message.from_user.id):
+        return
+    team_id = await resolve_team(message, state)
+    if team_id is None:
+        return
+    await message.answer(MENU_TEXT, reply_markup=kb.main_menu(team_id, is_superadmin(message.from_user.id)))
 
 
 async def main():

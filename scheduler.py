@@ -1,4 +1,4 @@
-"""Алгоритм составления расписания и его текстовое оформление."""
+"""Алгоритм составления расписания и его текстовое оформление. Всё per-команда."""
 import random
 from datetime import date as date_cls, datetime
 from typing import Optional
@@ -10,8 +10,6 @@ from config import (
     LEARN_INFLUENCE,
     LEARN_WEIGHTS,
     MONTHS_GEN,
-    ROLES,
-    ROLES_BY_KEY,
 )
 
 
@@ -37,7 +35,7 @@ def human_date(iso: str) -> str:
     return f"{d.day} {MONTHS_GEN[d.month - 1]}"
 
 
-def learned_scores(role: str, iso_date: str) -> dict:
+def learned_scores(team_id: int, role: str, iso_date: str) -> dict:
     """Чему бот научился на правках оператора: person_id -> предпочтение.
 
     Плюс — оператор сам ставил этого человека на эту роль, минус — снимал
@@ -46,7 +44,7 @@ def learned_scores(role: str, iso_date: str) -> dict:
     """
     target = date_cls.fromisoformat(iso_date)
     scores: dict = {}
-    for sig in db.signals_for_role(role):
+    for sig in db.signals_for_role(team_id, role):
         weight = LEARN_WEIGHTS.get(sig["kind"], 0)
         if not weight:
             continue
@@ -61,7 +59,7 @@ def learned_scores(role: str, iso_date: str) -> dict:
     return scores
 
 
-def rank_candidates(role: str, iso_date: str, exclude: set) -> list:
+def rank_candidates(team_id: int, role: str, iso_date: str, exclude: set) -> list:
     """Кандидаты на служение, от самого подходящего к запасному.
 
     Подмена — крайняя мера: сначала перебираются все, для кого это служение
@@ -74,10 +72,10 @@ def rank_candidates(role: str, iso_date: str, exclude: set) -> list:
     Ничьи разрешаются жребием, привязанным к дате, чтобы черновик
     был воспроизводим.
     """
-    counts = db.load_counts(iso_date, HISTORY_DEPTH)
-    last = db.served_last_time(iso_date)
-    learned = learned_scores(role, iso_date)
-    people = [p for p in db.people_for_role(role) if p["id"] not in exclude]
+    counts = db.load_counts(team_id, iso_date, HISTORY_DEPTH)
+    last = db.served_last_time(team_id, iso_date)
+    learned = learned_scores(team_id, role, iso_date)
+    people = [p for p in db.people_for_role(team_id, role) if p["id"] not in exclude]
     rnd = random.Random(f"{iso_date}:{role}")
 
     def key(p):
@@ -93,9 +91,9 @@ def rank_candidates(role: str, iso_date: str, exclude: set) -> list:
     return sorted(people, key=key)
 
 
-def explain(role: str, iso_date: str, person_id: int) -> str:
+def explain(team_id: int, role: str, iso_date: str, person_id: int) -> str:
     """Человеческое объяснение, почему кандидат стоит там, где стоит."""
-    learned = learned_scores(role, iso_date).get(person_id, 0)
+    learned = learned_scores(team_id, role, iso_date).get(person_id, 0)
     if learned > 0.3:
         return "ты сам его сюда ставил"
     if learned < -0.3:
@@ -103,9 +101,9 @@ def explain(role: str, iso_date: str, person_id: int) -> str:
     return ""
 
 
-def build_draft(iso_date: str, keep_confirmed: bool = False) -> int:
-    """Создать (или пересобрать) черновик расписания на дату. Возвращает schedule_id."""
-    schedule_id = db.create_schedule(iso_date)
+def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> int:
+    """Создать (или пересобрать) черновик расписания команды на дату. Возвращает schedule_id."""
+    schedule_id = db.create_schedule(team_id, iso_date)
 
     kept: dict = {}
     if keep_confirmed:
@@ -116,12 +114,12 @@ def build_draft(iso_date: str, keep_confirmed: bool = False) -> int:
     busy = set(kept.values())
     declined_all = db.declined_people(schedule_id)
 
-    for role in ROLES:
+    for role in db.roles_for_team(team_id):
         for slot in range(role.slots):
             if (role.key, slot) in kept:
                 continue
             exclude = busy | db.declined_people(schedule_id, role.key) | declined_all
-            candidates = rank_candidates(role.key, iso_date, exclude)
+            candidates = rank_candidates(team_id, role.key, iso_date, exclude)
             if candidates:
                 person = candidates[0]
                 busy.add(person["id"])
@@ -135,8 +133,9 @@ def build_draft(iso_date: str, keep_confirmed: bool = False) -> int:
 
 def find_replacement(schedule_id: int, role: str, iso_date: str) -> Optional[int]:
     """Кого позвать вместо отказавшегося: тот, кто точно умеет это служение."""
+    sched = db.get_schedule_by_id(schedule_id)
     exclude = db.busy_people(schedule_id) | db.declined_people(schedule_id)
-    candidates = rank_candidates(role, iso_date, exclude)
+    candidates = rank_candidates(sched["team_id"], role, iso_date, exclude)
     return candidates[0]["id"] if candidates else None
 
 
@@ -155,7 +154,7 @@ def render(schedule_id: int, draft: bool = False) -> str:
         by_role.setdefault(r["role"], []).append(r)
 
     lines = [f"РАСПИСАНИЕ НА {human_date(sched['date'])}", ""]
-    for role in ROLES:
+    for role in db.roles_for_team(sched["team_id"]):
         items = sorted(by_role.get(role.key, []), key=lambda r: r["slot"])
         if not items:
             continue
@@ -185,13 +184,13 @@ def _status_mark(a, draft: bool) -> str:
     }.get(a["status"], "")
 
 
-def promotion_hints() -> list:
+def promotion_hints(team_id: int) -> list:
     """Кого оператор упорно ставит на подмену — намёк перевести в основные."""
     hints = []
-    for role in ROLES:
+    for role in db.roles_for_team(team_id):
         counts: dict = {}
         names: dict = {}
-        for sig in db.signals_for_role(role.key):
+        for sig in db.signals_for_role(team_id, role.key):
             if sig["kind"] != "manual_add":
                 continue
             counts[sig["person_id"]] = counts.get(sig["person_id"], 0) + 1
@@ -207,15 +206,15 @@ def promotion_hints() -> list:
     return hints
 
 
-def learned_summary() -> list:
+def learned_summary(team_id: int) -> list:
     """Сводка выученного для показа оператору: [(роль, [(имя, знак, сила, раз)])]."""
     today = date_cls.today().isoformat()
     out = []
-    for role in ROLES:
-        scores = learned_scores(role.key, today)
+    for role in db.roles_for_team(team_id):
+        scores = learned_scores(team_id, role.key, today)
         counts: dict = {}
         names: dict = {}
-        for sig in db.signals_for_role(role.key):
+        for sig in db.signals_for_role(team_id, role.key):
             if sig["kind"] in ("manual_add", "manual_remove"):
                 counts[sig["person_id"]] = counts.get(sig["person_id"], 0) + 1
             names[sig["person_id"]] = sig["name"]
