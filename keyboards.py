@@ -99,6 +99,7 @@ def person(person_id: int, team_id: int) -> InlineKeyboardMarkup:
         mark = {True: "✅ основное", False: "➕ подмена", None: "—"}[st]
         rows.append([btn(f"{r.emoji} {r.title}: {mark}", f"sk:{person_id}:{r.key}")])
     p = db.get_person(person_id)
+    rows.append([btn("✏️ Переименовать", f"rn:{person_id}")])
     rows.append([
         btn("🚫 Выключить" if p["active"] else "✅ Включить", f"tg:{person_id}"),
         btn("🗑 Удалить", f"del:{person_id}"),

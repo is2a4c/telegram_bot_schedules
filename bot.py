@@ -55,6 +55,8 @@ session = AiohttpSession(timeout=REQUEST_TIMEOUT)
 bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
+BOT_USERNAME = ""  # заполняется в main() — нужен для диплинков вида ?startgroup=
+
 HEARTBEAT = Path(os.getenv("HEARTBEAT_FILE", "/opt/media_bot/heartbeat"))
 
 MENU_TEXT = (
@@ -392,7 +394,10 @@ async def background_loop():
 # ---------- вход ----------
 
 @dp.message(Command("start", "menu"))
-async def cmd_start(message: Message, state: FSMContext):
+async def cmd_start(message: Message, state: FSMContext, command: CommandObject = None):
+    if message.chat.type in ("group", "supergroup"):
+        await handle_group_start(message, command)
+        return
     u = message.from_user
     row = db.link_person(u.id, u.username, u.first_name)
     if row:
@@ -531,8 +536,7 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
     if not db.all_people(team_id):
         await cb.message.edit_text(
             "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🏘 Команды» "
-            "у суперадмина), либо добавь вручную кнопкой ниже или "
-            "<code>/import 123456 789012</code>.",
+            "у суперадмина), либо добавь вручную кнопкой ниже.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [kb.btn("➕ Добавить человека", "add")], [kb.back()],
             ]),
@@ -551,8 +555,7 @@ def person_text(person_id: int) -> str:
         "Жми на служение, чтобы переключить: <b>—</b> → <b>основное</b> → "
         "<b>подмена</b> → <b>—</b>\n"
         "<i>Основное — из них и составляется расписание. Подмена — крайняя мера: "
-        "выходит, только когда все основные заняты или отказались.</i>\n\n"
-        f"Имя поправить: <code>/name {p['tg_id'] or p['id']} Имя</code>"
+        "выходит, только когда все основные заняты или отказались.</i>"
     )
 
 
@@ -1086,93 +1089,66 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Буду публиковать сам" if new else "Буду спрашивать тебя")
         return
 
+    if what == "chat" and value == "clear":
+        db.set_setting(team_id, "publish_chat", "")
+        db.set_setting(team_id, "publish_chat_title", "")
+        await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
+        await cb.answer("Буду показывать расписание в личке")
+        return
+
     if what == "chat":
-        team = db.get_team(team_id)
-        hint = (
-            f"Отправь <code>/link_team {team_id}</code> в группе команды, если ещё "
-            "не привязана — чат для публикации подставится сам."
-            if not team["group_chat_id"] else
-            "Можно опубликовать в другую группу: добавь меня туда админом и отправь там "
-            "<code>/here</code>."
-        )
+        rows = [[InlineKeyboardButton(
+            text="➕ Добавить/сменить группу для публикации",
+            url=group_link_url("pub", team_id),
+        )]]
+        if db.get_setting(team_id, "publish_chat"):
+            rows.append([kb.btn("📥 Публиковать сюда, в личку", "a:chat:clear")])
+        rows.append([kb.back("auto")])
         await cb.message.edit_text(
-            f"<b>Чат для публикации</b>\n\n{hint}\n\n"
-            "Чтобы убрать чат, отправь мне <code>/here</code> здесь, в личке.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back("auto")]]),
+            "<b>Чат для публикации</b>\n\nЖми кнопку — Telegram сам предложит выбрать "
+            "или создать чат, и добавит меня туда.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
         await cb.answer()
         return
 
 
-@dp.message(Command("here"))
-async def cmd_here(message: Message, state: FSMContext):
-    if message.chat.type == "private":
-        team_id = await resolve_team(message, state)
-        if team_id is None:
-            return
-        db.set_setting(team_id, "publish_chat", "")
-        db.set_setting(team_id, "publish_chat_title", "")
-        await message.answer("Убрал чат публикации. Буду показывать расписание тут.")
+# ---------- привязка группы (кнопкой) и пассивный сбор ростера ----------
+
+def group_link_url(kind: str, team_id: int) -> str:
+    """Диплинк ?startgroup=... — тап открывает выбор чата и сам добавляет бота в него.
+
+    Telegram присылает боту в этот чат «/start <payload>» сразу после добавления,
+    это ловит cmd_start ниже и довязывает группу к команде."""
+    return f"https://t.me/{BOT_USERNAME}?startgroup={kind}_{team_id}"
+
+
+async def handle_group_start(message: Message, command: Optional[CommandObject]):
+    """Обработка автосообщения «/start <payload>», которое Telegram шлёт в группу
+    сразу после того, как её добавили по диплинку (see group_link_url)."""
+    args = (command.args if command else "") or ""
+    if not args or not is_superadmin(message.from_user.id):
         return
-    team = db.team_by_group(message.chat.id)
+    kind, _, raw_id = args.partition("_")
+    if kind not in ("link", "pub") or not raw_id.isdigit():
+        return
+    team = db.get_team(int(raw_id))
     if not team:
+        return
+    if kind == "link":
+        db.set_team_group(team["id"], message.chat.id, message.chat.title)
+        if not db.get_setting(team["id"], "publish_chat"):
+            db.set_setting(team["id"], "publish_chat", message.chat.id)
+            db.set_setting(team["id"], "publish_chat_title", message.chat.title or "")
         await message.answer(
-            "Эта группа ещё не привязана ни к одной команде — сначала суперадмин "
-            "должен выполнить здесь <code>/link_team &lt;id команды&gt;</code>."
+            f"Готово: эта группа привязана к команде «{esc(team['name'])}».\n\n"
+            "Последний шаг (руками, в настройках Telegram-группы): сделай меня "
+            "администратором — иначе я не увижу сообщения и не соберу людей."
         )
-        return
-    if not can_manage(team["id"], message.from_user.id):
-        return
-    db.set_setting(team["id"], "publish_chat", message.chat.id)
-    db.set_setting(team["id"], "publish_chat_title", message.chat.title or str(message.chat.id))
-    await message.answer(f"Запомнил: расписание «{esc(team['name'])}» буду публиковать сюда.")
-
-
-# ---------- привязка группы и пассивный сбор ростера ----------
-
-@dp.message(Command("link_team"))
-async def cmd_link_team(message: Message, command: CommandObject):
-    if message.chat.type not in ("group", "supergroup"):
-        await message.answer("Эту команду нужно отправить в группе, которую привязываешь.")
-        return
-    if not is_superadmin(message.from_user.id):
-        return
-    arg = (command.args or "").strip()
-    if not arg.isdigit():
-        await message.answer(
-            "Формат: <code>/link_team id_команды</code> — id смотри в карточке команды "
-            "(«🏘 Команды» в личке с ботом)."
-        )
-        return
-    team = db.get_team(int(arg))
-    if not team:
-        await message.answer("Такой команды нет.")
-        return
-    try:
-        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
-        if member.status not in ("administrator", "creator"):
-            await message.answer("Привязать группу может только её админ.")
-            return
-        me = await bot.get_chat_member(message.chat.id, bot.id)
-        if me.status != "administrator":
-            await message.answer(
-                "Сначала сделай меня администратором этой группы — иначе я не буду "
-                "видеть сообщения и не смогу собрать людей."
-            )
-            return
-    except Exception as e:
-        await message.answer(f"Не смог проверить права: {e}")
-        return
-    db.set_team_group(team["id"], message.chat.id, message.chat.title)
-    if not db.get_setting(team["id"], "publish_chat"):
+    else:
         db.set_setting(team["id"], "publish_chat", message.chat.id)
-        db.set_setting(team["id"], "publish_chat_title", message.chat.title or "")
-    await message.answer(
-        f"Готово: группа привязана к команде «{esc(team['name'])}». "
-        "Буду собирать людей отсюда — как только кто-то напишет здесь (или войдёт в "
-        "группу), добавлю его в ростер. Дальше пусть каждый один раз нажмёт «Старт» "
-        "у меня в личке — иначе я не смогу ему писать."
-    )
+        db.set_setting(team["id"], "publish_chat_title", message.chat.title or str(message.chat.id))
+        await message.answer(f"Готово: расписание «{esc(team['name'])}» буду публиковать сюда.")
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
@@ -1219,8 +1195,7 @@ def team_text(team) -> str:
     curator = f"<code>{team['curator_tg_id']}</code>" if team["curator_tg_id"] else "не назначен"
     return (
         f"<b>{esc(team['name'])}</b>\n\n"
-        f"Группа: {group}\nКуратор: {curator}\n\n"
-        f"id команды (для <code>/link_team</code>): <code>{team['id']}</code>"
+        f"Группа: {group}\nКуратор: {curator}"
     )
 
 
@@ -1263,9 +1238,7 @@ async def on_team_name(message: Message, state: FSMContext):
     await state.update_data(team_id=team_id)
     await message.answer(
         f"Команда «{esc(name)}» создана — начал с типового набора ролей, поправь под "
-        "себя в «⚙️ Роли».\n\n"
-        "Дальше: добавь меня администратором в группу этой команды и отправь там "
-        f"<code>/link_team {team_id}</code> — привяжу и начну собирать людей.",
+        "себя в «⚙️ Роли».\n\nДальше — «🔗 Привязка группы», чтобы собрать людей.",
         reply_markup=kb.team_card(team_id, True),
     )
 
@@ -1372,9 +1345,16 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         )
         await cb.message.edit_text(
             f"<b>Группа команды «{esc(team['name'])}»</b>\nСейчас {linked}.\n\n"
-            "Чтобы привязать (или переподключить): добавь меня администратором в "
-            f"нужную группу и отправь там <code>/link_team {team_id}</code>.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back(f"tm:{team_id}")]]),
+            "Жми кнопку — выберешь группу (или создашь новую), я сам в неё добавлюсь. "
+            "Дальше зайди в настройки этой группы и сделай меня администратором вручную "
+            "— иначе я не увижу сообщения и не соберу людей.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="➕ Добавить бота в группу",
+                    url=group_link_url("link", team_id),
+                )],
+                [kb.back(f"tm:{team_id}")],
+            ]),
         )
         await cb.answer()
         return
@@ -1466,57 +1446,47 @@ async def on_curator_input(message: Message, state: FSMContext):
     )
 
 
+# ---------- переименование человека ----------
+
+class RenamePerson(StatesGroup):
+    waiting = State()
+
+
+@dp.callback_query(F.data.startswith("rn:"))
+async def cb_rename_start(cb: CallbackQuery, state: FSMContext):
+    pid = int(cb.data.split(":")[1])
+    p = db.get_person(pid)
+    if not p or not can_manage(p["team_id"], cb.from_user.id):
+        return
+    await state.set_state(RenamePerson.waiting)
+    await state.update_data(person_id=pid)
+    await cb.message.edit_text(
+        f"Как теперь зовут {esc(p['name'])}? Пришли новое имя текстом.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.btn("Отмена", f"pp:{pid}")]]),
+    )
+    await cb.answer()
+
+
+@dp.message(RenamePerson.waiting)
+async def on_rename_input(message: Message, state: FSMContext):
+    data = await state.get_data()
+    pid = data.get("person_id")
+    p = db.get_person(pid) if pid else None
+    if not p or not can_manage(p["team_id"], message.from_user.id):
+        await state.clear()
+        return
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("Пусто. Пришли имя текстом.")
+        return
+    db.rename(pid, name)
+    await state.clear()
+    await message.answer(
+        f"Теперь это <b>{esc(name)}</b>.", reply_markup=kb.person(pid, p["team_id"])
+    )
+
+
 # ---------- служебные команды ----------
-
-@dp.message(Command("import"))
-async def cmd_import(message: Message, command: CommandObject, state: FSMContext):
-    team_id = await resolve_team(message, state)
-    if team_id is None:
-        return
-    ids = [t for t in (command.args or "").replace(",", " ").split() if t.lstrip("-").isdigit()]
-    if not ids:
-        await message.answer("Формат: /import 5389372901 1690221568 …")
-        return
-    added = 0
-    for raw in ids:
-        tg_id = int(raw)
-        existing = db.get_person_by_tg_id(tg_id)
-        if existing and existing["team_id"] != team_id:
-            continue  # уже в другой команде — не трогаем
-        pid = db.add_person_by_tg_id(team_id, tg_id)
-        added += 1
-        try:
-            chat = await bot.get_chat(tg_id)
-            db.update_identity(pid, chat.first_name or chat.title, chat.username)
-        except Exception:
-            pass
-    await message.answer(f"Добавил {added} чел.", reply_markup=kb.roster(team_id))
-
-
-@dp.message(Command("name"))
-async def cmd_name(message: Message, command: CommandObject, state: FSMContext):
-    team_id = await resolve_team(message, state)
-    if team_id is None:
-        return
-    args = (command.args or "").split(maxsplit=1)
-    if len(args) != 2:
-        await message.answer("Формат: /name 5389372901 Данил")
-        return
-    key, new_name = args
-    person = None
-    if key.lstrip("-").isdigit():
-        p = db.get_person_by_tg_id(int(key)) or db.get_person(int(key))
-        if p and p["team_id"] == team_id:
-            person = p
-    if not person:
-        rows = db.find_people(team_id, key.lstrip("@"))
-        person = rows[0] if rows else None
-    if not person:
-        await message.answer("Не нашёл человека.")
-        return
-    db.rename(person["id"], new_name)
-    await message.answer(f"Теперь это <b>{esc(new_name)}</b>.", reply_markup=kb.roster(team_id))
-
 
 @dp.message(Command("help"))
 async def cmd_help(message: Message, state: FSMContext):
@@ -1555,9 +1525,12 @@ async def fallback(message: Message, state: FSMContext):
 
 
 async def main():
+    global BOT_USERNAME
     db.init()
     if not BOT_TOKEN:
         raise SystemExit("Не задан BOT_TOKEN")
+    me = await bot.get_me()
+    BOT_USERNAME = me.username
     log.info(
         "бот запущен; напоминание через %g ч. (до %s раз), фоновая проверка каждые %g мин.",
         REMIND_AFTER_HOURS, REMIND_MAX, REMIND_CHECK_MINUTES,
