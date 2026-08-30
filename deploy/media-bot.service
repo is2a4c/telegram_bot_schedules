@@ -1,7 +1,9 @@
 [Unit]
 Description=Медиа-бот расписаний служений
-After=network-online.target
+After=network-online.target hysteria-client.service
 Wants=network-online.target
+# hysteria-client — не жёсткая зависимость: если его нет (PROXY_URL не задан),
+# бот всё равно должен запускаться, просто позже в очереди юнитов.
 
 [Service]
 Type=simple
