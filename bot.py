@@ -1093,10 +1093,19 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         return
 
     if what == "chat":
+        username = await ensure_bot_username()
+        if not username:
+            await cb.message.edit_text(
+                "Бот ещё подключается к Telegram — попробуй эту кнопку через "
+                "полминуты.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back("auto")]]),
+            )
+            await cb.answer()
+            return
         PENDING_GROUP_LINK[cb.from_user.id] = ("pub", team_id)
         rows = [[InlineKeyboardButton(
             text="➕ Добавить/сменить группу для публикации",
-            url=group_link_url("pub", team_id),
+            url=group_link_url("pub", team_id, username),
         )]]
         if db.get_setting(team_id, "publish_chat"):
             rows.append([kb.btn("📥 Публиковать сюда, в личку", "a:chat:clear")])
@@ -1115,7 +1124,24 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
 
 # ---------- привязка группы (кнопкой) и пассивный сбор ростера ----------
 
-def group_link_url(kind: str, team_id: int) -> str:
+async def ensure_bot_username() -> Optional[str]:
+    """BOT_USERNAME обычно заполняется при старте (main()) или в heartbeat_loop,
+    но если сеть в тот момент подглючила, к моменту показа кнопки его может ещё
+    не быть — тогда ссылка получилась бы битой (t.me/?startgroup=...) и Telegram
+    просто ответит общей ошибкой на клике. Короткая (5 с) попытка здесь дешевле,
+    чем ловить это потом по жалобе «кнопка не работает»."""
+    global BOT_USERNAME
+    if BOT_USERNAME:
+        return BOT_USERNAME
+    try:
+        me = await asyncio.wait_for(bot.get_me(), timeout=5)
+        BOT_USERNAME = me.username
+    except Exception as e:
+        log.warning("не смог получить username бота для диплинка: %s", e)
+    return BOT_USERNAME or None
+
+
+def group_link_url(kind: str, team_id: int, username: str) -> str:
     """Диплинк ?startgroup=... — тап открывает выбор чата и сам добавляет бота в него.
 
     Telegram присылает боту в этот чат «/start <payload>» сразу после добавления —
@@ -1124,7 +1150,7 @@ def group_link_url(kind: str, team_id: int) -> str:
     поэтому есть и второй, независимый путь: PENDING_GROUP_LINK + my_chat_member
     ниже, который срабатывает на любое изменение статуса бота в группе, включая
     просто повышение до администратора."""
-    return f"https://t.me/{BOT_USERNAME}?startgroup={kind}_{team_id}"
+    return f"https://t.me/{username}?startgroup={kind}_{team_id}"
 
 
 # user_id суперадмина/куратора -> (kind, team_id), выставляется в момент показа
@@ -1428,6 +1454,15 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     if action == "group":
         if not can_manage(team_id, cb.from_user.id):
             return
+        username = await ensure_bot_username()
+        if not username:
+            await cb.message.edit_text(
+                "Бот ещё подключается к Telegram — попробуй эту кнопку через "
+                "полминуты.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back(f"tm:{team_id}")]]),
+            )
+            await cb.answer()
+            return
         team = db.get_team(team_id)
         PENDING_GROUP_LINK[cb.from_user.id] = ("link", team_id)
         linked = (
@@ -1443,7 +1478,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
                     text="➕ Добавить бота в группу",
-                    url=group_link_url("link", team_id),
+                    url=group_link_url("link", team_id, username),
                 )],
                 [kb.back(f"tm:{team_id}")],
             ]),
