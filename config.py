@@ -12,6 +12,10 @@ PUBLISH_CHAT_ID = os.getenv("PUBLISH_CHAT_ID", "")
 
 DB_PATH = os.getenv("DB_PATH", "media_bot.db")
 
+# Опциональный прокси для запросов к Telegram API (http://, https:// или socks5://
+# host:port) — на случай, если сеть до api.telegram.org у хостинга нестабильна.
+PROXY_URL = os.getenv("PROXY_URL", "")
+
 # Через сколько часов молчания напомнить о вопросе
 REMIND_AFTER_HOURS = float(os.getenv("REMIND_AFTER_HOURS", "6"))
 

@@ -39,6 +39,7 @@ from config import (
     BOT_TOKEN,
     DEFAULT_ROLES,
     LEARN_HALF_LIFE_DAYS,
+    PROXY_URL,
     REMIND_AFTER_HOURS,
     REMIND_CHECK_MINUTES,
     POLLING_TIMEOUT,
@@ -51,7 +52,9 @@ log = logging.getLogger("media_bot")
 
 # Канал до Telegram здесь режется по времени жизни соединения: короткие запросы
 # проходят, а долгие обрываются. Поэтому свой таймаут и короткий long polling.
-session = AiohttpSession(timeout=REQUEST_TIMEOUT)
+# PROXY_URL (опционально) — этот же провайдер ещё и режет часть адресов Telegram
+# на уровне сети; если задан, все запросы к Bot API идут через прокси/туннель.
+session = AiohttpSession(timeout=REQUEST_TIMEOUT, proxy=PROXY_URL or None)
 bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
