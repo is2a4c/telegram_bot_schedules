@@ -1266,7 +1266,15 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     team_id = int(parts[1])
     action = parts[2] if len(parts) > 2 else None
     arg = parts[3] if len(parts) > 3 else None
-    confirmed = len(parts) > 4 and parts[4] == "yes"
+    # "yes" сидит в разных местах в зависимости от формы callback_data:
+    # у role_del есть свой аргумент (key) перед подтверждением — "...:role_del:{key}:yes",
+    # а у del аргумента нет вообще — "...:del:yes", и "yes" — это сам arg. Не завязываемся
+    # на одно только "arg == yes" сразу для обоих случаев — иначе роль, случайно
+    # получившая ключ "yes" (например, название «Yes»), удалилась бы без подтверждения.
+    confirmed = (
+        (action == "del" and arg == "yes")
+        or (action == "role_del" and len(parts) > 4 and parts[4] == "yes")
+    )
 
     if action is None:
         if not can_manage(team_id, cb.from_user.id):
