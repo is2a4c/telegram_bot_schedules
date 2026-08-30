@@ -18,7 +18,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -1632,6 +1632,23 @@ async def on_error(event: ErrorEvent):
             return True
         if "message is not modified" in text:
             return True
+    if isinstance(exc, TelegramNetworkError):
+        # известная особенность этого хоста (см. deploy/README.md): сеть до
+        # Telegram периодически моргает на несколько минут, telegram-ip.timer
+        # сам её чинит. Если это случилось прямо во время ответа на нажатие —
+        # клиент увидит просто «Произошла ошибка», без объяснений. Пробуем
+        # хотя бы ответить на callback тем же запросом чуть погодя.
+        cb = getattr(event.update, "callback_query", None)
+        if cb is not None:
+            try:
+                await cb.answer(
+                    "Сеть до Telegram моргнула — попробуй ещё раз через минуту-две",
+                    show_alert=True,
+                )
+            except Exception:
+                pass
+        log.warning("сеть до Telegram моргнула при обработке апдейта: %s", exc)
+        return True
     log.exception("ошибка при обработке апдейта: %s", exc)
     return True
 
