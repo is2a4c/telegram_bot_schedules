@@ -198,6 +198,9 @@ def auto_menu(team_id: int) -> InlineKeyboardMarkup:
         or db.get_setting(team_id, "publish_chat")
         or "не задан"
     )
+    thread = db.get_setting(team_id, "publish_thread_title")
+    if thread:
+        chat = f"{chat} → {thread}"
     pub = "сам публикую" if db.get_flag(team_id, "auto_publish") else "спрошу тебя"
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("🤖 Автопилот: ВКЛ ✅" if on else "🤖 Автопилот: выкл", "a:toggle")],

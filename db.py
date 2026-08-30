@@ -465,6 +465,8 @@ DEFAULTS = {
     "publish_hours": "12",      # за сколько часов до служения публиковать
     "publish_chat": "",         # куда публиковать
     "publish_chat_title": "",
+    "publish_thread_id": "",    # тема (топик) форума внутри publish_chat, если задана
+    "publish_thread_title": "",
 }
 
 

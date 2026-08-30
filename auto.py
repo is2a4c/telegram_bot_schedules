@@ -56,7 +56,7 @@ async def create_due_schedules(team_id: int) -> list:
 
 async def publish_due(team_id: int) -> list:
     """Опубликовать то, что вот-вот начнётся (или попросить куратора нажать кнопку)."""
-    from bot import bot, notify_team, esc
+    from bot import bot, notify_team, esc, publish_kwargs
     import keyboards as kb
 
     hours = db.get_int(team_id, "publish_hours")
@@ -72,7 +72,7 @@ async def publish_due(team_id: int) -> list:
         text = scheduler.render(s["id"], draft=False)
         if auto_publish and chat:
             try:
-                await bot.send_message(chat, text, parse_mode=None)
+                await bot.send_message(chat, text, parse_mode=None, **publish_kwargs(team_id))
             except Exception as e:
                 # не долбим куратора каждые полчаса: помечаем и просим нажать кнопку
                 log.warning("не смог опубликовать: %s", e)

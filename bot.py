@@ -195,6 +195,12 @@ async def notify_team(team_id: int, text: str, markup=None):
             log.warning("не отправил %s: %s", admin_id, e)
 
 
+def publish_kwargs(team_id: int) -> dict:
+    """message_thread_id для publish_chat, если это конкретная тема форума."""
+    thread_id = db.get_setting(team_id, "publish_thread_id")
+    return {"message_thread_id": int(thread_id)} if thread_id else {}
+
+
 # ---------- опрос людей ----------
 
 async def ask_person(assignment_id: int) -> bool:
@@ -869,7 +875,7 @@ async def cb_publish(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Чат не задан — скопируй текст выше")
         return
     try:
-        await bot.send_message(chat, text, parse_mode=None)
+        await bot.send_message(chat, text, parse_mode=None, **publish_kwargs(team_id))
     except Exception as e:
         # статус не трогаем: расписание не опубликовано, кнопка должна остаться
         await cb.answer(f"В чат не ушло: {e}", show_alert=True)
@@ -1080,6 +1086,8 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
     if what == "chat" and value == "clear":
         db.set_setting(team_id, "publish_chat", "")
         db.set_setting(team_id, "publish_chat_title", "")
+        db.set_setting(team_id, "publish_thread_id", "")
+        db.set_setting(team_id, "publish_thread_title", "")
         await cb.message.edit_text(auto_text(team_id), reply_markup=kb.auto_menu(team_id))
         await cb.answer("Буду показывать расписание в личке")
         return
@@ -1096,7 +1104,9 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(
             "<b>Чат для публикации</b>\n\nЖми кнопку — Telegram сам предложит выбрать "
             "или создать чат, и добавит меня туда. Если бот уже там — просто "
-            "повысь его до администратора (или добавь ещё раз через кнопку), я это увижу.",
+            "повысь его до администратора (или добавь ещё раз через кнопку), я это увижу.\n\n"
+            "Если это группа с темами (форум) — после этого просто напиши что-нибудь "
+            "прямо в нужной теме, я её запомню и спрошу, как назвать.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
         await cb.answer()
@@ -1117,9 +1127,17 @@ def group_link_url(kind: str, team_id: int) -> str:
     return f"https://t.me/{BOT_USERNAME}?startgroup={kind}_{team_id}"
 
 
-# user_id суперадмина -> (kind, team_id), выставляется в момент показа кнопки
-# привязки, довязывается при первом же my_chat_member-событии от этого юзера
+# user_id суперадмина/куратора -> (kind, team_id), выставляется в момент показа
+# кнопки привязки, довязывается при первом же my_chat_member-событии от этого юзера
 PENDING_GROUP_LINK: dict = {}
+
+# user_id -> (team_id, chat_id, chat_title) — группа-форум привязана как publish_chat,
+# ждём, чтобы админ написал в нужной теме, тогда узнаем её thread_id
+PENDING_TOPIC_PICK: dict = {}
+
+# user_id -> (team_id, chat_id, chat_title, thread_id) — тема поймана, ждём от
+# админа название для неё (обычным текстом в личке)
+PENDING_TOPIC_NAME: dict = {}
 
 
 def _complete_group_link(kind: str, team_id: int, chat_id: int, chat_title: Optional[str]) -> str:
@@ -1131,6 +1149,8 @@ def _complete_group_link(kind: str, team_id: int, chat_id: int, chat_title: Opti
         if not db.get_setting(team_id, "publish_chat"):
             db.set_setting(team_id, "publish_chat", chat_id)
             db.set_setting(team_id, "publish_chat_title", chat_title or "")
+            db.set_setting(team_id, "publish_thread_id", "")
+            db.set_setting(team_id, "publish_thread_title", "")
         return (
             f"Готово: группа «{esc(chat_title or chat_id)}» привязана к команде "
             f"«{esc(team['name'])}». Как только сделаешь меня там администратором "
@@ -1138,7 +1158,39 @@ def _complete_group_link(kind: str, team_id: int, chat_id: int, chat_title: Opti
         )
     db.set_setting(team_id, "publish_chat", chat_id)
     db.set_setting(team_id, "publish_chat_title", chat_title or str(chat_id))
+    db.set_setting(team_id, "publish_thread_id", "")
+    db.set_setting(team_id, "publish_thread_title", "")
     return f"Готово: расписание «{esc(team['name'])}» буду публиковать сюда."
+
+
+async def _finish_group_pending(
+    actor_id: int, kind: str, team_id: int, chat_id: int, chat_title: Optional[str], is_forum: bool
+):
+    """Общий финал и для диплинка, и для my_chat_member (см. ниже).
+
+    Если это публикация (kind == "pub") в группу с темами — не завершаем сразу:
+    список тем бот получить не может (Bot API такого не даёт), поэтому просто
+    ждём, чтобы админ сам написал в нужной теме — так и узнаем её thread_id."""
+    if kind == "pub" and is_forum:
+        PENDING_GROUP_LINK.pop(actor_id, None)
+        PENDING_TOPIC_PICK[actor_id] = (team_id, chat_id, chat_title)
+        try:
+            await bot.send_message(
+                actor_id,
+                "Это группа с темами (форум) — список тем я получить не могу, но узнаю "
+                "нужную сам: напиши (или перешли) любое сообщение прямо в той теме, "
+                "куда публиковать расписание.",
+            )
+        except Exception as e:
+            log.warning("не отправил запрос темы %s: %s", actor_id, e)
+        return
+    text = _complete_group_link(kind, team_id, chat_id, chat_title)
+    PENDING_GROUP_LINK.pop(actor_id, None)
+    if text:
+        try:
+            await bot.send_message(actor_id, text)
+        except Exception as e:
+            log.warning("не отправил подтверждение привязки группы %s: %s", actor_id, e)
 
 
 async def handle_group_start(message: Message, command: Optional[CommandObject]):
@@ -1150,10 +1202,13 @@ async def handle_group_start(message: Message, command: Optional[CommandObject])
     kind, _, raw_id = args.partition("_")
     if kind not in ("link", "pub") or not raw_id.isdigit():
         return
-    text = _complete_group_link(kind, int(raw_id), message.chat.id, message.chat.title)
-    if text:
-        PENDING_GROUP_LINK.pop(message.from_user.id, None)
-        await message.answer(text)
+    team_id = int(raw_id)
+    if not db.get_team(team_id):
+        return
+    await _finish_group_pending(
+        message.from_user.id, kind, team_id, message.chat.id, message.chat.title,
+        bool(getattr(message.chat, "is_forum", False)),
+    )
 
 
 @dp.my_chat_member()
@@ -1169,15 +1224,10 @@ async def on_bot_membership_changed(event):
     if not actor or actor.id not in PENDING_GROUP_LINK:
         return
     kind, team_id = PENDING_GROUP_LINK[actor.id]
-    text = _complete_group_link(kind, team_id, event.chat.id, event.chat.title)
-    if not text:
-        PENDING_GROUP_LINK.pop(actor.id, None)
-        return
-    PENDING_GROUP_LINK.pop(actor.id, None)
-    try:
-        await bot.send_message(actor.id, text)
-    except Exception as e:
-        log.warning("не отправил подтверждение привязки группы %s: %s", actor.id, e)
+    await _finish_group_pending(
+        actor.id, kind, team_id, event.chat.id, event.chat.title,
+        bool(getattr(event.chat, "is_forum", False)),
+    )
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.new_chat_members)
@@ -1193,7 +1243,24 @@ async def on_group_join(message: Message):
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: Message):
-    """Пассивный сбор ростера: кто пишет в привязанной группе — тот в команде."""
+    """Пассивный сбор ростера + (если ждём) распознавание темы для публикации."""
+    if message.from_user:
+        pending = PENDING_TOPIC_PICK.get(message.from_user.id)
+        if pending and pending[1] == message.chat.id:
+            team_id, chat_id, chat_title = pending
+            PENDING_TOPIC_PICK.pop(message.from_user.id, None)
+            PENDING_TOPIC_NAME[message.from_user.id] = (
+                team_id, chat_id, chat_title, message.message_thread_id
+            )
+            try:
+                await bot.send_message(
+                    message.from_user.id,
+                    "Понял, эту тему запомнил. Как её назвать в настройках? "
+                    "Пришли короткое название текстом (например «Трансляция»).",
+                )
+            except Exception as e:
+                log.warning("не отправил запрос названия темы %s: %s", message.from_user.id, e)
+
     team = db.team_by_group(message.chat.id)
     if not team or not message.from_user or message.from_user.is_bot:
         return
@@ -1536,6 +1603,22 @@ async def on_error(event: ErrorEvent):
 
 @dp.message(F.chat.type == "private")
 async def fallback(message: Message):
+    pending = PENDING_TOPIC_NAME.pop(message.from_user.id, None)
+    if pending:
+        team_id, chat_id, chat_title, thread_id = pending
+        team = db.get_team(team_id)
+        if not team:
+            return
+        label = (message.text or "").strip() or f"Тема {thread_id or 'общая'}"
+        db.set_setting(team_id, "publish_chat", chat_id)
+        db.set_setting(team_id, "publish_chat_title", chat_title or str(chat_id))
+        db.set_setting(team_id, "publish_thread_id", thread_id or "")
+        db.set_setting(team_id, "publish_thread_title", label)
+        await message.answer(
+            f"Готово: расписание «{esc(team['name'])}» буду публиковать в «{esc(label)}» "
+            f"({esc(chat_title or chat_id)})."
+        )
+        return
     if not has_console_access(message.from_user.id):
         return
     await show_teams_screen(message, message.from_user.id)
