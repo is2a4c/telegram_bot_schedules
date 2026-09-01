@@ -471,11 +471,6 @@ async def cb_forget(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-@dp.callback_query(F.data == "noop")
-async def cb_noop(cb: CallbackQuery):
-    await cb.answer()
-
-
 def learned_text(team_id: int) -> str:
     """Что бот вынес из правок оператора — человеческим языком."""
     summary = scheduler.learned_summary(team_id)
@@ -931,11 +926,22 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
     exclude = db.busy_people(s["id"])
     candidates = scheduler.rank_candidates(team_id, role_key, iso, exclude)
     role = db.role_by_key(team_id, role_key)
-    await cb.message.edit_text(
-        f"<b>{esc(role.title if role else role_key)}</b> на {scheduler.human_date(iso)}\n"
-        "Кого поставить? Я сразу спрошу его.\n<i>* — подмена</i>",
-        reply_markup=kb.candidates_menu(iso, role_key, int(slot), candidates),
-    )
+    title = esc(role.title if role else role_key)
+    head = f"<b>{title}</b> на {scheduler.human_date(iso)}\n"
+    if candidates:
+        body = "Кого поставить? Я сразу спрошу его.\n<i>* — подмена</i>"
+    else:
+        skilled = db.people_for_role(team_id, role_key)
+        busy_skilled = [p for p in skilled if p["id"] in exclude]
+        if busy_skilled:
+            names = ", ".join(esc(p["name"]) for p in busy_skilled)
+            body = (
+                f"Умеют «{title}», но в этот день уже заняты другим служением: {names}.\n"
+                "Чтобы освободить кого-то — сними его с того служения, потом вернись сюда."
+            )
+        else:
+            body = f"Пока никто не отмечен как умеющий «{title}» — отметь в «👥 Люди»."
+    await cb.message.edit_text(head + body, reply_markup=kb.candidates_menu(iso, role_key, int(slot), candidates))
     await cb.answer()
 
 

@@ -180,8 +180,6 @@ def candidates_menu(iso: str, role_key: str, slot: int, candidates: list) -> Inl
     for p in candidates:
         mark = "" if p["is_primary"] else "* "
         rows.append([btn(f"{mark}{label(p)}", f"cp:{iso}:{role_key}:{slot}:{p['id']}")])
-    if not rows:
-        rows.append([btn("Никто больше не умеет это служение", "noop")])
     rows.append([btn("🕳 Оставить пустым", f"cp:{iso}:{role_key}:{slot}:0")])
     rows.append([back(f"ch:{iso}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
