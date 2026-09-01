@@ -127,6 +127,7 @@ def init():
                 "ALTER TABLE assignments ADD COLUMN remind_count INTEGER NOT NULL DEFAULT 0"
             )
     _migrate_to_teams()
+    _fix_dangling_schedule_fk()
     with conn() as c:
         c.execute("CREATE INDEX IF NOT EXISTS idx_people_team ON people(team_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_team_date ON schedules(team_id, date)")
@@ -192,11 +193,18 @@ def _rebuild_schedules(team_id: int):
 
     FK на время пересборки выключаем: иначе DROP/RENAME таблицы, на которую
     ссылаются assignments/declines, откажет при включённых foreign_keys.
+
+    legacy_alter_table тоже обязателен: без него современный SQLite при
+    ALTER TABLE ... RENAME сам переписывает текст FK во ВСЕХ таблицах,
+    которые ссылались на переименованную — то есть assignments/declines
+    остались бы жить с REFERENCES "schedules_old"(id) навсегда, ведь именно
+    её мы дальше и дропаем. Легаси-режим отключает это самопереписывание.
     """
     c = sqlite3.connect(DB_PATH, timeout=15)
     c.row_factory = sqlite3.Row
     try:
         c.execute("PRAGMA foreign_keys = OFF")
+        c.execute("PRAGMA legacy_alter_table = ON")
         c.execute("ALTER TABLE schedules RENAME TO schedules_old")
         c.execute(
             """CREATE TABLE schedules (
@@ -242,6 +250,89 @@ def _rebuild_settings(team_id: int):
             f"SELECT {team_id}, key, value FROM settings_old"
         )
         c.execute("DROP TABLE settings_old")
+        c.commit()
+    finally:
+        c.close()
+
+
+def _fix_dangling_schedule_fk():
+    """Разовый ремонт баз, где уже случилась описанная в _rebuild_schedules беда:
+    assignments/declines остались с REFERENCES "schedules_old"(id) — таблицы,
+    которой больше нет, из-за автопереписывания FK при ALTER TABLE RENAME
+    без legacy_alter_table. Без ремонта любая INSERT/DELETE, задевающая
+    schedule_id, падает с «no such table: main.schedules_old», хотя сама
+    schedules в порядке — отсюда «не могу собрать/удалить расписание»."""
+    with conn() as c:
+        broken = set()
+        for name in ("assignments", "declines"):
+            row = c.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ?", (name,)
+            ).fetchone()
+            if row and "schedules_old" in row["sql"]:
+                broken.add(name)
+    if "assignments" in broken:
+        _rebuild_assignments_fk()
+    if "declines" in broken:
+        _rebuild_declines_fk()
+
+
+def _rebuild_assignments_fk():
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.row_factory = sqlite3.Row
+    try:
+        c.execute("PRAGMA foreign_keys = OFF")
+        c.execute("PRAGMA legacy_alter_table = ON")
+        c.execute("ALTER TABLE assignments RENAME TO assignments_old")
+        c.execute(
+            """CREATE TABLE assignments (
+                   id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                   schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+                   role        TEXT NOT NULL,
+                   slot        INTEGER NOT NULL,
+                   person_id   INTEGER REFERENCES people(id),
+                   status      TEXT NOT NULL DEFAULT 'pending',
+                   asked_at    TEXT,
+                   reminded_at TEXT,
+                   remind_count INTEGER NOT NULL DEFAULT 0,
+                   UNIQUE (schedule_id, role, slot)
+               )"""
+        )
+        c.execute(
+            "INSERT INTO assignments (id, schedule_id, role, slot, person_id, status, "
+            "asked_at, reminded_at, remind_count) "
+            "SELECT id, schedule_id, role, slot, person_id, status, asked_at, reminded_at, "
+            "remind_count FROM assignments_old"
+        )
+        c.execute("DROP TABLE assignments_old")
+        c.execute(
+            "UPDATE sqlite_sequence SET seq = (SELECT COALESCE(MAX(id), 0) FROM assignments) "
+            "WHERE name = 'assignments'"
+        )
+        c.commit()
+    finally:
+        c.close()
+
+
+def _rebuild_declines_fk():
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.row_factory = sqlite3.Row
+    try:
+        c.execute("PRAGMA foreign_keys = OFF")
+        c.execute("PRAGMA legacy_alter_table = ON")
+        c.execute("ALTER TABLE declines RENAME TO declines_old")
+        c.execute(
+            """CREATE TABLE declines (
+                   schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+                   person_id   INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                   role        TEXT NOT NULL,
+                   PRIMARY KEY (schedule_id, person_id, role)
+               )"""
+        )
+        c.execute(
+            "INSERT INTO declines (schedule_id, person_id, role) "
+            "SELECT schedule_id, person_id, role FROM declines_old"
+        )
+        c.execute("DROP TABLE declines_old")
         c.commit()
     finally:
         c.close()
