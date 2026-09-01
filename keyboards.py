@@ -291,6 +291,7 @@ def roles_menu(team_id: int) -> InlineKeyboardMarkup:
     for r in db.roles_for_team(team_id):
         rows.append([
             btn(f"{r.emoji} {r.title} ({r.slots})", f"tm:{team_id}:role_edit:{r.key}"),
+            btn("👥" if r.pick_from_serving else "🕐", f"tm:{team_id}:role_mode:{r.key}"),
             btn("🗑", f"tm:{team_id}:role_del:{r.key}"),
         ])
     rows.append([btn("➕ Добавить роль", f"tm:{team_id}:role_add")])

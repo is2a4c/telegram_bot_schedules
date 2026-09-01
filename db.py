@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS roles (
     slots      INTEGER NOT NULL DEFAULT 1,
     plural     TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    pick_from_serving INTEGER NOT NULL DEFAULT 0,
     UNIQUE (team_id, key)
 );
 CREATE INDEX IF NOT EXISTS idx_roles_team ON roles(team_id);
@@ -125,6 +126,11 @@ def init():
         if "remind_count" not in cols:
             c.execute(
                 "ALTER TABLE assignments ADD COLUMN remind_count INTEGER NOT NULL DEFAULT 0"
+            )
+        role_cols = {r["name"] for r in c.execute("PRAGMA table_info(roles)")}
+        if "pick_from_serving" not in role_cols:
+            c.execute(
+                "ALTER TABLE roles ADD COLUMN pick_from_serving INTEGER NOT NULL DEFAULT 0"
             )
     _migrate_to_teams()
     _fix_dangling_schedule_fk()
@@ -414,7 +420,10 @@ def roles_for_team(team_id: int) -> list[Role]:
         rows = c.execute(
             "SELECT * FROM roles WHERE team_id = ? ORDER BY sort_order, id", (team_id,)
         ).fetchall()
-    return [Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"]) for r in rows]
+    return [
+        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["pick_from_serving"]))
+        for r in rows
+    ]
 
 
 def role_by_key(team_id: int, key: str) -> Optional[Role]:
@@ -422,7 +431,10 @@ def role_by_key(team_id: int, key: str) -> Optional[Role]:
         r = c.execute(
             "SELECT * FROM roles WHERE team_id = ? AND key = ?", (team_id, key)
         ).fetchone()
-    return Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"]) if r else None
+    return (
+        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["pick_from_serving"]))
+        if r else None
+    )
 
 
 def add_role(
@@ -473,6 +485,21 @@ def update_role(
                 team_id, key,
             ),
         )
+
+
+def toggle_pick_from_serving(team_id: int, key: str) -> Optional[bool]:
+    """Переключить «искать среди свободных» / «искать среди уже занятых» и
+    вернуть новое значение (None, если такой роли нет)."""
+    role = role_by_key(team_id, key)
+    if not role:
+        return None
+    new_value = not role.pick_from_serving
+    with conn() as c:
+        c.execute(
+            "UPDATE roles SET pick_from_serving = ? WHERE team_id = ? AND key = ?",
+            (1 if new_value else 0, team_id, key),
+        )
+    return new_value
 
 
 def delete_role(team_id: int, key: str):

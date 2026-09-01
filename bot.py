@@ -287,7 +287,7 @@ async def on_answer(cb: CallbackQuery):
     )
     await cb.answer()
 
-    replacement_id = scheduler.find_replacement(a["schedule_id"], a["role"], a["date"])
+    replacement_id = scheduler.find_replacement(a["schedule_id"], a["role"], a["slot"], a["date"])
     if replacement_id is None:
         db.put_assignment(a["schedule_id"], a["role"], a["slot"], None, "vacant")
         await notify_team(
@@ -923,24 +923,53 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
     s = await need_schedule(cb, team_id, iso)
     if not s:
         return
-    exclude = db.busy_people(s["id"])
-    candidates = scheduler.rank_candidates(team_id, role_key, iso, exclude)
+    busy = db.busy_people(s["id"])
+    # тот, кто уже стоит в ДРУГОМ слоте этой же роли, не должен предлагаться
+    # сюда — иначе для pick_from_serving-ролей ("уборка") можно случайно
+    # посадить одного и того же человека сразу в оба слота
+    same_role_others = {
+        a["person_id"] for a in db.assignments_of(s["id"])
+        if a["role"] == role_key and a["slot"] != int(slot) and a["person_id"]
+    }
+    declined = db.declined_people(s["id"], role_key) | same_role_others
+    candidates = scheduler.rank_candidates(team_id, role_key, iso, busy, declined)
     role = db.role_by_key(team_id, role_key)
     title = esc(role.title if role else role_key)
+    from_serving = bool(role and role.pick_from_serving)
     head = f"<b>{title}</b> на {scheduler.human_date(iso)}\n"
     if candidates:
         body = "Кого поставить? Я сразу спрошу его.\n<i>* — подмена</i>"
     else:
-        skilled = db.people_for_role(team_id, role_key)
-        busy_skilled = [p for p in skilled if p["id"] in exclude]
-        if busy_skilled:
-            names = ", ".join(esc(p["name"]) for p in busy_skilled)
-            body = (
-                f"Умеют «{title}», но в этот день уже заняты другим служением: {names}.\n"
-                "Чтобы освободить кого-то — сними его с того служения, потом вернись сюда."
-            )
+        skilled = [p for p in db.people_for_role(team_id, role_key) if p["id"] not in declined]
+        if from_serving:
+            # эта роль набирается только из уже занятых — пусто либо потому,
+            # что умеющих вообще нет, либо потому, что в этот день никто из
+            # умеющих ещё не занят другим служением
+            free_skilled = [p for p in skilled if p["id"] not in busy]
+            if skilled and free_skilled:
+                names = ", ".join(esc(p["name"]) for p in free_skilled)
+                body = (
+                    f"«{title}» даю только тем, кто и так уже занят другим служением "
+                    f"в этот день — а {names} пока ничем не заняты. Сначала поставь "
+                    "их на другое служение, потом сюда."
+                )
+            elif skilled:
+                body = (
+                    f"Умеющие «{title}» есть, но в этот день ещё никто из них не "
+                    "занят другим служением — сначала распредели остальные роли."
+                )
+            else:
+                body = f"Пока никто не отмечен как умеющий «{title}» — отметь в «👥 Люди»."
         else:
-            body = f"Пока никто не отмечен как умеющий «{title}» — отметь в «👥 Люди»."
+            busy_skilled = [p for p in skilled if p["id"] in busy]
+            if busy_skilled:
+                names = ", ".join(esc(p["name"]) for p in busy_skilled)
+                body = (
+                    f"Умеют «{title}», но в этот день уже заняты другим служением: {names}.\n"
+                    "Чтобы освободить кого-то — сними его с того служения, потом вернись сюда."
+                )
+            else:
+                body = f"Пока никто не отмечен как умеющий «{title}» — отметь в «👥 Люди»."
     await cb.message.edit_text(head + body, reply_markup=kb.candidates_menu(iso, role_key, int(slot), candidates))
     await cb.answer()
 
@@ -1397,11 +1426,30 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         if not is_superadmin(cb.from_user.id):
             return
         await cb.message.edit_text(
-            "<b>Роли команды</b>\nЖми ✏️, чтобы поменять эмодзи/название/кол-во слотов, "
-            "🗑, чтобы убрать.",
+            "<b>Роли команды</b>\nЖми на роль, чтобы поменять эмодзи/название/кол-во "
+            "слотов, 🗑 — чтобы убрать.\n\n"
+            "🕐/👥 переключает, как искать кандидатов: 🕐 — обычная роль, среди "
+            "свободных в этот день; 👥 — среди уже занятых другим служением в этот "
+            "день (например, «уборка» — нет смысла звать того, кто в этот день и не "
+            "придёт).",
             reply_markup=kb.roles_menu(team_id),
         )
         await cb.answer()
+        return
+
+    if action == "role_mode":
+        if not is_superadmin(cb.from_user.id):
+            return
+        new_value = db.toggle_pick_from_serving(team_id, arg)
+        if new_value is None:
+            await cb.answer("Роли уже нет", show_alert=True)
+            await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
+            return
+        await cb.message.edit_reply_markup(reply_markup=kb.roles_menu(team_id))
+        await cb.answer(
+            "Теперь среди уже занятых другим служением" if new_value
+            else "Теперь среди свободных в этот день"
+        )
         return
 
     if action == "role_add":

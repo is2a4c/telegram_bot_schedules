@@ -59,7 +59,9 @@ def learned_scores(team_id: int, role: str, iso_date: str) -> dict:
     return scores
 
 
-def rank_candidates(team_id: int, role: str, iso_date: str, exclude: set) -> list:
+def rank_candidates(
+    team_id: int, role: str, iso_date: str, busy: set, declined: set = frozenset()
+) -> list:
     """Кандидаты на служение, от самого подходящего к запасному.
 
     Подмена — крайняя мера: сначала перебираются все, для кого это служение
@@ -67,15 +69,27 @@ def rank_candidates(team_id: int, role: str, iso_date: str, exclude: set) -> lis
     выключены), в дело идут те, кто умеет подменить. Это жёсткое правило,
     его не перебивают ни нагрузка, ни выученные предпочтения.
 
+    Обычная роль ищет среди СВОБОДНЫХ (не входящих в `busy`) — стандартная
+    логика «не занять человека дважды в один день». Роль с флагом
+    `pick_from_serving` (например «уборка») работает наоборот: кандидаты —
+    только те, кто и так уже в `busy` (занят другим служением в этот день),
+    остальные не имеет смысла звать. `declined` исключается в любом случае.
+
     Внутри своей группы кандидаты сортируются по цене: равномерность
     (кто давно не служил) плюс то, чему бот научился на правках оператора.
     Ничьи разрешаются жребием, привязанным к дате, чтобы черновик
     был воспроизводим.
     """
+    role_obj = db.role_by_key(team_id, role)
+    from_serving = bool(role_obj and role_obj.pick_from_serving)
     counts = db.load_counts(team_id, iso_date, HISTORY_DEPTH)
     last = db.served_last_time(team_id, iso_date)
     learned = learned_scores(team_id, role, iso_date)
-    people = [p for p in db.people_for_role(team_id, role) if p["id"] not in exclude]
+    pool = db.people_for_role(team_id, role)
+    if from_serving:
+        people = [p for p in pool if p["id"] in busy and p["id"] not in declined]
+    else:
+        people = [p for p in pool if p["id"] not in busy and p["id"] not in declined]
     rnd = random.Random(f"{iso_date}:{role}")
 
     def key(p):
@@ -114,15 +128,27 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     busy = set(kept.values())
     declined_all = db.declined_people(schedule_id)
 
-    for role in db.roles_for_team(team_id):
+    # роли pick_from_serving («уборка» и т.п.) заполняем последними — иначе
+    # кандидатов набирать не из кого: busy ещё пуст, пока не разобраны
+    # обычные роли
+    roles = db.roles_for_team(team_id)
+    roles = [r for r in roles if not r.pick_from_serving] + [r for r in roles if r.pick_from_serving]
+
+    for role in roles:
+        # для обычной роли занятость (busy) сама исключает повтор в её же
+        # слотах; для pick_from_serving busy — это критерий ВКЛЮЧЕНИЯ, так что
+        # без отдельного счётчика один и тот же человек мог бы занять сразу
+        # оба слота «уборки» — он ведь как был, так и остаётся «занят»
+        used_this_role = {kept[(role.key, s)] for s in range(role.slots) if (role.key, s) in kept}
         for slot in range(role.slots):
             if (role.key, slot) in kept:
                 continue
-            exclude = busy | db.declined_people(schedule_id, role.key) | declined_all
-            candidates = rank_candidates(team_id, role.key, iso_date, exclude)
+            declined = db.declined_people(schedule_id, role.key) | declined_all | used_this_role
+            candidates = rank_candidates(team_id, role.key, iso_date, busy, declined)
             if candidates:
                 person = candidates[0]
                 busy.add(person["id"])
+                used_this_role.add(person["id"])
                 db.put_assignment(schedule_id, role.key, slot, person["id"], "pending")
             else:
                 db.put_assignment(schedule_id, role.key, slot, None, "vacant")
@@ -131,11 +157,19 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     return schedule_id
 
 
-def find_replacement(schedule_id: int, role: str, iso_date: str) -> Optional[int]:
+def find_replacement(schedule_id: int, role: str, slot: int, iso_date: str) -> Optional[int]:
     """Кого позвать вместо отказавшегося: тот, кто точно умеет это служение."""
     sched = db.get_schedule_by_id(schedule_id)
-    exclude = db.busy_people(schedule_id) | db.declined_people(schedule_id)
-    candidates = rank_candidates(sched["team_id"], role, iso_date, exclude)
+    busy = db.busy_people(schedule_id)
+    # тот, кто и так уже стоит в другом слоте этой же роли, не годится в
+    # замену этому слоту (важно для pick_from_serving, где busy — критерий
+    # включения, а не исключения)
+    same_role_others = {
+        a["person_id"] for a in db.assignments_of(schedule_id)
+        if a["role"] == role and a["slot"] != slot and a["person_id"]
+    }
+    declined = db.declined_people(schedule_id) | same_role_others
+    candidates = rank_candidates(sched["team_id"], role, iso_date, busy, declined)
     return candidates[0]["id"] if candidates else None
 
 
