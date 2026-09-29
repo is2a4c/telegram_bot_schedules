@@ -104,12 +104,13 @@ ROLE_HELP = (
     "Количество слотов можно не указывать — возьму 1."
 )
 
-CURATOR_HELP = (
-    "<b>Назначить куратора</b>\n\n"
+WHO_HELP = (
     "Перешли мне любое его сообщение — самый надёжный способ, id возьму сразу.\n"
     "Либо пришли <code>@ник</code> — сработает, если он уже нажимал «Старт» у бота "
     "(иначе я не узнаю его id)."
 )
+
+CURATOR_HELP = "<b>Назначить куратора</b>\n\n" + WHO_HELP
 
 ROSTER_TEXT = (
     "<b>Кто в команде</b>\nВыбери человека, чтобы назначить служения.\n"
@@ -138,17 +139,39 @@ def can_manage(team_id: int, user_id: int) -> bool:
     return bool(team and team["curator_tg_id"] == user_id)
 
 
+def role_scope(team_id: int, user_id: int) -> Optional[set]:
+    """Чем в команде может управлять пользователь: None — всей командой
+    (суперадмин/куратор команды), иначе — ключи ролей, которые он курирует
+    (пустое множество — ничем)."""
+    if can_manage(team_id, user_id):
+        return None
+    return db.curated_roles(team_id, user_id)
+
+
+def can_view(team_id: int, user_id: int) -> bool:
+    """Открыть команду: целиком или хотя бы как куратор одной из её ролей."""
+    return role_scope(team_id, user_id) != set()
+
+
+def can_manage_role(team_id: int, role_key: str, user_id: int) -> bool:
+    scope = role_scope(team_id, user_id)
+    return scope is None or role_key in scope
+
+
 def has_console_access(user_id: int) -> bool:
     if is_superadmin(user_id):
+        return True
+    if db.teams_with_curated_roles(user_id):
         return True
     return any(t["curator_tg_id"] == user_id for t in db.all_teams())
 
 
 def accessible_teams(user_id: int) -> list:
-    """Команды, которыми может управлять этот пользователь."""
+    """Команды, которые этот пользователь может открыть (целиком или как куратор роли)."""
     if is_superadmin(user_id):
         return db.all_teams()
-    return [t for t in db.all_teams() if t["curator_tg_id"] == user_id]
+    by_role = db.teams_with_curated_roles(user_id)
+    return [t for t in db.all_teams() if t["curator_tg_id"] == user_id or t["id"] in by_role]
 
 
 async def show_teams_screen(event: Union[CallbackQuery, Message], user_id: int):
@@ -165,15 +188,21 @@ async def show_teams_screen(event: Union[CallbackQuery, Message], user_id: int):
         await event.answer(text, reply_markup=markup)
 
 
-async def require_team(event: Union[CallbackQuery, Message], state: FSMContext) -> Optional[int]:
+async def require_team(
+    event: Union[CallbackQuery, Message], state: FSMContext, role_curator_ok: bool = False
+) -> Optional[int]:
     """Команда должна быть выбрана заранее — тапом по ней в списке команд
     (это записывается в FSM-контекст при открытии карточки команды, см. cb_team).
     Если контекст потерян или доступ к этой команде пропал — просто
-    возвращаем к списку команд."""
+    возвращаем к списку команд.
+
+    role_curator_ok — экран доступен и куратору роли (он видит команду, но
+    менять может только своё — это проверяет уже сам обработчик)."""
     data = await state.get_data()
     team_id = data.get("team_id")
     uid = event.from_user.id
-    if team_id is not None and can_manage(team_id, uid):
+    allowed = can_view if role_curator_ok else can_manage
+    if team_id is not None and allowed(team_id, uid):
         return team_id
     await show_teams_screen(event, uid)
     if isinstance(event, CallbackQuery):
@@ -188,12 +217,15 @@ def ask_keyboard(assignment_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
-async def notify_team(team_id: int, text: str, markup=None):
-    """Написать куратору команды и всем суперадминам; недоступность одного не мешает остальным."""
+async def notify_team(team_id: int, text: str, markup=None, role: Optional[str] = None):
+    """Написать куратору команды и всем суперадминам (а если событие про
+    конкретную роль — ещё и её кураторам); недоступность одного не мешает остальным."""
     team = db.get_team(team_id)
     recipients = set(ADMINS)
     if team and team["curator_tg_id"]:
         recipients.add(team["curator_tg_id"])
+    if role:
+        recipients.update(db.role_curators(team_id, role))
     for admin_id in recipients:
         try:
             await bot.send_message(admin_id, text, reply_markup=markup)
@@ -222,6 +254,7 @@ async def ask_person(assignment_id: int) -> bool:
             a["team_id"],
             f"⚠️ {esc(a['name'])} не нажимал «Старт» у бота — спроси его сам "
             f"про «{title}» на {scheduler.human_date(a['date'])}.",
+            role=a["role"],
         )
         return False
     text = (
@@ -237,6 +270,7 @@ async def ask_person(assignment_id: int) -> bool:
             a["team_id"],
             f"⚠️ Не смог написать {esc(a['name'])} — скорее всего, он не нажимал «Старт». "
             "Спроси его сам.",
+            role=a["role"],
         )
         return False
     db.mark_asked(assignment_id, datetime.now().isoformat(timespec="seconds"))
@@ -278,7 +312,9 @@ async def on_answer(cb: CallbackQuery):
         await cb.message.edit_text(
             f"{cb.message.html_text}\n\n✅ Записал: ты служишь <b>{title}</b> {human}. Спасибо!"
         )
-        await notify_team(a["team_id"], f"✅ {esc(a['name'])} подтвердил «{title}» на {human}.")
+        await notify_team(
+            a["team_id"], f"✅ {esc(a['name'])} подтвердил «{title}» на {human}.", role=a["role"]
+        )
         await cb.answer()
         return
 
@@ -298,6 +334,7 @@ async def on_answer(cb: CallbackQuery):
             f"🚨 {esc(a['name'])} не может «{title}» на {human}, "
             "а замены среди умеющих нет. Нужно решить вручную.",
             markup=kb.open_schedule(a["date"]),
+            role=a["role"],
         )
         return
 
@@ -310,6 +347,7 @@ async def on_answer(cb: CallbackQuery):
     await notify_team(
         a["team_id"],
         f"🔄 {esc(a['name'])} не может «{title}» на {human}. Спрашиваю {esc(person['name'])}.",
+        role=a["role"],
     )
     await ask_person(new_a["id"])
 
@@ -339,6 +377,7 @@ async def send_reminder(a) -> bool:
             a["team_id"],
             f"🔔 {esc(a['name'])} молчит про «{title}» на {human} "
             f"после {REMIND_MAX} напоминани(й). Дальше не тревожу — стоит спросить лично.",
+            role=a["role"],
         )
     return True
 
@@ -526,7 +565,7 @@ def learned_text(team_id: int) -> str:
 
 @dp.callback_query(F.data == "list")
 async def cb_list(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     if not db.all_people(team_id):
@@ -539,8 +578,17 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
         )
         await cb.answer()
         return
-    await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(team_id))
+    await cb.message.edit_text(ROSTER_TEXT, reply_markup=roster_kb(team_id, cb.from_user.id))
     await cb.answer()
+
+
+def roster_kb(team_id: int, user_id: int) -> InlineKeyboardMarkup:
+    return kb.roster(team_id, full=can_manage(team_id, user_id))
+
+
+def person_kb(person_id: int, team_id: int, user_id: int) -> InlineKeyboardMarkup:
+    """Карточка человека: куратору роли — только переключатели его ролей."""
+    return kb.person(person_id, team_id, role_scope(team_id, user_id))
 
 
 def person_text(person_id: int) -> str:
@@ -559,12 +607,14 @@ def person_text(person_id: int) -> str:
 async def cb_person(cb: CallbackQuery, state: FSMContext):
     pid = int(cb.data.split(":")[1])
     p = db.get_person(pid)
-    if not p or not can_manage(p["team_id"], cb.from_user.id):
+    if not p or not can_view(p["team_id"], cb.from_user.id):
         return
     # цель отмены RenamePerson — сбросить, иначе зависшее ожидание текста
     # перехватит следующее не связанное с формой сообщение
     await state.set_state(None)
-    await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid, p["team_id"]))
+    await cb.message.edit_text(
+        person_text(pid), reply_markup=person_kb(pid, p["team_id"], cb.from_user.id)
+    )
     await cb.answer()
 
 
@@ -573,7 +623,7 @@ async def cb_skill(cb: CallbackQuery):
     _, pid, role_key = cb.data.split(":")
     pid = int(pid)
     p = db.get_person(pid)
-    if not p or not can_manage(p["team_id"], cb.from_user.id):
+    if not p or not can_manage_role(p["team_id"], role_key, cb.from_user.id):
         return
     st = kb.skill_state(pid, role_key)
     if st is None:
@@ -585,7 +635,7 @@ async def cb_skill(cb: CallbackQuery):
     else:
         db.drop_skill(pid, role_key)
         note = "убрал"
-    await cb.message.edit_reply_markup(reply_markup=kb.person(pid, p["team_id"]))
+    await cb.message.edit_reply_markup(reply_markup=person_kb(pid, p["team_id"], cb.from_user.id))
     role = db.role_by_key(p["team_id"], role_key)
     await cb.answer(f"{role.title if role else role_key}: {note}")
 
@@ -632,7 +682,7 @@ class AddPerson(StatesGroup):
 
 @dp.callback_query(F.data == "add")
 async def cb_add(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     await state.set_state(AddPerson.waiting)
@@ -646,13 +696,13 @@ async def cb_add_cancel(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     team_id = data.get("team_id")
     await state.clear()
-    if team_id is not None and can_manage(team_id, cb.from_user.id):
+    if team_id is not None and can_view(team_id, cb.from_user.id):
         await state.update_data(team_id=team_id)
     else:
-        team_id = await require_team(cb, state)
+        team_id = await require_team(cb, state, role_curator_ok=True)
         if team_id is None:
             return
-    await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(team_id))
+    await cb.message.edit_text(ROSTER_TEXT, reply_markup=roster_kb(team_id, cb.from_user.id))
     await cb.answer("Отменил")
 
 
@@ -674,7 +724,7 @@ def _from_forward(message: Message):
 async def on_add_input(message: Message, state: FSMContext):
     data = await state.get_data()
     team_id = data.get("team_id")
-    if team_id is None or not can_manage(team_id, message.from_user.id):
+    if team_id is None or not can_view(team_id, message.from_user.id):
         await state.clear()
         return
     tg_id, username, name = _from_forward(message)
@@ -700,7 +750,7 @@ async def on_add_input(message: Message, state: FSMContext):
             if existing["team_id"] == team_id:
                 await message.answer(
                     f"{esc(existing['name'])} уже в команде.",
-                    reply_markup=kb.person(existing["id"], team_id),
+                    reply_markup=person_kb(existing["id"], team_id, message.from_user.id),
                 )
             else:
                 await message.answer("Этот telegram-аккаунт уже состоит в другой команде.")
@@ -711,7 +761,8 @@ async def on_add_input(message: Message, state: FSMContext):
                 await state.clear()
                 await state.update_data(team_id=team_id)
                 await message.answer(
-                    f"{esc(p['name'])} уже в команде.", reply_markup=kb.person(p["id"], team_id)
+                    f"{esc(p['name'])} уже в команде.",
+                    reply_markup=person_kb(p["id"], team_id, message.from_user.id),
                 )
                 return
 
@@ -739,7 +790,7 @@ async def on_add_input(message: Message, state: FSMContext):
         )
     await message.answer(
         f"Добавил: <b>{esc(p['name'])}</b>{hint}\n\nТеперь отметь служения.",
-        reply_markup=kb.person(pid, team_id),
+        reply_markup=person_kb(pid, team_id, message.from_user.id),
     )
 
 
@@ -768,7 +819,7 @@ async def cb_delete_person(cb: CallbackQuery):
 
 @dp.callback_query(F.data == "sched")
 async def cb_sched(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     await cb.message.edit_text(
@@ -779,10 +830,12 @@ async def cb_sched(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-def card_text(team_id: int, iso: str) -> str:
+def card_text(team_id: int, iso: str, full: bool = True) -> str:
     s = db.get_schedule(team_id, iso)
     head = f"<b>{scheduler.human_date(iso)}</b>"
     if not s:
+        if not full:
+            return f"{head}\n\nРасписания ещё нет — его соберёт куратор команды или автопилот."
         return f"{head}\n\nРасписания ещё нет. Нажми «Собрать» — подберу людей сам."
     body = esc(scheduler.render(s["id"], draft=True))
     legend = "\n\n✅ подтвердил · ⏳ ждёт ответа · ❌ отказался · ⚠️ некому"
@@ -806,13 +859,20 @@ async def need_schedule(cb: CallbackQuery, team_id: int, iso: str):
     return s
 
 
+def card_view(team_id: int, iso: str, user_id: int) -> tuple:
+    """Текст и кнопки карточки расписания; куратору роли — без общих действий."""
+    full = can_manage(team_id, user_id)
+    return card_text(team_id, iso, full), kb.schedule_card(team_id, iso, full)
+
+
 async def show_card(cb: CallbackQuery, team_id: int, iso: str):
-    await cb.message.edit_text(card_text(team_id, iso), reply_markup=kb.schedule_card(team_id, iso))
+    text, markup = card_view(team_id, iso, cb.from_user.id)
+    await cb.message.edit_text(text, reply_markup=markup)
 
 
 @dp.callback_query(F.data.startswith("sc:"))
 async def cb_card(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     await show_card(cb, team_id, cb.data.split(":", 1)[1])
@@ -911,7 +971,7 @@ async def cb_delete(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("ch:"))
 async def cb_change(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     iso = cb.data.split(":", 1)[1]
@@ -922,17 +982,27 @@ async def cb_change(cb: CallbackQuery, state: FSMContext):
     await state.set_state(None)
     await cb.message.edit_text(
         f"<b>{scheduler.human_date(iso)}</b>\nКого меняем?",
-        reply_markup=kb.slots_menu(team_id, iso),
+        reply_markup=kb.slots_menu(team_id, iso, role_scope(team_id, cb.from_user.id)),
     )
     await cb.answer()
 
 
+async def require_role(cb: CallbackQuery, team_id: int, role_key: str) -> bool:
+    """Куратор роли меняет только слоты своих ролей."""
+    if can_manage_role(team_id, role_key, cb.from_user.id):
+        return True
+    await cb.answer("Это не твоя роль — её меняет куратор команды", show_alert=True)
+    return False
+
+
 @dp.callback_query(F.data.startswith("cs:"))
 async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     _, iso, role_key, slot = cb.data.split(":")
+    if not await require_role(cb, team_id, role_key):
+        return
     s = await need_schedule(cb, team_id, iso)
     if not s:
         return
@@ -1006,10 +1076,12 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("cp:"))
 async def cb_change_person(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id = await require_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
     _, iso, role_key, slot, pid = cb.data.split(":")
+    if not await require_role(cb, team_id, role_key):
+        return
     s = await need_schedule(cb, team_id, iso)
     if not s:
         return
@@ -1381,6 +1453,28 @@ class CuratorForm(StatesGroup):
     waiting = State()
 
 
+class RoleCuratorForm(StatesGroup):
+    waiting = State()
+
+
+def curator_name(tg_id: int) -> str:
+    p = db.get_person_by_tg_id(tg_id)
+    return kb.label(p) if p else f"id {tg_id}"
+
+
+def role_curators_view(team_id: int, role) -> tuple:
+    """Экран кураторов одной роли: текст и кнопки."""
+    ids = db.role_curators(team_id, role.key)
+    who = "\n".join(f"• {esc(curator_name(t))}" for t in ids) or "пока никого"
+    text = (
+        f"<b>Кураторы роли {role.emoji} {esc(role.title)}</b>\n{who}\n\n"
+        "Куратор роли видит расписания и людей команды, но менять может только "
+        "эту роль: ставить и заменять людей в её слотах, отмечать, кто её умеет. "
+        "Уведомления по этой роли тоже приходят ему. Тап по куратору — снять."
+    )
+    return text, kb.role_curators_of(team_id, role.key, [(t, curator_name(t)) for t in ids])
+
+
 def team_text(team) -> str:
     group = (
         esc(team["group_chat_title"] or team["group_chat_id"])
@@ -1450,18 +1544,61 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     )
 
     if action is None:
-        if not can_manage(team_id, cb.from_user.id):
+        uid = cb.from_user.id
+        if not can_view(team_id, uid):
             return
         team = db.get_team(team_id)
         if not team:
             await cb.answer("Команда уже удалена", show_alert=True)
-            await show_teams_screen(cb, cb.from_user.id)
+            await show_teams_screen(cb, uid)
             return
         await state.update_data(team_id=team_id)
+        text = team_text(team)
+        scope = role_scope(team_id, uid)
+        if scope is not None:
+            mine = [r for r in db.roles_for_team(team_id) if r.key in scope]
+            text += "\n\nТы куратор роли: " + ", ".join(
+                f"{r.emoji} {esc(r.title)}" for r in mine
+            )
         await cb.message.edit_text(
-            team_text(team), reply_markup=kb.team_card(team_id, is_superadmin(cb.from_user.id))
+            text, reply_markup=kb.team_card(team_id, is_superadmin(uid), full=scope is None)
         )
         await cb.answer()
+        return
+
+    if action in ("rcur", "rcur_role", "rcur_add", "rcur_del"):
+        if not can_manage(team_id, cb.from_user.id):
+            return
+        if action == "rcur":
+            await cb.message.edit_text(
+                "<b>Кураторы ролей</b>\nВыбери роль, чтобы назначить или снять её кураторов.",
+                reply_markup=kb.role_curators_menu(team_id),
+            )
+            await cb.answer()
+            return
+        role = db.role_by_key(team_id, arg)
+        if not role:
+            await cb.answer("Роли уже нет", show_alert=True)
+            await cb.message.edit_text(
+                "<b>Кураторы ролей</b>", reply_markup=kb.role_curators_menu(team_id)
+            )
+            return
+        if action == "rcur_add":
+            await state.set_state(RoleCuratorForm.waiting)
+            await state.update_data(team_id=team_id, role_key=role.key)
+            await cb.message.edit_text(
+                f"<b>Куратор роли {role.emoji} {esc(role.title)}</b>\n\n{WHO_HELP}",
+                reply_markup=kb.cancel_to(f"tm:{team_id}:rcur_role:{role.key}"),
+            )
+            await cb.answer()
+            return
+        note = None
+        if action == "rcur_del" and len(parts) > 4 and parts[4].lstrip("-").isdigit():
+            db.remove_role_curator(team_id, role.key, int(parts[4]))
+            note = "Снял"
+        text, markup = role_curators_view(team_id, role)
+        await cb.message.edit_text(text, reply_markup=markup)
+        await cb.answer(note)
         return
 
     if action == "roles":
@@ -1641,10 +1778,10 @@ async def on_role_input(message: Message, state: FSMContext):
 async def on_text_role_input(message: Message, state: FSMContext):
     data = await state.get_data()
     team_id, iso = data.get("team_id"), data.get("iso")
-    if team_id is None or not can_manage(team_id, message.from_user.id):
+    role_key, slot = data.get("role_key"), data.get("slot")
+    if team_id is None or not can_manage_role(team_id, role_key, message.from_user.id):
         await state.clear()
         return
-    role_key, slot = data.get("role_key"), data.get("slot")
     text = (message.text or "").strip()
     if not text:
         await message.answer("Пусто. Пришли текстом, кого поставить.")
@@ -1658,15 +1795,14 @@ async def on_text_role_input(message: Message, state: FSMContext):
     db.put_assignment(s["id"], role_key, slot, None, "confirmed", text)
     await state.clear()
     await state.update_data(team_id=team_id)
-    await message.answer(card_text(team_id, iso), reply_markup=kb.schedule_card(team_id, iso))
+    text, markup = card_view(team_id, iso, message.from_user.id)
+    await message.answer(text, reply_markup=markup)
 
 
-@dp.message(CuratorForm.waiting)
-async def on_curator_input(message: Message, state: FSMContext):
-    if not is_superadmin(message.from_user.id):
-        return
-    data = await state.get_data()
-    team_id = data.get("team_id")
+async def resolve_tg_id(message: Message, team_id: int) -> Optional[int]:
+    """tg id из пересланного сообщения, числа или @ника (ник — только если
+    человек из этой команды уже жал «Старт»). None — не вышло, причину уже
+    написали в ответ."""
     tg_id, username, _name = _from_forward(message)
     if tg_id is None and username is None:
         text = (message.text or "").strip()
@@ -1676,7 +1812,7 @@ async def on_curator_input(message: Message, state: FSMContext):
             tg_id = int(text)
         else:
             await message.answer("Не понял. Перешли сообщение или пришли @ник/id.")
-            return
+            return None
     if tg_id is None and username:
         person = next(
             (p for p in db.all_people(team_id) if (p["username"] or "").lower() == username.lower()),
@@ -1688,7 +1824,18 @@ async def on_curator_input(message: Message, state: FSMContext):
                 f"Пока не знаю id @{username} — он должен хотя бы раз нажать «Старт» у "
                 "бота. Попроси его сделать это и пришли ник ещё раз."
             )
-            return
+    return tg_id
+
+
+@dp.message(CuratorForm.waiting)
+async def on_curator_input(message: Message, state: FSMContext):
+    if not is_superadmin(message.from_user.id):
+        return
+    data = await state.get_data()
+    team_id = data.get("team_id")
+    tg_id = await resolve_tg_id(message, team_id)
+    if tg_id is None:
+        return
     db.set_team_curator(team_id, tg_id)
     await state.clear()
     await state.update_data(team_id=team_id)
@@ -1697,6 +1844,38 @@ async def on_curator_input(message: Message, state: FSMContext):
         f"Куратор команды «{esc(team['name'])}» назначен.",
         reply_markup=kb.team_card(team_id, True),
     )
+
+
+@dp.message(RoleCuratorForm.waiting)
+async def on_role_curator_input(message: Message, state: FSMContext):
+    data = await state.get_data()
+    team_id, key = data.get("team_id"), data.get("role_key")
+    if team_id is None or not can_manage(team_id, message.from_user.id):
+        await state.clear()
+        return
+    role = db.role_by_key(team_id, key)
+    if not role:
+        await state.clear()
+        await state.update_data(team_id=team_id)
+        await message.answer("Этой роли уже нет.", reply_markup=kb.role_curators_menu(team_id))
+        return
+    tg_id = await resolve_tg_id(message, team_id)
+    if tg_id is None:
+        return
+    db.add_role_curator(team_id, key, tg_id)
+    await state.clear()
+    await state.update_data(team_id=team_id)
+    team = db.get_team(team_id)
+    try:
+        await bot.send_message(
+            tg_id,
+            f"Тебя назначили куратором роли {role.emoji} «{esc(role.title)}» в команде "
+            f"«{esc(team['name'])}». Открой /menu — там её расписание и люди.",
+        )
+    except Exception as e:
+        log.warning("не отправил уведомление куратору роли %s: %s", tg_id, e)
+    text, markup = role_curators_view(team_id, role)
+    await message.answer(f"Готово: {esc(curator_name(tg_id))} — куратор роли.\n\n{text}", reply_markup=markup)
 
 
 # ---------- переименование человека ----------
