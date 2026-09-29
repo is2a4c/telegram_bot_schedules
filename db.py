@@ -36,6 +36,16 @@ CREATE TABLE IF NOT EXISTS roles (
 );
 CREATE INDEX IF NOT EXISTS idx_roles_team ON roles(team_id);
 
+-- кураторы отдельных ролей: управляют только слотами и навыками своей роли
+-- внутри команды. У роли их может быть несколько, человек может вести несколько ролей.
+CREATE TABLE IF NOT EXISTS role_curators (
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    role    TEXT NOT NULL,
+    tg_id   INTEGER NOT NULL,
+    PRIMARY KEY (team_id, role, tg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_role_curators_tg ON role_curators(tg_id);
+
 CREATE TABLE IF NOT EXISTS people (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     team_id  INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
@@ -553,10 +563,58 @@ def delete_role(team_id: int, key: str):
 
     Прошлые назначения и навыки с этим ключом не трогаем (та же логика, что
     и при удалении человека) — просто роль больше не предлагается и не
-    попадает в новые расписания.
+    попадает в новые расписания. Кураторы этой роли снимаются — курировать
+    больше нечего.
     """
     with conn() as c:
         c.execute("DELETE FROM roles WHERE team_id = ? AND key = ?", (team_id, key))
+        c.execute("DELETE FROM role_curators WHERE team_id = ? AND role = ?", (team_id, key))
+
+
+# ---------- кураторы ролей ----------
+
+def add_role_curator(team_id: int, role: str, tg_id: int):
+    with conn() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO role_curators (team_id, role, tg_id) VALUES (?, ?, ?)",
+            (team_id, role, tg_id),
+        )
+
+
+def remove_role_curator(team_id: int, role: str, tg_id: int):
+    with conn() as c:
+        c.execute(
+            "DELETE FROM role_curators WHERE team_id = ? AND role = ? AND tg_id = ?",
+            (team_id, role, tg_id),
+        )
+
+
+def role_curators(team_id: int, role: str) -> list[int]:
+    """tg id кураторов этой роли в команде."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT tg_id FROM role_curators WHERE team_id = ? AND role = ? ORDER BY rowid",
+            (team_id, role),
+        ).fetchall()
+        return [r["tg_id"] for r in rows]
+
+
+def curated_roles(team_id: int, tg_id: int) -> set[str]:
+    """Ключи ролей команды, которые курирует этот пользователь."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT role FROM role_curators WHERE team_id = ? AND tg_id = ?", (team_id, tg_id)
+        ).fetchall()
+        return {r["role"] for r in rows}
+
+
+def teams_with_curated_roles(tg_id: int) -> set[int]:
+    """Команды, в которых пользователь курирует хотя бы одну роль."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT team_id FROM role_curators WHERE tg_id = ?", (tg_id,)
+        ).fetchall()
+        return {r["team_id"] for r in rows}
 
 
 # ---------- обучение на правках оператора ----------
