@@ -4,8 +4,13 @@ from dataclasses import dataclass
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
-# tg_id админов (через запятую в переменной окружения ADMINS)
-ADMINS = {int(x) for x in os.getenv("ADMINS", "").replace(" ", "").split(",") if x}
+# tg_id админов (через запятую в переменной окружения ADMINS). Хвост после «#»
+# отбрасываем: systemd EnvironmentFile не срезает комментарии в конце строки.
+ADMINS = {
+    int(x)
+    for x in os.getenv("ADMINS", "").split("#", 1)[0].replace(" ", "").split(",")
+    if x.lstrip("-").isdigit()
+}
 
 # Чат/канал, куда публикуется готовое расписание (опционально)
 PUBLISH_CHAT_ID = os.getenv("PUBLISH_CHAT_ID", "")
