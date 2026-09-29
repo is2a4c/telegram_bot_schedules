@@ -3,3 +3,7 @@ __pycache__/
 *.db
 .env
 people.json
+*.db-shm
+*.db-wal
+*.db.bak-*
+*.log
