@@ -45,6 +45,8 @@ def skill_state(person_id: int, role_key: str):
 def skills_short(person_id: int, team_id: int) -> str:
     parts = []
     for r in db.roles_for_team(team_id):
+        if r.text_input:
+            continue
         st = skill_state(person_id, r.key)
         if st is True:
             parts.append(r.emoji)
@@ -81,6 +83,8 @@ def delete_confirm(person_id: int) -> InlineKeyboardMarkup:
 def person(person_id: int, team_id: int) -> InlineKeyboardMarkup:
     rows = []
     for r in db.roles_for_team(team_id):
+        if r.text_input:
+            continue
         st = skill_state(person_id, r.key)
         mark = {True: "✅ основное", False: "➕ подмена", None: "—"}[st]
         rows.append([btn(f"{r.emoji} {r.title}: {mark}", f"sk:{person_id}:{r.key}")])
@@ -169,7 +173,10 @@ def slots_menu(team_id: int, iso: str) -> InlineKeyboardMarkup:
         role = db.role_by_key(team_id, a["role"])
         title = role.title if role else a["role"]
         emoji = role.emoji if role else "•"
-        who = a["name"] if a["person_id"] else "— пусто —"
+        if role and role.text_input:
+            who = a["text_value"] or "— пусто —"
+        else:
+            who = a["name"] if a["person_id"] else "— пусто —"
         rows.append([btn(f"{emoji} {title}: {who}", f"cs:{iso}:{a['role']}:{a['slot']}")])
     rows.append([back(f"sc:{iso}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -289,9 +296,10 @@ def team_delete_confirm(team_id: int) -> InlineKeyboardMarkup:
 def roles_menu(team_id: int) -> InlineKeyboardMarkup:
     rows = []
     for r in db.roles_for_team(team_id):
+        mode_icon = "✍️" if r.text_input else ("👥" if r.pick_from_serving else "🕐")
         rows.append([
             btn(f"{r.emoji} {r.title} ({r.slots})", f"tm:{team_id}:role_edit:{r.key}"),
-            btn("👥" if r.pick_from_serving else "🕐", f"tm:{team_id}:role_mode:{r.key}"),
+            btn(mode_icon, f"tm:{team_id}:role_mode:{r.key}"),
             btn("🗑", f"tm:{team_id}:role_del:{r.key}"),
         ])
     rows.append([btn("➕ Добавить роль", f"tm:{team_id}:role_add")])
@@ -301,6 +309,11 @@ def roles_menu(team_id: int) -> InlineKeyboardMarkup:
 
 def role_form_cancel(team_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("Отмена", f"tm:{team_id}:roles")]])
+
+
+def cancel_to(data: str) -> InlineKeyboardMarkup:
+    """Универсальная кнопка отмены, ведущая на произвольный callback_data."""
+    return InlineKeyboardMarkup(inline_keyboard=[[btn("Отмена", data)]])
 
 
 def role_delete_confirm(team_id: int, key: str) -> InlineKeyboardMarkup:

@@ -426,9 +426,10 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject 
 
 
 @dp.callback_query(F.data == "menu")
-async def cb_menu(cb: CallbackQuery):
+async def cb_menu(cb: CallbackQuery, state: FSMContext):
     if not has_console_access(cb.from_user.id):
         return
+    await state.set_state(None)  # цель отмены TeamForm — не оставлять висящее ожидание текста
     await show_teams_screen(cb, cb.from_user.id)
     await cb.answer()
 
@@ -552,11 +553,14 @@ def person_text(person_id: int) -> str:
 
 
 @dp.callback_query(F.data.startswith("pp:"))
-async def cb_person(cb: CallbackQuery):
+async def cb_person(cb: CallbackQuery, state: FSMContext):
     pid = int(cb.data.split(":")[1])
     p = db.get_person(pid)
     if not p or not can_manage(p["team_id"], cb.from_user.id):
         return
+    # цель отмены RenamePerson — сбросить, иначе зависшее ожидание текста
+    # перехватит следующее не связанное с формой сообщение
+    await state.set_state(None)
     await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid, p["team_id"]))
     await cb.answer()
 
@@ -689,6 +693,7 @@ async def on_add_input(message: Message, state: FSMContext):
         existing = db.get_person_by_tg_id(tg_id)
         if existing:
             await state.clear()
+            await state.update_data(team_id=team_id)
             if existing["team_id"] == team_id:
                 await message.answer(
                     f"{esc(existing['name'])} уже в команде.",
@@ -701,6 +706,7 @@ async def on_add_input(message: Message, state: FSMContext):
         for p in db.all_people(team_id):
             if (p["username"] or "").lower() == username.lower():
                 await state.clear()
+                await state.update_data(team_id=team_id)
                 await message.answer(
                     f"{esc(p['name'])} уже в команде.", reply_markup=kb.person(p["id"], team_id)
                 )
@@ -720,6 +726,7 @@ async def on_add_input(message: Message, state: FSMContext):
         pid = db.add_person(team_id, name or f"@{username}", username, [])
 
     await state.clear()
+    await state.update_data(team_id=team_id)
     p = db.get_person(pid)
     hint = ""
     if not p["tg_id"]:
@@ -907,6 +914,9 @@ async def cb_change(cb: CallbackQuery, state: FSMContext):
     iso = cb.data.split(":", 1)[1]
     if not await need_schedule(cb, team_id, iso):
         return
+    # цель отмены TextRoleForm — сбросить, иначе зависшее ожидание текста
+    # перехватит следующее не связанное с формой сообщение
+    await state.set_state(None)
     await cb.message.edit_text(
         f"<b>{scheduler.human_date(iso)}</b>\nКого меняем?",
         reply_markup=kb.slots_menu(team_id, iso),
@@ -922,6 +932,23 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
     _, iso, role_key, slot = cb.data.split(":")
     s = await need_schedule(cb, team_id, iso)
     if not s:
+        return
+    role = db.role_by_key(team_id, role_key)
+    if role and role.text_input:
+        await state.set_state(TextRoleForm.waiting)
+        await state.update_data(team_id=team_id, iso=iso, role_key=role_key, slot=int(slot))
+        current = next(
+            (a["text_value"] for a in db.assignments_of(s["id"])
+             if a["role"] == role_key and a["slot"] == int(slot)),
+            None,
+        )
+        now = f"\nСейчас: {esc(current)}" if current else ""
+        await cb.message.edit_text(
+            f"<b>{esc(role.title)}</b> на {scheduler.human_date(iso)}\n"
+            f"Пришли текстом, кого поставить (например, имя лидера группы).{now}",
+            reply_markup=kb.cancel_to(f"ch:{iso}"),
+        )
+        await cb.answer()
         return
     busy = db.busy_people(s["id"])
     # тот, кто уже стоит в ДРУГОМ слоте этой же роли, не должен предлагаться
@@ -1343,6 +1370,10 @@ class RoleForm(StatesGroup):
     waiting = State()
 
 
+class TextRoleForm(StatesGroup):
+    waiting = State()
+
+
 class CuratorForm(StatesGroup):
     waiting = State()
 
@@ -1381,7 +1412,10 @@ async def on_team_name(message: Message, state: FSMContext):
         return
     team_id = db.create_team(name)
     for role in DEFAULT_ROLES:
-        db.add_role(team_id, role.emoji, role.title, role.slots, role.plural, key=role.key)
+        db.add_role(
+            team_id, role.emoji, role.title, role.slots, role.plural,
+            key=role.key, text_input=role.text_input,
+        )
     await state.clear()
     await state.update_data(team_id=team_id)
     await message.answer(
@@ -1393,6 +1427,11 @@ async def on_team_name(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("tm:"))
 async def cb_team(cb: CallbackQuery, state: FSMContext):
+    # эти экраны — обычные цели кнопки «Отмена» из форм ролей/куратора (см.
+    # role_form_cancel/curator_form_cancel): без сброса состояния зависшее
+    # ожидание текста продолжало бы перехватывать следующее сообщение
+    # пользователя, даже никак не связанное с формой
+    await state.set_state(None)
     parts = cb.data.split(":")
     team_id = int(parts[1])
     action = parts[2] if len(parts) > 2 else None
@@ -1428,10 +1467,12 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(
             "<b>Роли команды</b>\nЖми на роль, чтобы поменять эмодзи/название/кол-во "
             "слотов, 🗑 — чтобы убрать.\n\n"
-            "🕐/👥 переключает, как искать кандидатов: 🕐 — обычная роль, среди "
-            "свободных в этот день; 👥 — среди уже занятых другим служением в этот "
-            "день (например, «уборка» — нет смысла звать того, кто в этот день и не "
-            "придёт).",
+            "🕐/👥/✍️ переключает, как роль заполняется: 🕐 — обычная роль, кандидаты "
+            "ищутся среди свободных в этот день; 👥 — среди уже занятых другим "
+            "служением в этот день (например, «уборка» — нет смысла звать того, кто "
+            "в этот день и не придёт); ✍️ — из ростера никого не подбираю, ты сам "
+            "вписываешь текст (например, имя лидера группы прославления — оно "
+            "меняется каждую неделю и не обязано быть человеком из команды).",
             reply_markup=kb.roles_menu(team_id),
         )
         await cb.answer()
@@ -1440,16 +1481,17 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     if action == "role_mode":
         if not is_superadmin(cb.from_user.id):
             return
-        new_value = db.toggle_pick_from_serving(team_id, arg)
-        if new_value is None:
+        mode = db.cycle_role_mode(team_id, arg)
+        if mode is None:
             await cb.answer("Роли уже нет", show_alert=True)
             await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
             return
         await cb.message.edit_reply_markup(reply_markup=kb.roles_menu(team_id))
-        await cb.answer(
-            "Теперь среди уже занятых другим служением" if new_value
-            else "Теперь среди свободных в этот день"
-        )
+        await cb.answer({
+            "serving": "Теперь среди уже занятых другим служением",
+            "text": "Теперь текст от куратора — из ростера никого не подбираю",
+            "normal": "Теперь среди свободных в этот день",
+        }[mode])
         return
 
     if action == "role_add":
@@ -1588,7 +1630,31 @@ async def on_role_input(message: Message, state: FSMContext):
         db.add_role(team_id, emoji, title, slots, title)
         note = f"Добавил: {emoji} {esc(title)} ({slots})"
     await state.clear()
+    await state.update_data(team_id=team_id)
     await message.answer(note, reply_markup=kb.roles_menu(team_id))
+
+
+@dp.message(TextRoleForm.waiting)
+async def on_text_role_input(message: Message, state: FSMContext):
+    if not is_superadmin(message.from_user.id):
+        return
+    data = await state.get_data()
+    team_id, iso = data.get("team_id"), data.get("iso")
+    role_key, slot = data.get("role_key"), data.get("slot")
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Пусто. Пришли текстом, кого поставить.")
+        return
+    s = db.get_schedule(team_id, iso)
+    if not s:
+        await state.clear()
+        await state.update_data(team_id=team_id)
+        await message.answer("Этого расписания уже нет.", reply_markup=kb.schedules_menu(team_id))
+        return
+    db.put_assignment(s["id"], role_key, slot, None, "confirmed", text)
+    await state.clear()
+    await state.update_data(team_id=team_id)
+    await message.answer(card_text(team_id, iso), reply_markup=kb.schedule_card(team_id, iso))
 
 
 @dp.message(CuratorForm.waiting)
@@ -1621,6 +1687,7 @@ async def on_curator_input(message: Message, state: FSMContext):
             return
     db.set_team_curator(team_id, tg_id)
     await state.clear()
+    await state.update_data(team_id=team_id)
     team = db.get_team(team_id)
     await message.answer(
         f"Куратор команды «{esc(team['name'])}» назначен.",
@@ -1663,6 +1730,7 @@ async def on_rename_input(message: Message, state: FSMContext):
         return
     db.rename(pid, name)
     await state.clear()
+    await state.update_data(team_id=p["team_id"])
     await message.answer(
         f"Теперь это <b>{esc(name)}</b>.", reply_markup=kb.person(pid, p["team_id"])
     )

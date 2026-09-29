@@ -20,7 +20,7 @@ def _resolve_team(name: Optional[str]) -> int:
             return existing["id"]
         team_id = db.create_team(name)
         for r in DEFAULT_ROLES:
-            db.add_role(team_id, r.emoji, r.title, r.slots, r.plural, key=r.key)
+            db.add_role(team_id, r.emoji, r.title, r.slots, r.plural, key=r.key, text_input=r.text_input)
         print(f"создана команда «{name}» (#{team_id}) с типовым набором ролей")
         return team_id
     if len(teams) == 1:
@@ -28,7 +28,7 @@ def _resolve_team(name: Optional[str]) -> int:
     if not teams:
         team_id = db.create_team("По умолчанию")
         for r in DEFAULT_ROLES:
-            db.add_role(team_id, r.emoji, r.title, r.slots, r.plural, key=r.key)
+            db.add_role(team_id, r.emoji, r.title, r.slots, r.plural, key=r.key, text_input=r.text_input)
         return team_id
     raise SystemExit(
         "Команд несколько — укажи, кого заполняем: python3 seed.py people.json \"Название\""

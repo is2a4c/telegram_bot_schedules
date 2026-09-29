@@ -120,19 +120,33 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     schedule_id = db.create_schedule(team_id, iso_date)
 
     kept: dict = {}
+    kept_text: dict = {}
     if keep_confirmed:
         for a in db.assignments_of(schedule_id):
             if a["status"] == "confirmed" and a["person_id"]:
                 kept[(a["role"], a["slot"])] = a["person_id"]
+            elif a["status"] == "confirmed" and a["text_value"]:
+                kept_text[(a["role"], a["slot"])] = a["text_value"]
 
     busy = set(kept.values())
     declined_all = db.declined_people(schedule_id)
 
     # роли pick_from_serving («уборка» и т.п.) заполняем последними — иначе
     # кандидатов набирать не из кого: busy ещё пуст, пока не разобраны
-    # обычные роли
-    roles = db.roles_for_team(team_id)
-    roles = [r for r in roles if not r.pick_from_serving] + [r for r in roles if r.pick_from_serving]
+    # обычные роли. text_input-роли («группа прославления» и т.п.) в подборе
+    # кандидатов не участвуют вообще — их вписывает куратор вручную.
+    all_roles = db.roles_for_team(team_id)
+    text_roles = [r for r in all_roles if r.text_input]
+    roles = [r for r in all_roles if not r.pick_from_serving and not r.text_input]
+    roles += [r for r in all_roles if r.pick_from_serving and not r.text_input]
+
+    for role in text_roles:
+        for slot in range(role.slots):
+            text_value = kept_text.get((role.key, slot))
+            if text_value:
+                db.put_assignment(schedule_id, role.key, slot, None, "confirmed", text_value)
+            else:
+                db.put_assignment(schedule_id, role.key, slot, None, "vacant")
 
     for role in roles:
         # для обычной роли занятость (busy) сама исключает повтор в её же
@@ -179,6 +193,12 @@ def _mention(row) -> str:
     return row["name"]
 
 
+def _who(a, role) -> str:
+    if role.text_input:
+        return a["text_value"] or "— не указано —"
+    return _mention(a) if a["person_id"] else "— нужен человек —"
+
+
 def render(schedule_id: int, draft: bool = False) -> str:
     """Текст расписания в привычном формате."""
     sched = db.get_schedule_by_id(schedule_id)
@@ -194,13 +214,13 @@ def render(schedule_id: int, draft: bool = False) -> str:
             continue
         if role.slots == 1:
             a = items[0]
-            who = _mention(a) if a["person_id"] else "— нужен человек —"
+            who = _who(a, role)
             mark = _status_mark(a, draft)
             lines.append(f"{role.emoji} {role.title} • {who}{mark}")
         else:
             lines.append(f"{role.emoji} {role.plural}: ")
             for a in items:
-                who = _mention(a) if a["person_id"] else "— нужен человек —"
+                who = _who(a, role)
                 mark = _status_mark(a, draft)
                 lines.append(f"    • {who}{mark}")
         lines.append("")

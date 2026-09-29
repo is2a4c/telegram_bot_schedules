@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS roles (
     plural     TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
     pick_from_serving INTEGER NOT NULL DEFAULT 0,
+    text_input INTEGER NOT NULL DEFAULT 0,
     UNIQUE (team_id, key)
 );
 CREATE INDEX IF NOT EXISTS idx_roles_team ON roles(team_id);
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS assignments (
     asked_at    TEXT,
     reminded_at TEXT,
     remind_count INTEGER NOT NULL DEFAULT 0,
+    text_value  TEXT,                        -- значение text_input-роли (например, имя лидера группы)
     UNIQUE (schedule_id, role, slot)
 );
 """
@@ -127,16 +129,50 @@ def init():
             c.execute(
                 "ALTER TABLE assignments ADD COLUMN remind_count INTEGER NOT NULL DEFAULT 0"
             )
+        if "text_value" not in cols:
+            c.execute("ALTER TABLE assignments ADD COLUMN text_value TEXT")
         role_cols = {r["name"] for r in c.execute("PRAGMA table_info(roles)")}
         if "pick_from_serving" not in role_cols:
             c.execute(
                 "ALTER TABLE roles ADD COLUMN pick_from_serving INTEGER NOT NULL DEFAULT 0"
             )
+        if "text_input" not in role_cols:
+            c.execute(
+                "ALTER TABLE roles ADD COLUMN text_input INTEGER NOT NULL DEFAULT 0"
+            )
     _migrate_to_teams()
     _fix_dangling_schedule_fk()
+    _seed_worship_role()
     with conn() as c:
         c.execute("CREATE INDEX IF NOT EXISTS idx_people_team ON people(team_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_team_date ON schedules(team_id, date)")
+
+
+def _seed_worship_role():
+    """Разово добавить «Группа прославления» тем командам, у которых её ещё нет —
+    эта роль появилась позже типового набора DEFAULT_ROLES, у команд, заведённых
+    раньше, её взять неоткуда, кроме как досеять сюда."""
+    worship = next((r for r in DEFAULT_ROLES if r.key == "worship"), None)
+    if not worship:
+        return
+    with conn() as c:
+        team_ids = [r["id"] for r in c.execute("SELECT id FROM teams")]
+        for team_id in team_ids:
+            exists = c.execute(
+                "SELECT 1 FROM roles WHERE team_id = ? AND key = ?", (team_id, worship.key)
+            ).fetchone()
+            if exists:
+                continue
+            max_order = c.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM roles WHERE team_id = ?", (team_id,)
+            ).fetchone()[0]
+            c.execute(
+                """INSERT INTO roles
+                       (team_id, key, emoji, title, slots, plural, sort_order, text_input)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                (team_id, worship.key, worship.emoji, worship.title, worship.slots,
+                 worship.plural, max_order + 1),
+            )
 
 
 # ---------- миграция с одиночной схемы (одна команда на весь бот) ----------
@@ -183,9 +219,10 @@ def _migrate_to_teams():
             if role.key in existing_roles:
                 continue
             c.execute(
-                """INSERT INTO roles (team_id, key, emoji, title, slots, plural, sort_order)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (team_id, role.key, role.emoji, role.title, role.slots, role.plural, i),
+                """INSERT INTO roles (team_id, key, emoji, title, slots, plural, sort_order, text_input)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (team_id, role.key, role.emoji, role.title, role.slots, role.plural, i,
+                 1 if role.text_input else 0),
             )
 
     if "team_id" not in schedules_cols:
@@ -421,7 +458,8 @@ def roles_for_team(team_id: int) -> list[Role]:
             "SELECT * FROM roles WHERE team_id = ? ORDER BY sort_order, id", (team_id,)
         ).fetchall()
     return [
-        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["pick_from_serving"]))
+        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"],
+             bool(r["pick_from_serving"]), bool(r["text_input"]))
         for r in rows
     ]
 
@@ -432,7 +470,8 @@ def role_by_key(team_id: int, key: str) -> Optional[Role]:
             "SELECT * FROM roles WHERE team_id = ? AND key = ?", (team_id, key)
         ).fetchone()
     return (
-        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["pick_from_serving"]))
+        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"],
+             bool(r["pick_from_serving"]), bool(r["text_input"]))
         if r else None
     )
 
@@ -440,6 +479,7 @@ def role_by_key(team_id: int, key: str) -> Optional[Role]:
 def add_role(
     team_id: int, emoji: str, title: str, slots: int,
     plural: Optional[str] = None, key: Optional[str] = None,
+    text_input: bool = False,
 ) -> str:
     """key — если задан явно, используется как есть (например, при заполнении
     команды типовым набором ролей — тогда ключи предсказуемы и годятся для
@@ -458,9 +498,9 @@ def add_role(
             "SELECT COALESCE(MAX(sort_order), -1) FROM roles WHERE team_id = ?", (team_id,)
         ).fetchone()[0]
         c.execute(
-            """INSERT INTO roles (team_id, key, emoji, title, slots, plural, sort_order)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (team_id, key, emoji, title, slots, plural or title, max_order + 1),
+            """INSERT INTO roles (team_id, key, emoji, title, slots, plural, sort_order, text_input)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (team_id, key, emoji, title, slots, plural or title, max_order + 1, 1 if text_input else 0),
         )
         return key
 
@@ -487,19 +527,25 @@ def update_role(
         )
 
 
-def toggle_pick_from_serving(team_id: int, key: str) -> Optional[bool]:
-    """Переключить «искать среди свободных» / «искать среди уже занятых» и
-    вернуть новое значение (None, если такой роли нет)."""
+def cycle_role_mode(team_id: int, key: str) -> Optional[str]:
+    """Переключить, как роль заполняется — по кругу: обычная ("normal") →
+    «среди уже занятых» ("serving") → «текст от куратора» ("text") → снова
+    обычная. Возвращает новый режим (None, если такой роли нет)."""
     role = role_by_key(team_id, key)
     if not role:
         return None
-    new_value = not role.pick_from_serving
+    if role.text_input:
+        new_serving, new_text, mode = False, False, "normal"
+    elif role.pick_from_serving:
+        new_serving, new_text, mode = False, True, "text"
+    else:
+        new_serving, new_text, mode = True, False, "serving"
     with conn() as c:
         c.execute(
-            "UPDATE roles SET pick_from_serving = ? WHERE team_id = ? AND key = ?",
-            (1 if new_value else 0, team_id, key),
+            "UPDATE roles SET pick_from_serving = ?, text_input = ? WHERE team_id = ? AND key = ?",
+            (1 if new_serving else 0, 1 if new_text else 0, team_id, key),
         )
-    return new_value
+    return mode
 
 
 def delete_role(team_id: int, key: str):
@@ -886,18 +932,22 @@ def recent_schedules(team_id: int, limit: int, before_date: str) -> list[sqlite3
 
 # ---------- назначения ----------
 
-def put_assignment(schedule_id: int, role: str, slot: int, person_id: Optional[int], status: str):
+def put_assignment(
+    schedule_id: int, role: str, slot: int, person_id: Optional[int], status: str,
+    text_value: Optional[str] = None,
+):
     with conn() as c:
         c.execute(
-            """INSERT INTO assignments (schedule_id, role, slot, person_id, status)
-               VALUES (?, ?, ?, ?, ?)
+            """INSERT INTO assignments (schedule_id, role, slot, person_id, status, text_value)
+               VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(schedule_id, role, slot)
                DO UPDATE SET person_id = excluded.person_id,
                              status = excluded.status,
+                             text_value = excluded.text_value,
                              asked_at = NULL,
                              reminded_at = NULL,
                              remind_count = 0""",
-            (schedule_id, role, slot, person_id, status),
+            (schedule_id, role, slot, person_id, status, text_value),
         )
 
 
