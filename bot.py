@@ -125,7 +125,10 @@ def esc(text) -> str:
 # ---------- права ----------
 
 def is_superadmin(user_id: int) -> bool:
-    return not ADMINS or user_id in ADMINS
+    # Никакого «ADMINS пуст — значит, админы все»: это наследие одиночного
+    # режима, в мультикомандном оно делало любого куратора суперадмином и
+    # открывало ему чужие команды. Без ADMINS суперадминов просто нет.
+    return user_id in ADMINS
 
 
 def can_manage(team_id: int, user_id: int) -> bool:
@@ -643,7 +646,7 @@ async def cb_add_cancel(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     team_id = data.get("team_id")
     await state.clear()
-    if team_id is not None:
+    if team_id is not None and can_manage(team_id, cb.from_user.id):
         await state.update_data(team_id=team_id)
     else:
         team_id = await require_team(cb, state)
@@ -1288,13 +1291,13 @@ async def handle_group_start(message: Message, command: Optional[CommandObject])
     """Обработка автосообщения «/start <payload>», которое Telegram шлёт в группу
     сразу после того, как её добавили по диплинку (see group_link_url)."""
     args = (command.args if command else "") or ""
-    if not args or not is_superadmin(message.from_user.id):
+    if not args:
         return
     kind, _, raw_id = args.partition("_")
     if kind not in ("link", "pub") or not raw_id.isdigit():
         return
     team_id = int(raw_id)
-    if not db.get_team(team_id):
+    if not db.get_team(team_id) or not can_manage(team_id, message.from_user.id):
         return
     await _finish_group_pending(
         message.from_user.id, kind, team_id, message.chat.id, message.chat.title,
@@ -1636,10 +1639,11 @@ async def on_role_input(message: Message, state: FSMContext):
 
 @dp.message(TextRoleForm.waiting)
 async def on_text_role_input(message: Message, state: FSMContext):
-    if not is_superadmin(message.from_user.id):
-        return
     data = await state.get_data()
     team_id, iso = data.get("team_id"), data.get("iso")
+    if team_id is None or not can_manage(team_id, message.from_user.id):
+        await state.clear()
+        return
     role_key, slot = data.get("role_key"), data.get("slot")
     text = (message.text or "").strip()
     if not text:
@@ -1806,6 +1810,11 @@ async def main():
     db.init()
     if not BOT_TOKEN:
         raise SystemExit("Не задан BOT_TOKEN")
+    if not ADMINS:
+        log.warning(
+            "ADMINS пуст — суперадминов нет: создавать команды и назначать кураторов "
+            "некому. Впиши свой tg id в ADMINS в .env и перезапусти бота."
+        )
     # Сеть здесь бывает нестабильна (см. deploy/README.md) — если get_me не
     # прошёл, не роняем весь процесс, а пробуем ещё несколько раз. Диплинк-
     # кнопки заработают чуть позже (username подхватится и в heartbeat_loop).
