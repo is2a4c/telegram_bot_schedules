@@ -978,13 +978,26 @@ async def cb_publish(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("dl:"))
 async def cb_delete(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    # подтверждение несёт team_id: пока оно открыто, кнопка уведомления
+    # могла переключить текущую команду
+    team_id, iso = await require_schedule_team(cb, state)
     if team_id is None:
         return
-    iso = cb.data.split(":", 1)[1]
-    s = db.get_schedule(team_id, iso)
-    if s:
-        db.delete_schedule(s["id"])
+    s = await need_schedule(cb, team_id, iso)
+    if not s:
+        return
+    if not cb.data.endswith(":yes"):
+        team = db.get_team(team_id)
+        await cb.message.edit_text(
+            f"Удалить расписание «{esc(team['name'])}» на "
+            f"<b>{scheduler.human_date(iso)}</b>?\n\n"
+            "Пропадут назначения и ответы людей, кнопки в уже отправленных "
+            "вопросах перестанут работать.",
+            reply_markup=kb.schedule_delete_confirm(team_id, iso),
+        )
+        await cb.answer()
+        return
+    db.delete_schedule(s["id"])
     await cb.message.edit_text(
         "<b>Ближайшие служения</b>\nВыбери дату.", reply_markup=kb.schedules_menu(team_id)
     )
