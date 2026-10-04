@@ -210,6 +210,31 @@ async def require_team(
     return None
 
 
+async def require_schedule_team(
+    cb: CallbackQuery, state: FSMContext, role_curator_ok: bool = False
+) -> tuple:
+    """(team_id, дата) из кнопки «xx:<дата>[:<team_id>]».
+
+    Кнопки уведомлений несут team_id сами: к нажатию в FSM может быть выбрана
+    другая команда (или никакой — после перезапуска), и без него дата
+    открылась бы или опубликовалась у чужой команды."""
+    parts = cb.data.split(":")
+    iso = parts[1]
+    if len(parts) < 3:
+        return await require_team(cb, state, role_curator_ok), iso
+    team_id = int(parts[2])
+    allowed = can_view if role_curator_ok else can_manage
+    if db.get_team(team_id) and allowed(team_id, cb.from_user.id):
+        if (await state.get_data()).get("team_id") != team_id:
+            # открытая форма (куратор, человек, роль) взяла бы team_id из
+            # контекста — после смены команды ввод ушёл бы в чужую
+            await state.set_state(None)
+            await state.update_data(team_id=team_id)
+        return team_id, iso
+    await cb.answer("Эта команда тебе больше недоступна", show_alert=True)
+    return None, iso
+
+
 def ask_keyboard(assignment_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Смогу", callback_data=f"ans:{assignment_id}:yes"),
@@ -296,8 +321,25 @@ async def on_answer(cb: CallbackQuery):
         await cb.answer("Это назначение уже неактуально", show_alert=True)
         return
     if a["tg_id"] != cb.from_user.id:
-        await cb.answer("Это не твой вопрос 🙂", show_alert=True)
-        return
+        # Кнопка помнит слот, а не человека: после «Пересобрать», ручной замены
+        # или отказа в слоте может стоять уже другой. Если нажавший стоит на
+        # этой же роли в этот день в другом слоте — вопрос про то же самое.
+        mine = next(
+            (x for x in db.assignments_of(a["schedule_id"])
+             if x["role"] == a["role"] and x["tg_id"] == cb.from_user.id),
+            None,
+        )
+        if not mine:
+            await cb.answer(
+                "Этот вопрос уже неактуален: на это служение поставили другого.",
+                show_alert=True,
+            )
+            try:
+                await cb.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+            return
+        a = db.get_assignment(mine["id"])
     if a["status"] != "pending":
         await cb.answer("Ты уже отвечал на этот вопрос", show_alert=True)
         return
@@ -333,7 +375,7 @@ async def on_answer(cb: CallbackQuery):
             a["team_id"],
             f"🚨 {esc(a['name'])} не может «{title}» на {human}, "
             "а замены среди умеющих нет. Нужно решить вручную.",
-            markup=kb.open_schedule(a["date"]),
+            markup=kb.open_schedule(a["team_id"], a["date"]),
             role=a["role"],
         )
         return
@@ -872,10 +914,10 @@ async def show_card(cb: CallbackQuery, team_id: int, iso: str):
 
 @dp.callback_query(F.data.startswith("sc:"))
 async def cb_card(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state, role_curator_ok=True)
+    team_id, iso = await require_schedule_team(cb, state, role_curator_ok=True)
     if team_id is None:
         return
-    await show_card(cb, team_id, cb.data.split(":", 1)[1])
+    await show_card(cb, team_id, iso)
     await cb.answer()
 
 
@@ -928,10 +970,9 @@ async def cb_remind(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("pb:"))
 async def cb_publish(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    team_id, iso = await require_schedule_team(cb, state)
     if team_id is None:
         return
-    iso = cb.data.split(":", 1)[1]
     s = await need_schedule(cb, team_id, iso)
     if not s:
         return
@@ -954,13 +995,26 @@ async def cb_publish(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("dl:"))
 async def cb_delete(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
+    # подтверждение несёт team_id: пока оно открыто, кнопка уведомления
+    # могла переключить текущую команду
+    team_id, iso = await require_schedule_team(cb, state)
     if team_id is None:
         return
-    iso = cb.data.split(":", 1)[1]
-    s = db.get_schedule(team_id, iso)
-    if s:
-        db.delete_schedule(s["id"])
+    s = await need_schedule(cb, team_id, iso)
+    if not s:
+        return
+    if not cb.data.endswith(":yes"):
+        team = db.get_team(team_id)
+        await cb.message.edit_text(
+            f"Удалить расписание «{esc(team['name'])}» на "
+            f"<b>{scheduler.human_date(iso)}</b>?\n\n"
+            "Пропадут назначения и ответы людей, кнопки в уже отправленных "
+            "вопросах перестанут работать.",
+            reply_markup=kb.schedule_delete_confirm(team_id, iso),
+        )
+        await cb.answer()
+        return
+    db.delete_schedule(s["id"])
     await cb.message.edit_text(
         "<b>Ближайшие служения</b>\nВыбери дату.", reply_markup=kb.schedules_menu(team_id)
     )

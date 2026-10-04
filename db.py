@@ -455,11 +455,13 @@ _TRANSLIT = str.maketrans({
 
 
 def _slugify(text: str) -> str:
+    """Ключ роли уходит в callback_data кнопок, а там предел 64 байта на всё
+    (например, «tm:<id>:rcur_del:<key>:<tg_id>»): только ASCII и не длиннее 24."""
     slug = text.lower().translate(_TRANSLIT)
-    slug = "".join(ch if ch.isalnum() else "_" for ch in slug).strip("_")
+    slug = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in slug)
     while "__" in slug:
         slug = slug.replace("__", "_")
-    return slug or "role"
+    return slug.strip("_")[:24].rstrip("_") or "role"
 
 
 def roles_for_team(team_id: int) -> list[Role]:
