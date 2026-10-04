@@ -258,15 +258,19 @@ def choice_menu(key: str, values: list, current: int, suffix: str) -> InlineKeyb
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def open_schedule(iso: str) -> InlineKeyboardMarkup:
+# Кнопки уведомлений несут team_id: к нажатию «текущей» может быть другая команда.
+
+def open_schedule(team_id: int, iso: str) -> InlineKeyboardMarkup:
     """Просто открыть карточку — без опасных действий рядом."""
-    return InlineKeyboardMarkup(inline_keyboard=[[btn("👀 Открыть расписание", f"sc:{iso}")]])
-
-
-def publish_prompt(iso: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        btn("📤 Опубликовать", f"pb:{iso}"),
-        btn("👀 Посмотреть", f"sc:{iso}"),
+        btn("👀 Открыть расписание", f"sc:{iso}:{team_id}"),
+    ]])
+
+
+def publish_prompt(team_id: int, iso: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        btn("📤 Опубликовать", f"pb:{iso}:{team_id}"),
+        btn("👀 Посмотреть", f"sc:{iso}:{team_id}"),
     ]])
 
 
