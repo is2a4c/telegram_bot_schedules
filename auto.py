@@ -82,7 +82,7 @@ async def publish_due(team_id: int) -> list:
                         team_id,
                         f"⚠️ Не смог отправить расписание на "
                         f"{scheduler.human_date(s['date'])} в чат: {e}",
-                        markup=kb.publish_prompt(s["date"]),
+                        markup=kb.publish_prompt(team_id, s["date"]),
                     )
                 continue
             db.set_schedule_status(s["id"], "published")
@@ -100,7 +100,7 @@ async def publish_due(team_id: int) -> list:
                 f"🤖 Расписание на {scheduler.human_date(s['date'])} готово.{tail}"
                 f"\n\n<pre>{esc(text)}</pre>",
             )
-            await notify_team(team_id, "Публикуем?", markup=kb.publish_prompt(s["date"]))
+            await notify_team(team_id, "Публикуем?", markup=kb.publish_prompt(team_id, s["date"]))
     return done
 
 

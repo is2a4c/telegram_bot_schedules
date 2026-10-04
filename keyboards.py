@@ -177,6 +177,12 @@ def schedule_card(team_id: int, iso: str, full: bool = True) -> InlineKeyboardMa
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def schedule_delete_confirm(team_id: int, iso: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        btn("Да, удалить", f"dl:{iso}:{team_id}:yes"), btn("Отмена", f"sc:{iso}:{team_id}"),
+    ]])
+
+
 def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKeyboardMarkup:
     """Выбор места в расписании, которое нужно переиграть. roles — только
     слоты этих ролей (куратор роли); None — все."""
@@ -258,15 +264,19 @@ def choice_menu(key: str, values: list, current: int, suffix: str) -> InlineKeyb
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def open_schedule(iso: str) -> InlineKeyboardMarkup:
+# Кнопки уведомлений несут team_id: к нажатию «текущей» может быть другая команда.
+
+def open_schedule(team_id: int, iso: str) -> InlineKeyboardMarkup:
     """Просто открыть карточку — без опасных действий рядом."""
-    return InlineKeyboardMarkup(inline_keyboard=[[btn("👀 Открыть расписание", f"sc:{iso}")]])
-
-
-def publish_prompt(iso: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        btn("📤 Опубликовать", f"pb:{iso}"),
-        btn("👀 Посмотреть", f"sc:{iso}"),
+        btn("👀 Открыть расписание", f"sc:{iso}:{team_id}"),
+    ]])
+
+
+def publish_prompt(team_id: int, iso: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        btn("📤 Опубликовать", f"pb:{iso}:{team_id}"),
+        btn("👀 Посмотреть", f"sc:{iso}:{team_id}"),
     ]])
 
 
