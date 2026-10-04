@@ -177,6 +177,12 @@ def schedule_card(team_id: int, iso: str, full: bool = True) -> InlineKeyboardMa
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def schedule_delete_confirm(team_id: int, iso: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        btn("Да, удалить", f"dl:{iso}:{team_id}:yes"), btn("Отмена", f"sc:{iso}:{team_id}"),
+    ]])
+
+
 def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKeyboardMarkup:
     """Выбор места в расписании, которое нужно переиграть. roles — только
     слоты этих ролей (куратор роли); None — все."""
