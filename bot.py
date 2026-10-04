@@ -321,8 +321,25 @@ async def on_answer(cb: CallbackQuery):
         await cb.answer("Это назначение уже неактуально", show_alert=True)
         return
     if a["tg_id"] != cb.from_user.id:
-        await cb.answer("Это не твой вопрос 🙂", show_alert=True)
-        return
+        # Кнопка помнит слот, а не человека: после «Пересобрать», ручной замены
+        # или отказа в слоте может стоять уже другой. Если нажавший стоит на
+        # этой же роли в этот день в другом слоте — вопрос про то же самое.
+        mine = next(
+            (x for x in db.assignments_of(a["schedule_id"])
+             if x["role"] == a["role"] and x["tg_id"] == cb.from_user.id),
+            None,
+        )
+        if not mine:
+            await cb.answer(
+                "Этот вопрос уже неактуален: на это служение поставили другого.",
+                show_alert=True,
+            )
+            try:
+                await cb.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+            return
+        a = db.get_assignment(mine["id"])
     if a["status"] != "pending":
         await cb.answer("Ты уже отвечал на этот вопрос", show_alert=True)
         return
