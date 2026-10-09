@@ -56,9 +56,9 @@
       "streamSettings": {
         "network": "xhttp",
         "security": "reality",
-        "fingerprint": "firefox",
         "realitySettings": {
           "show": false,
+          "fingerprint": "firefox",
           "serverName": "example.televibe.host",
           "password": "REPLACE_WITH_REALITY_PUBLIC_KEY",
           "shortId": "0000000000000000",
