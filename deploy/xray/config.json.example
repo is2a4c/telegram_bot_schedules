@@ -40,11 +40,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "user4.televibe.host",
+            "address": "example.televibe.host",
             "port": 443,
             "users": [
               {
-                "id": "640685c0-930e-4945-aa36-97f708a328c4",
+                "id": "00000000-0000-0000-0000-000000000000",
                 "encryption": "none",
                 "flow": "",
                 "level": 0
@@ -56,30 +56,22 @@
       "streamSettings": {
         "network": "xhttp",
         "security": "reality",
+        "fingerprint": "firefox",
         "realitySettings": {
           "show": false,
-          "fingerprint": "firefox",
-          "serverName": "user4.televibe.host",
-          "publicKey": "pIXMtCgj44n4A8Q0Xfx5zWSdNrr2ox5KUCF4TgoYwxo",
-          "shortId": "40709165ab61aaca",
+          "serverName": "example.televibe.host",
+          "password": "REPLACE_WITH_REALITY_PUBLIC_KEY",
+          "shortId": "0000000000000000",
           "spiderX": "/"
         },
         "xhttpSettings": {
-          "path": "/api/v2/c8c49642e40501461e8eea22/",
+          "path": "/api/v2/REPLACE_WITH_PATH",
           "mode": "packet-up",
           "extra": {
             "xPaddingBytes": "32-128",
             "uplinkHTTPMethod": "GET"
           }
         }
-      },
-      "xmux": {
-        "maxConcurrency": "32-64",
-        "maxConnections": 0,
-        "cMaxLifetimeMs": 0,
-        "cMaxReuseTimes": "36-96",
-        "hMaxRequestTimes": "320-640",
-        "hMaxReusableSecs": "180-420"
       }
     },
     {
