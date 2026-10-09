@@ -11,8 +11,8 @@ User=mediabot
 # из-за Restart=always, а бот останется без прокси.
 ExecStartPre=/usr/local/bin/xray run -test -c /etc/xray/config.json
 ExecStart=/usr/local/bin/xray run -c /etc/xray/config.json
-# Xray не ловит SIGHUP — reload делаем явным рестартом.
-ExecReload=/bin/systemctl restart xray-client
+# ExecReload нет намеренно: xray не ловит SIGHUP, а systemctl restart из
+# ExecReload убивает собственный control group. Перезапуск — вручную.
 Restart=always
 RestartSec=5
 LimitNOFILE=100000

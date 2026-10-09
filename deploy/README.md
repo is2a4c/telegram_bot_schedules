@@ -159,18 +159,25 @@ bash /opt/media_bot/deploy/xray/install_xray.sh
 ```
 
 Смена туннеля: заполнить `deploy/xray/config.json.example` по новой ссылке —
-`address` и `serverName` из хоста, `id` из UUID, `publicKey`/`shortId` из
-`pbk=`/`sid=`, `xhttpSettings.path` из `path=`, `serverName` из `sni=` — и
-перезалить:
+`address` и `serverName` из хоста, `id` из UUID, `password` из `pbk=`
+(в Xray 26.x это переименованный `publicKey`), `shortId` из `sid=`,
+`xhttpSettings.path` из `path=`, `serverName` из `sni=` — и перезалить:
 
 ```bash
 install -m 640 -o root -g mediabot deploy/xray/config.json /etc/xray/config.json
 systemctl restart xray-client
 ```
 
+Права важны: если конфиг окажется `600 root:root` (обычный дефолт после
+`cp`/`scp`), юнит под `mediabot` не сможет его прочитать и уйдёт в цикл
+рестартов — бот при этом молча останется без прокси.
+
 `network: "xhttp"` с `path` **матчится точно**, лишний слеш в конце даёт 404
 при вроде правильных настройках — переносить из ссылки символ в символ.
 `flow` для XHTTP оставляется пустым (vision с XHTTP несовместим).
+`fingerprint` обязан лежать **внутри** `realitySettings`: на верхнем уровне
+`streamSettings` Xray его молча игнорирует и подставляет Chrome вместо Firefox —
+а `xray run -test` такую ошибку не ловит.
 
 Когда узел ляжет, процесс xray **не упадёт** — он останется `active` и просто
 не сможет соединиться, поэтому `Restart=always` тут не сработает. Помогает
