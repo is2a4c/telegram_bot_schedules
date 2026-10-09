@@ -1,0 +1,106 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": false
+      }
+    },
+    {
+      "tag": "http-in",
+      "listen": "127.0.0.1",
+      "port": 1081,
+      "protocol": "http",
+      "settings": {
+        "auth": "noauth"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"],
+        "routeOnly": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "user4.televibe.host",
+            "port": 443,
+            "users": [
+              {
+                "id": "640685c0-930e-4945-aa36-97f708a328c4",
+                "encryption": "none",
+                "flow": "",
+                "level": 0
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "fingerprint": "firefox",
+          "serverName": "user4.televibe.host",
+          "publicKey": "pIXMtCgj44n4A8Q0Xfx5zWSdNrr2ox5KUCF4TgoYwxo",
+          "shortId": "40709165ab61aaca",
+          "spiderX": "/"
+        },
+        "xhttpSettings": {
+          "path": "/api/v2/c8c49642e40501461e8eea22/",
+          "mode": "packet-up",
+          "extra": {
+            "xPaddingBytes": "32-128",
+            "uplinkHTTPMethod": "GET"
+          }
+        }
+      },
+      "xmux": {
+        "maxConcurrency": "32-64",
+        "maxConnections": 0,
+        "cMaxLifetimeMs": 0,
+        "cMaxReuseTimes": "36-96",
+        "hMaxRequestTimes": "320-640",
+        "hMaxReusableSecs": "180-420"
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {}
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole",
+      "settings": {}
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "type": "field",
+        "ip": ["geoip:private"],
+        "outboundTag": "block"
+      }
+    ]
+  }
+}
