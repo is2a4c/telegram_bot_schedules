@@ -121,12 +121,22 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
 
     kept: dict = {}
     kept_text: dict = {}
-    if keep_confirmed:
-        for a in db.assignments_of(schedule_id):
-            if a["status"] == "confirmed" and a["person_id"]:
-                kept[(a["role"], a["slot"])] = a["person_id"]
-            elif a["status"] == "confirmed" and a["text_value"]:
-                kept_text[(a["role"], a["slot"])] = a["text_value"]
+    assignments = db.assignments_of(schedule_id)
+    role_map = {r.key: r for r in db.roles_for_team(team_id)}
+    # Бронь дополнительной роли требует сохранить и основное назначение.
+    serving_required = {a["person_id"] for a in assignments
+                        if a["reserved"] and a["role"] in role_map
+                        and role_map[a["role"]].pick_from_serving}
+    for a in assignments:
+        role = role_map.get(a["role"])
+        if not role or not 0 <= a["slot"] < role.slots:
+            continue
+        keep_serving = (a["person_id"] in serving_required and not role.pick_from_serving
+                        and not role.text_input and a["status"] in {"pending", "confirmed"})
+        if a["person_id"] and (a["reserved"] or keep_serving or (keep_confirmed and a["status"] == "confirmed")):
+            kept[(a["role"], a["slot"])] = a["person_id"]
+        elif keep_confirmed and a["status"] == "confirmed" and a["text_value"]:
+            kept_text[(a["role"], a["slot"])] = a["text_value"]
 
     busy = set(kept.values())
     declined_all = db.declined_people(schedule_id)
@@ -230,7 +240,7 @@ def render(schedule_id: int, draft: bool = False) -> str:
 def _status_mark(a, draft: bool) -> str:
     if not draft:
         return ""
-    return {
+    return (" 🔒" if a["reserved"] else "") + {
         "confirmed": " ✅",
         "pending": " ⏳",
         "declined": " ❌",

@@ -129,6 +129,8 @@ def _sched_mark(team_id: int, iso: str) -> str:
     rows = db.assignments_of(s["id"])
     if s["status"] == "published":
         return "опубликовано ✅"
+    if s["status"] == "reserved":
+        return "есть бронь 🔒"
     if s["status"] == "ready":
         return "готово к публикации"
     total = len(rows)
@@ -158,10 +160,12 @@ def schedule_card(team_id: int, iso: str, full: bool = True) -> InlineKeyboardMa
     s = db.get_schedule(team_id, iso)
     rows = []
     if not full:
-        if s:
+        if s and s["status"] != "reserved":
             rows.append([btn("✏️ Заменить", f"ch:{iso}")])
-    elif not s:
+    elif not s or s["status"] == "reserved":
         rows.append([btn("🎲 Собрать расписание", f"mk:{iso}")])
+        if s:
+            rows.append([btn("🗑 Удалить", f"dl:{iso}")])
     else:
         rows.append([
             btn("🔄 Пересобрать", f"mk:{iso}"),
@@ -173,6 +177,7 @@ def schedule_card(team_id: int, iso: str, full: bool = True) -> InlineKeyboardMa
             rows.append([btn("🔔 Напомнить молчунам", f"rm:{iso}")])
         rows.append([btn("📤 Опубликовать", f"pb:{iso}")])
         rows.append([btn("🗑 Удалить", f"dl:{iso}")])
+    rows.append([btn("🔒 Забронировать место", f"br:{team_id}:{iso}")])
     rows.append([back("sched")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -375,3 +380,27 @@ def role_delete_confirm(team_id: int, key: str) -> InlineKeyboardMarkup:
 
 def curator_form_cancel(team_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[btn("Отмена", f"tm:{team_id}")]])
+
+
+def reservation_slots(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKeyboardMarkup:
+    s = db.get_schedule(team_id, iso)
+    assigned = {(a["role"], a["slot"]): a for a in db.assignments_of(s["id"])} if s else {}
+    rows = []
+    for role in db.roles_for_team(team_id):
+        if role.text_input or (roles is not None and role.key not in roles):
+            continue
+        for slot in range(role.slots):
+            a = assigned.get((role.key, slot))
+            who = a["name"] if a and a["person_id"] else "свободно"
+            mark = "🔒 " if a and a["reserved"] else ""
+            rows.append([btn(f"{mark}{role.emoji} {role.title} {slot + 1}: {who}",
+                             f"bs:{team_id}:{iso}:{role.key}:{slot}")])
+    rows.append([back(f"sc:{iso}:{team_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def reservation_candidates(team_id: int, iso: str, role: str, slot: int, candidates: list) -> InlineKeyboardMarkup:
+    rows = [[btn(label(p), f"bp:{team_id}:{iso}:{role}:{slot}:{p['id']}")] for p in candidates]
+    rows.append([btn("🔓 Снять бронь", f"bp:{team_id}:{iso}:{role}:{slot}:0")])
+    rows.append([back(f"br:{team_id}:{iso}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

@@ -31,10 +31,11 @@ async def create_due_schedules(team_id: int) -> list:
             continue
         iso = d.isoformat()
         existing = db.get_schedule(team_id, iso)
-        if existing and existing["status"] != "draft":
+        if existing and existing["status"] not in {"draft", "reserved"}:
             continue          # уже опрашиваем или опубликовано — не вмешиваемся
         # черновик мог быть собран заранее руками: тогда просто рассылаем вопросы
-        schedule_id = existing["id"] if existing else scheduler.build_draft(team_id, iso)
+        schedule_id = (existing["id"] if existing and existing["status"] != "reserved"
+                       else scheduler.build_draft(team_id, iso, keep_confirmed=True))
         asked = 0
         for a in db.assignments_of(schedule_id):
             if a["status"] == "pending" and a["person_id"]:
@@ -65,7 +66,7 @@ async def publish_due(team_id: int) -> list:
     done = []
 
     for s in db.schedules_from(team_id, date_cls.today().isoformat()):
-        if s["status"] == "published":
+        if s["status"] in {"published", "reserved"}:
             continue
         if _hours_left(s["date"]) > hours:
             continue
