@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     date    TEXT NOT NULL,
-    status  TEXT NOT NULL DEFAULT 'draft',    -- draft | polling | ready | published
+    status  TEXT NOT NULL DEFAULT 'draft',    -- reserved | draft | polling | ready | published
     UNIQUE (team_id, date)
 );
 -- индекс idx_schedules_team_date создаётся отдельно (см. _rebuild_schedules)
@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS assignments (
     asked_at    TEXT,
     reminded_at TEXT,
     remind_count INTEGER NOT NULL DEFAULT 0,
+    reserved    INTEGER NOT NULL DEFAULT 0,
     text_value  TEXT,                        -- значение text_input-роли (например, имя лидера группы)
     UNIQUE (schedule_id, role, slot)
 );
@@ -139,6 +140,8 @@ def init():
             c.execute(
                 "ALTER TABLE assignments ADD COLUMN remind_count INTEGER NOT NULL DEFAULT 0"
             )
+        if "reserved" not in cols:
+            c.execute("ALTER TABLE assignments ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0")
         if "text_value" not in cols:
             c.execute("ALTER TABLE assignments ADD COLUMN text_value TEXT")
         role_cols = {r["name"] for r in c.execute("PRAGMA table_info(roles)")}
@@ -347,14 +350,16 @@ def _rebuild_assignments_fk():
                    asked_at    TEXT,
                    reminded_at TEXT,
                    remind_count INTEGER NOT NULL DEFAULT 0,
+                   reserved INTEGER NOT NULL DEFAULT 0,
+                   text_value TEXT,
                    UNIQUE (schedule_id, role, slot)
                )"""
         )
         c.execute(
             "INSERT INTO assignments (id, schedule_id, role, slot, person_id, status, "
-            "asked_at, reminded_at, remind_count) "
+            "asked_at, reminded_at, remind_count, reserved, text_value) "
             "SELECT id, schedule_id, role, slot, person_id, status, asked_at, reminded_at, "
-            "remind_count FROM assignments_old"
+            "remind_count, reserved, text_value FROM assignments_old"
         )
         c.execute("DROP TABLE assignments_old")
         c.execute(
@@ -994,20 +999,21 @@ def recent_schedules(team_id: int, limit: int, before_date: str) -> list[sqlite3
 
 def put_assignment(
     schedule_id: int, role: str, slot: int, person_id: Optional[int], status: str,
-    text_value: Optional[str] = None,
+    text_value: Optional[str] = None, reserved: bool = False,
 ):
     with conn() as c:
         c.execute(
-            """INSERT INTO assignments (schedule_id, role, slot, person_id, status, text_value)
-               VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO assignments (schedule_id, role, slot, person_id, status, text_value, reserved)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(schedule_id, role, slot)
                DO UPDATE SET person_id = excluded.person_id,
                              status = excluded.status,
                              text_value = excluded.text_value,
+                             reserved = excluded.reserved,
                              asked_at = NULL,
                              reminded_at = NULL,
                              remind_count = 0""",
-            (schedule_id, role, slot, person_id, status, text_value),
+            (schedule_id, role, slot, person_id, status, text_value, int(reserved)),
         )
 
 

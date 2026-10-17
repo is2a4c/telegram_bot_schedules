@@ -880,7 +880,9 @@ def card_text(team_id: int, iso: str, full: bool = True) -> str:
             return f"{head}\n\nРасписания ещё нет — его соберёт куратор команды или автопилот."
         return f"{head}\n\nРасписания ещё нет. Нажми «Собрать» — подберу людей сам."
     body = esc(scheduler.render(s["id"], draft=True))
-    legend = "\n\n✅ подтвердил · ⏳ ждёт ответа · ❌ отказался · ⚠️ некому"
+    if s["status"] == "reserved":
+        return f"<pre>{body}</pre>\n🔒 Места забронированы. Остальные роли заполнятся при сборке расписания."
+    legend = "\n\n🔒 бронь · ✅ подтвердил · ⏳ ждёт ответа · ❌ отказался · ⚠️ некому"
     silent = [
         f"{esc(a['name'])} — напомнил {a['remind_count']} раз(а)"
         for a in db.assignments_of(s["id"])
@@ -942,6 +944,8 @@ async def cb_ask_all(cb: CallbackQuery, state: FSMContext):
     s = await need_schedule(cb, team_id, iso)
     if not s:
         return
+    if s["status"] == "reserved":
+        scheduler.build_draft(team_id, iso, keep_confirmed=True)
     await cb.answer("Рассылаю…")
     sent = await ask_everyone(s["id"])
     await show_card(cb, team_id, iso)
@@ -975,6 +979,9 @@ async def cb_publish(cb: CallbackQuery, state: FSMContext):
         return
     s = await need_schedule(cb, team_id, iso)
     if not s:
+        return
+    if s["status"] == "reserved":
+        await cb.answer("Сначала собери расписание", show_alert=True)
         return
     text = scheduler.render(s["id"], draft=False)
     chat = db.get_setting(team_id, "publish_chat")
@@ -1168,6 +1175,88 @@ async def cb_change_person(cb: CallbackQuery, state: FSMContext):
     ok = await ask_person(a["id"])
     await show_card(cb, team_id, iso)
     await cb.answer("Поставил и спросил" if ok else "Поставил, но написать не смог")
+
+
+# ---------- бронь места ----------
+
+def reservation_candidates(team_id: int, iso: str, role_key: str, slot: int) -> list:
+    s = db.get_schedule(team_id, iso)
+    rows = db.assignments_of(s["id"]) if s else []
+    others = [a for a in rows if (a["role"], a["slot"]) != (role_key, slot)]
+    normal_roles = {r.key for r in db.roles_for_team(team_id) if not r.pick_from_serving}
+    busy = {a["person_id"] for a in others
+            if a["person_id"] and a["status"] in {"pending", "confirmed"}
+            and a["role"] in normal_roles}
+    same_role = {a["person_id"] for a in others if a["role"] == role_key and a["person_id"]}
+    declined = db.declined_people(s["id"]) if s else set()
+    return scheduler.rank_candidates(team_id, role_key, iso, busy, declined | same_role)
+
+
+@dp.callback_query(F.data.startswith("br:") | F.data.startswith("bs:") | F.data.startswith("bp:"))
+async def cb_reservation(cb: CallbackQuery, state: FSMContext):
+    parts = cb.data.split(":")
+    action, team_id, iso = parts[:3]
+    team_id = int(team_id)
+    if not can_view(team_id, cb.from_user.id):
+        await cb.answer("Нет доступа к команде", show_alert=True)
+        return
+    if date_cls.fromisoformat(iso) < date_cls.today():
+        await cb.answer("Эта дата уже прошла", show_alert=True)
+        return
+    await state.set_state(None)
+    await state.update_data(team_id=team_id)
+    if action == "br":
+        await cb.message.edit_text(
+            f"<b>{scheduler.human_date(iso)}</b>\nВыбери место для брони.",
+            reply_markup=kb.reservation_slots(team_id, iso, role_scope(team_id, cb.from_user.id)),
+        )
+        await cb.answer()
+        return
+    role_key, slot = parts[3], int(parts[4])
+    if not await require_role(cb, team_id, role_key):
+        return
+    role = db.role_by_key(team_id, role_key)
+    if not role or role.text_input or not 0 <= slot < role.slots:
+        await cb.answer("Этого места уже нет", show_alert=True)
+        return
+    candidates = reservation_candidates(team_id, iso, role_key, slot)
+    if action == "bs":
+        await cb.message.edit_text(
+            f"<b>{esc(role.title)}</b> на {scheduler.human_date(iso)}\n"
+            "За кем забронировать место? Бронь сохраняется при пересборке.\n"
+            "Подтверждение запросим при рассылке вопросов; если опрос уже идёт — сразу.\n"
+            + ("" if candidates else "Нет свободных людей с этим навыком."),
+            reply_markup=kb.reservation_candidates(team_id, iso, role_key, slot, candidates),
+        )
+        await cb.answer()
+        return
+    pid = int(parts[5])
+    s = db.get_schedule(team_id, iso)
+    current = next((a for a in db.assignments_of(s["id"])
+                    if a["role"] == role_key and a["slot"] == slot), None) if s else None
+    if not pid:
+        if current and current["reserved"]:
+            db.put_assignment(s["id"], role_key, slot, None, "vacant")
+        await show_card(cb, team_id, iso)
+        await cb.answer("Бронь снята")
+        return
+    if pid not in {p["id"] for p in candidates}:
+        await cb.answer("Человек уже занят, отказался или больше не умеет эту роль", show_alert=True)
+        return
+    if current and current["reserved"] and current["person_id"] == pid:
+        await show_card(cb, team_id, iso)
+        await cb.answer("Место уже забронировано")
+        return
+    sid = s["id"] if s else db.create_schedule(team_id, iso)
+    if not s:
+        db.set_schedule_status(sid, "reserved")
+    status = "confirmed" if current and current["person_id"] == pid and current["status"] == "confirmed" else "pending"
+    db.put_assignment(sid, role_key, slot, pid, status, reserved=True)
+    if s and s["status"] not in {"draft", "reserved"} and status == "pending":
+        a = next(a for a in db.assignments_of(sid) if a["role"] == role_key and a["slot"] == slot)
+        await ask_person(a["id"])
+    await show_card(cb, team_id, iso)
+    await cb.answer("Место забронировано")
 
 
 # ---------- автопилот ----------
