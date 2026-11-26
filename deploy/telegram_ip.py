@@ -4,13 +4,20 @@
 Провайдер режет часть адресов Telegram, но не все. Скрипт проверяет текущий,
 и если тот перестал отвечать — перебирает пул и прописывает рабочий,
 после чего перезапускает бота. Запускается по таймеру systemd.
+
+Если в .env задан PROXY_URL, весь этот механизм не нужен и даже вреден: адрес
+Telegram резолвится на удалённой стороне туннеля, а сам скрипт ходил бы
+напрямую с российского IP, светя настоящим BOT_TOKEN каждые 10 минут. В этом
+случае скрипт только проверяет живость прокси и выходит.
 """
 import ipaddress
+import socket
 import subprocess
-import time
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 HOSTS = Path("/etc/hosts")
 ENV = Path("/opt/media_bot/.env")
@@ -25,11 +32,49 @@ KNOWN = [
 SUBNETS = ["149.154.167.0/24", "149.154.175.0/24", "149.154.166.0/24"]
 
 
-def token() -> str:
+def env_value(key: str) -> str:
     for line in ENV.read_text().splitlines():
-        if line.startswith("BOT_TOKEN="):
+        if line.startswith(f"{key}="):
             return line.split("=", 1)[1].strip()
-    sys.exit("в .env нет BOT_TOKEN")
+    return ""
+
+
+def token() -> str:
+    tok = env_value("BOT_TOKEN")
+    if not tok:
+        sys.exit("в .env нет BOT_TOKEN")
+    return tok
+
+
+def proxy() -> str:
+    url = env_value("PROXY_URL")
+    if not url:
+        return ""
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return ""
+    if u.scheme not in ("http", "socks5", "socks5h") or not u.hostname:
+        return ""
+    port = u.port or (1080 if u.scheme.startswith("socks") else 8080)
+    return f"{u.scheme}://{u.hostname}:{port}"
+
+
+def proxy_alive(url: str) -> bool:
+    """Прокси слушает и Bot API отвечает через него."""
+    u = urlparse(url)
+    try:
+        s = socket.socket(); s.settimeout(3)
+        s.connect((u.hostname, u.port or 1080))
+        s.close()
+    except OSError:
+        return False
+    r = subprocess.run(
+        ["curl", "-4", "-s", "--max-time", "15", "-x", url,
+         f"https://{HOST}"],
+        capture_output=True, text=True,
+    )
+    return r.returncode == 0
 
 
 def works(ip: str, tok: str, timeout: int = 10, tries: int = 1) -> bool:
@@ -52,7 +97,6 @@ def works(ip: str, tok: str, timeout: int = 10, tries: int = 1) -> bool:
 
 
 def port_open(ip: str, timeout: float = 1.5) -> bool:
-    import socket
     s = socket.socket(); s.settimeout(timeout)
     try:
         s.connect((ip, 443)); return True
@@ -79,6 +123,14 @@ def write_hosts(ip: str):
 
 
 def main():
+    url = proxy()
+    if url:
+        if proxy_alive(url):
+            print(f"ок: бот ходит через прокси {url}, /etc/hosts не трогаем")
+            return
+        sys.exit(f"прокси {url} не отвечает — бот без связи с Telegram, "
+                 "разбирайся с xray-client")
+
     tok = token()
     now = current()
     if now and works(now, tok, tries=3):

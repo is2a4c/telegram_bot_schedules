@@ -106,6 +106,10 @@ pct set 201 --features nesting=1,keyctl=1
 ли Bot API через текущий адрес (три попытки — одиночный таймаут не в счёт).
 Если адрес умер — перебирает пул, находит живой, прописывает и перезапускает бота.
 
+Если в `.env` задан `PROXY_URL`, скрипт вместо перебора только проверяет живость
+прокси и `/etc/hosts` не трогает: адрес Telegram резолвится на удалённой стороне
+туннеля, а прямой запрос с российского IP светил бы настоящим `BOT_TOKEN`.
+
 ```bash
 systemctl list-timers telegram-ip     # когда следующая проверка
 python3 /opt/media_bot/deploy/telegram_ip.py   # прогнать вручную
@@ -119,31 +123,70 @@ journalctl -u telegram-ip -n 20       # что решал скрипт
 
 На практике провайдер иногда режет вообще все известные адреса разом (и заодно
 github.com) на несколько минут — тогда `telegram-ip.timer` бессилен, ждать
-приходится до следующей проверки. Рабочий обход — прокси/туннель наружу:
+приходится до следующей проверки. Рабочий обход — туннель наружу.
 
-1. Бинарник `hysteria` (Hysteria2) лежит в `/usr/local/bin/hysteria`. Ставился
-   вручную (скачан на другой машине с нормальным интернетом, залит по scp) —
-   `curl` до `github.com` с этого хоста тоже не всегда работает.
-2. Клиентский конфиг — `/etc/hysteria/client.yaml` (сервер/пароль/SNI из
-   `hysteria2://` ссылки), локально поднимает SOCKS5 (`127.0.0.1:1080`) и
-   HTTP-прокси (`127.0.0.1:1081`).
-3. Юнит `hysteria-client.service` держит его постоянно поднятым.
+Сейчас это **xray** с протоколом VLESS + XHTTP + REALITY.
+
+1. Бинарник лежит в `/usr/local/bin/xray`, базы GeoIP/GeoSite — в
+   `/usr/local/share/xray/` (без `geoip.dat` xray не стартует вовсе: правило
+   `geoip:private` в `routing` тянет базу при старте).
+2. Клиентский конфиг — `/etc/xray/config.json`, права `640 root:mediabot`
+   (внутри UUID и ключи REALITY, то есть фактически доступ к туннелю; юнит
+   работает под `mediabot`). Локально поднимает SOCKS5 (`127.0.0.1:1080`) и
+   HTTP-прокси (`127.0.0.1:1081`) — порты те же, что были у hysteria, так что
+   `.env` менять не пришлось.
+3. Юнит `xray-client.service` держит его постоянно поднятым. Перед стартом
+   юнит проверяет конфиг (`xray run -test`) и поднимает его от пользователя
+   `mediabot` с `ProtectSystem=strict`.
 4. В `.env` бота — `PROXY_URL=http://127.0.0.1:1081`: `bot.py` передаёт его в
    `AiohttpSession(proxy=...)` (нужен пакет `aiohttp-socks`, уже в
    `requirements.txt`), и все запросы к Bot API идут через туннель, а не
    напрямую по обрезаемой провайдером сети. `media-bot.service` стартует
-   после `hysteria-client.service`.
+   после `xray-client.service`.
 
 ```bash
-systemctl status hysteria-client       # жив ли туннель
-journalctl -u hysteria-client -f       # логи подключения
+systemctl status xray-client       # жив ли туннель
+journalctl -u xray-client -f       # логи подключения
 curl -x http://127.0.0.1:1081 https://api.telegram.org   # проверить руками
+curl -x http://127.0.0.1:1081 https://api.ipify.org       # откуда выходим
 ```
 
-Если тоннель когда-нибудь понадобится сменить — новый `hysteria2://` парсится
-руками (auth/host/port/sni) в `/etc/hysteria/client.yaml`, перезапуск —
-`systemctl restart hysteria-client`. Если `PROXY_URL` в `.env` пустой — бот
-работает как раньше, напрямую (прокси полностью опционален).
+Установка с нуля (бинарь качается с GitHub — с самого хоста curl до github
+работает не всегда, тогда залей `xray` вручную как раньше):
+
+```bash
+bash /opt/media_bot/deploy/xray/install_xray.sh
+```
+
+Смена туннеля: заполнить `deploy/xray/config.json.example` по новой ссылке —
+`address` и `serverName` из хоста, `id` из UUID, `password` из `pbk=`
+(в Xray 26.x это переименованный `publicKey`), `shortId` из `sid=`,
+`xhttpSettings.path` из `path=`, `serverName` из `sni=` — и перезалить:
+
+```bash
+install -m 640 -o root -g mediabot deploy/xray/config.json /etc/xray/config.json
+systemctl restart xray-client
+```
+
+Права важны: если конфиг окажется `600 root:root` (обычный дефолт после
+`cp`/`scp`), юнит под `mediabot` не сможет его прочитать и уйдёт в цикл
+рестартов — бот при этом молча останется без прокси.
+
+`network: "xhttp"` с `path` **матчится точно**, лишний слеш в конце даёт 404
+при вроде правильных настройках — переносить из ссылки символ в символ.
+`flow` для XHTTP оставляется пустым (vision с XHTTP несовместим).
+`fingerprint` обязан лежать **внутри** `realitySettings`: на верхнем уровне
+`streamSettings` Xray его молча игнорирует и подставляет Chrome вместо Firefox —
+а `xray run -test` такую ошибку не ловит.
+
+Когда узел ляжет, процесс xray **не упадёт** — он останется `active` и просто
+не сможет соединиться, поэтому `Restart=always` тут не сработает. Помогает
+`watchdog.timer`: заметив, что heartbeat бота устарел, он сначала проверяет
+прокси и, если виноват прокси, перезапускает `xray-client`, а не бота
+(перезапуск бота при мёртвом туннеле бесполезен — получит тот же `ProxyError`).
+
+Если `PROXY_URL` в `.env` пустой — бот работает как раньше, напрямую
+(прокси полностью опционален).
 
 ## Бэкапы
 
@@ -177,6 +220,7 @@ pct exec 201 -- systemctl start media-bot
 | логи вживую | `journalctl -u media-bot -f` |
 | перезапуск | `systemctl restart media-bot` |
 | статус | `systemctl status media-bot` |
+| статус туннеля | `systemctl status xray-client` |
 | консоль контейнера | `pct enter 201` |
 
 Часовой пояс задан `Europe/Moscow` — бот считает даты служений по локальному
