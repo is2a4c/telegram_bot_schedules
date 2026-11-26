@@ -15,6 +15,29 @@ ADMINS = {
 # Чат/канал, куда публикуется готовое расписание (опционально)
 PUBLISH_CHAT_ID = os.getenv("PUBLISH_CHAT_ID", "")
 
+# MAX-бот: публикация постов с трансляциями. platform-api2.max.ru требует
+# сертификат Минцифры; старый platform-api.max.ru работает с обычным TLS.
+MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "")
+MAX_CHANNEL_ID = os.getenv("MAX_CHANNEL_ID", "")
+MAX_API_URL = os.getenv("MAX_API_URL", "https://platform-api.max.ru")
+MAX_CA_FILE = os.getenv("MAX_CA_FILE", "")
+
+# Вебхук MAX: если задан публичный HTTPS-URL (порт 443, без порта в URL),
+# бот подписывается на обновления и принимает их локальным HTTP-сервером.
+# Пусто — работает long polling.
+MAX_WEBHOOK_URL = os.getenv("MAX_WEBHOOK_URL", "").strip()
+MAX_WEBHOOK_HOST = (os.getenv("MAX_WEBHOOK_HOST", "") or "127.0.0.1").strip()
+MAX_WEBHOOK_PORT = int(os.getenv("MAX_WEBHOOK_PORT", "") or "8081")
+MAX_WEBHOOK_SECRET = os.getenv("MAX_WEBHOOK_SECRET", "").strip()
+# Путь должен совпадать с тем, что отдаёт reverse proxy в публичном URL.
+MAX_WEBHOOK_PATH = (os.getenv("MAX_WEBHOOK_PATH", "") or "/max/webhook").strip()
+if not MAX_WEBHOOK_PATH.startswith("/"):
+    MAX_WEBHOOK_PATH = "/" + MAX_WEBHOOK_PATH
+MAX_WEBHOOK_PATH = MAX_WEBHOOK_PATH.rstrip("/") or "/max/webhook"
+
+# Telegram-канал для тех же постов (необязательно: можно задать через /postchannel)
+TG_POST_CHAT_ID = os.getenv("TG_POST_CHAT_ID", "")
+
 DB_PATH = os.getenv("DB_PATH", "media_bot.db")
 
 # Опциональный прокси для запросов к Telegram API (http://, https:// или socks5://
@@ -22,10 +45,15 @@ DB_PATH = os.getenv("DB_PATH", "media_bot.db")
 PROXY_URL = os.getenv("PROXY_URL", "")
 
 # Через сколько часов молчания напомнить о вопросе
-REMIND_AFTER_HOURS = float(os.getenv("REMIND_AFTER_HOURS", "6"))
+REMIND_AFTER_HOURS = max(24, float(os.getenv("REMIND_AFTER_HOURS", "24")))
 
 # Сколько напоминаний отправлять максимум (потом зовём админа)
-REMIND_MAX = int(os.getenv("REMIND_MAX", "2"))
+REMIND_MAX = int(os.getenv("REMIND_MAX", "1"))
+
+# Окно автоматических сообщений, независимо от часового пояса сервера.
+NOTIFICATION_TIMEZONE = os.getenv("NOTIFICATION_TIMEZONE", "Europe/Moscow")
+NOTIFICATION_START_HOUR = int(os.getenv("NOTIFICATION_START_HOUR", "9"))
+NOTIFICATION_END_HOUR = int(os.getenv("NOTIFICATION_END_HOUR", "21"))
 
 # Как часто бот проверяет, кому пора напомнить (минуты)
 REMIND_CHECK_MINUTES = float(os.getenv("REMIND_CHECK_MINUTES", "30"))
@@ -53,8 +81,8 @@ LEARN_WEIGHTS = {
 # 0 — учёбы нет, 1 — одно выученное предпочтение весит как одно служение.
 LEARN_INFLUENCE = float(os.getenv("LEARN_INFLUENCE", "0.7"))
 
-# Сколько последних расписаний учитывать при подсчёте нагрузки
-HISTORY_DEPTH = int(os.getenv("HISTORY_DEPTH", "8"))
+# Баллы: одно служение — один балл. Считаются за календарный месяц;
+# чем больше баллов, тем ниже приоритет в этом месяце (мягкий приоритет).
 
 
 @dataclass(frozen=True)
@@ -93,4 +121,9 @@ DEFAULT_ROLES = [
 MONTHS_GEN = [
     "ЯНВАРЯ", "ФЕВРАЛЯ", "МАРТА", "АПРЕЛЯ", "МАЯ", "ИЮНЯ",
     "ИЮЛЯ", "АВГУСТА", "СЕНТЯБРЯ", "ОКТЯБРЯ", "НОЯБРЯ", "ДЕКАБРЯ",
+]
+
+MONTHS_NOM = [
+    "январь", "февраль", "март", "апрель", "май", "июнь",
+    "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
 ]

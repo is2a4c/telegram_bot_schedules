@@ -3,22 +3,30 @@
 Крутится по всем командам разом — у каждой свои настройки/дни/куратор.
 """
 import logging
-from datetime import date as date_cls, datetime, timedelta
+from datetime import date as date_cls, datetime, time, timedelta
 
 import db
 import scheduler
+from notifications import sending_allowed
 
 log = logging.getLogger("media_bot.auto")
 
 
-def _hours_left(iso: str) -> float:
-    start = datetime.combine(date_cls.fromisoformat(iso), datetime.min.time())
+def _hours_left(team_id: int, iso: str) -> float:
+    """Сколько часов до начала служения: учитываем время начала для этого дня."""
+    day = date_cls.fromisoformat(iso)
+    start_time = db.service_start_for(team_id, iso)
+    if start_time:
+        hours, minutes = (int(x) for x in start_time.split(":"))
+        start = datetime.combine(day, time(hours, minutes))
+    else:
+        start = datetime.combine(day, datetime.min.time())
     return (start - datetime.now()).total_seconds() / 3600
 
 
 async def create_due_schedules(team_id: int) -> list:
     """Собрать расписания команды на ближайшие служения и разослать вопросы."""
-    from bot import ask_person, notify_team, esc
+    from bot import ask_everyone, notify_team, esc
 
     lead = db.get_int(team_id, "lead_days")
     days = db.service_days(team_id)
@@ -36,11 +44,7 @@ async def create_due_schedules(team_id: int) -> list:
         # черновик мог быть собран заранее руками: тогда просто рассылаем вопросы
         schedule_id = (existing["id"] if existing and existing["status"] != "reserved"
                        else scheduler.build_draft(team_id, iso, keep_confirmed=True))
-        asked = 0
-        for a in db.assignments_of(schedule_id):
-            if a["status"] == "pending" and a["person_id"]:
-                if await ask_person(a["id"]):
-                    asked += 1
+        asked = await ask_everyone(schedule_id)
         db.set_schedule_status(schedule_id, "polling")
         created.append(iso)
         what = "Собрал расписание" if not existing else "Разослал вопросы по расписанию"
@@ -68,7 +72,7 @@ async def publish_due(team_id: int) -> list:
     for s in db.schedules_from(team_id, date_cls.today().isoformat()):
         if s["status"] in {"published", "reserved"}:
             continue
-        if _hours_left(s["date"]) > hours:
+        if _hours_left(team_id, s["date"]) > hours:
             continue
         text = scheduler.render(s["id"], draft=False)
         if auto_publish and chat:
@@ -107,6 +111,8 @@ async def publish_due(team_id: int) -> list:
 
 async def tick():
     """Один проход автопилота по всем командам."""
+    if not sending_allowed():
+        return
     for team in db.all_teams():
         if not db.get_flag(team["id"], "auto_enabled"):
             continue
