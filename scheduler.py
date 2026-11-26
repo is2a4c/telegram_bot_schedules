@@ -5,7 +5,6 @@ from typing import Optional
 
 import db
 from config import (
-    HISTORY_DEPTH,
     LEARN_HALF_LIFE_DAYS,
     LEARN_INFLUENCE,
     LEARN_WEIGHTS,
@@ -75,14 +74,16 @@ def rank_candidates(
     только те, кто и так уже в `busy` (занят другим служением в этот день),
     остальные не имеет смысла звать. `declined` исключается в любом случае.
 
-    Внутри своей группы кандидаты сортируются по цене: равномерность
-    (кто давно не служил) плюс то, чему бот научился на правках оператора.
+    Внутри своей группы кандидаты сортируются по цене: баллы за календарный
+    месяц (кто меньше служил в этом месяце — вперёд) плюс то, чему бот
+    научился на правках оператора. Мягкий приоритет: человек с большим
+    счётом всё равно остаётся кандидатом и выйдет, если других нет.
     Ничьи разрешаются жребием, привязанным к дате, чтобы черновик
     был воспроизводим.
     """
     role_obj = db.role_by_key(team_id, role)
     from_serving = bool(role_obj and role_obj.pick_from_serving)
-    counts = db.load_counts(team_id, iso_date, HISTORY_DEPTH)
+    counts = db.month_points(team_id, iso_date)
     last = db.served_last_time(team_id, iso_date)
     learned = learned_scores(team_id, role, iso_date)
     pool = db.people_for_role(team_id, role)
@@ -95,7 +96,7 @@ def rank_candidates(
     def key(p):
         cost = (
             2.0 * (1 if p["id"] in last else 0)     # два раза подряд — нежелательно
-            + counts.get(p["id"], 0)                # нагрузка за последние расписания
+            + counts.get(p["id"], 0)                # баллы за этот месяц
             - LEARN_INFLUENCE * learned.get(p["id"], 0)
             + rnd.random() * 0.01                   # мизерный шум против ничьих
         )
@@ -181,20 +182,54 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     return schedule_id
 
 
-def find_replacement(schedule_id: int, role: str, slot: int, iso_date: str) -> Optional[int]:
-    """Кого позвать вместо отказавшегося: тот, кто точно умеет это служение."""
+def open_slots(schedule_id: int, role: str) -> list[int]:
+    """Свободные слоты роли: не подтверждённые и не забронированные."""
     sched = db.get_schedule_by_id(schedule_id)
-    busy = db.busy_people(schedule_id)
-    # тот, кто и так уже стоит в другом слоте этой же роли, не годится в
-    # замену этому слоту (важно для pick_from_serving, где busy — критерий
-    # включения, а не исключения)
-    same_role_others = {
-        a["person_id"] for a in db.assignments_of(schedule_id)
-        if a["role"] == role and a["slot"] != slot and a["person_id"]
+    if not sched:
+        return []
+    role_obj = db.role_by_key(sched["team_id"], role)
+    if not role_obj:
+        return []
+    rows = {a["slot"]: a for a in db.assignments_of(schedule_id) if a["role"] == role}
+    return [
+        slot for slot in range(role_obj.slots)
+        if slot not in rows
+        or (rows[slot]["status"] != "confirmed" and not rows[slot]["reserved"])
+    ]
+
+
+def broadcast_candidates(team_id: int, role: str, iso_date: str) -> list:
+    """Все, кто в теории может послужить эту роль в этот день.
+
+    Черновые (ещё не подтверждённые) назначения занятостью не считаются:
+    спрашиваем сразу всех подходящих, слот достанется первому ответившему.
+    """
+    sched = db.get_schedule(team_id, iso_date)
+    role_obj = db.role_by_key(team_id, role)
+    if not sched or not role_obj or role_obj.text_input:
+        return []
+    if role_obj.pick_from_serving:
+        busy = db.busy_people(sched["id"])
+    else:
+        normal = {
+            r.key for r in db.roles_for_team(team_id)
+            if not r.pick_from_serving and not r.text_input
+        }
+        busy = {
+            a["person_id"] for a in db.assignments_of(sched["id"])
+            if a["person_id"] and a["role"] in normal
+            and (a["status"] == "confirmed" or a["reserved"])
+        }
+    confirmed_here = {
+        a["person_id"] for a in db.assignments_of(sched["id"])
+        if a["role"] == role and a["person_id"] and a["status"] == "confirmed"
     }
-    declined = db.declined_people(schedule_id) | same_role_others
-    candidates = rank_candidates(sched["team_id"], role, iso_date, busy, declined)
-    return candidates[0]["id"] if candidates else None
+    reserved_here = {
+        a["person_id"] for a in db.assignments_of(sched["id"])
+        if a["role"] == role and a["person_id"] and a["reserved"]
+    }
+    declined = db.declined_people(sched["id"]) | confirmed_here | reserved_here
+    return rank_candidates(team_id, role, iso_date, busy, declined)
 
 
 def _mention(row) -> str:
