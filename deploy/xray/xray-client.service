@@ -1,0 +1,30 @@
+[Unit]
+Description=Xray client (VLESS XHTTP Reality tunnel for media-bot to reach Telegram API)
+Documentation=https://github.com/XTLS/Xray-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mediabot
+# Валидация конфига до старта: иначе опечатка даст бесконечный цикл падений
+# из-за Restart=always, а бот останется без прокси.
+ExecStartPre=/usr/local/bin/xray run -test -c /etc/xray/config.json
+ExecStart=/usr/local/bin/xray run -c /etc/xray/config.json
+# ExecReload нет намеренно: xray не ловит SIGHUP, а systemctl restart из
+# ExecReload убивает собственный control group. Перезапуск — вручную.
+Restart=always
+RestartSec=5
+LimitNOFILE=100000
+
+# Нужны только для чтения /etc/xray и записи логов xray в stderr.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

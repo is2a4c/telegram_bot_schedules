@@ -7,3 +7,4 @@ people.json
 *.db-wal
 *.db.bak-*
 *.log
+deploy/xray/config.json
