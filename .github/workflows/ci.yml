@@ -23,4 +23,5 @@ jobs:
           cache: pip
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
-      - run: python -m unittest discover -s tests -q
+      - run: coverage run --source=. --omit='.venv/*,tests/*,deploy/*' -m unittest discover -s tests -q
+      - run: coverage report --fail-under=40

@@ -207,11 +207,62 @@ systemctl restart xray-client
 
 ## Обновление кода
 
+После мержа в `main` GitHub Actions запускает деплой
+(`.github/workflows/deploy.yml`, environment `production`):
+
+1. заходит на сервер по SSH;
+2. передаёт `deploy/update.sh` на stdin и выполняет его;
+3. скрипт делает бэкап базы в `/var/backups/media_bot/deploy-backup.db`,
+   выполняет `git fetch` + `git reset --hard FETCH_HEAD`, `pip install`,
+   `chown`, `systemctl restart` и до десяти секунд ждёт живой статус;
+4. при любом сбое скрипт останавливает сервис, восстанавливает базу из бэкапа,
+   откатывает код на предыдущий коммит, ставит старые зависимости и поднимает
+   сервис обратно — job при этом остаётся красным.
+
+Однократная подготовка сервера — перевести каталог на git-клон:
+
 ```bash
-pct exec 201 -- systemctl stop media-bot
-# залить новые файлы
-pct exec 201 -- systemctl start media-bot
+cd /opt/media_bot
+git init
+git remote add origin https://github.com/is2a4c/telegram_bot_schedules.git
+git fetch --depth=1 origin main
+git reset --hard FETCH_HEAD
 ```
+
+`.env` и `media_bot.db` не отслеживаются, поэтому reset их не удаляет.
+Локальные правки `.py` на сервере при деплое перезаписываются — менять код
+нужно только в репозитории.
+
+Секреты репозитория (`Settings → Secrets and variables → Actions`):
+
+| Секрет | Значение |
+|---|---|
+| `DEPLOY_HOST` | адрес сервера, доступный из GitHub Actions |
+| `DEPLOY_USER` | `root` |
+| `DEPLOY_PORT` | SSH-порт, например `22` |
+| `DEPLOY_SSH_KEY` | приватный ключ, чья публичная часть лежит в `authorized_keys` |
+
+Через `gh`:
+
+```bash
+gh secret set DEPLOY_HOST --body 192.168.0.14
+gh secret set DEPLOY_USER --body root
+gh secret set DEPLOY_PORT --body 22
+gh secret set DEPLOY_SSH_KEY < ~/.ssh/media_bot_deploy
+```
+
+Важно: `DEPLOY_HOST` должен быть доступен из интернета. Приватный
+`192.168.0.14` подойдёт только через проброс порта или туннель.
+
+Ручной деплой разрешён только для `main` или полного 40-символьного SHA
+коммита (например, для отката):
+
+```bash
+gh workflow run deploy -f ref=<main|полный-sha>
+```
+
+Если Actions недоступен, `deploy/update.sh` можно запустить на сервере
+напрямую от root — он делает то же самое.
 
 ## Полезное
 
