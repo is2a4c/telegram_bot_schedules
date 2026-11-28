@@ -58,6 +58,12 @@ NOTIFICATION_END_HOUR = int(os.getenv("NOTIFICATION_END_HOUR", "21"))
 # Как часто бот проверяет, кому пора напомнить (минуты)
 REMIND_CHECK_MINUTES = float(os.getenv("REMIND_CHECK_MINUTES", "30"))
 
+# За сколько минут до служения напомнить ответственному о незакрытом чек-листе
+CHECKLIST_REMIND_MINUTES = int(os.getenv("CHECKLIST_REMIND_MINUTES", "60"))
+
+# За сколько минут до служения позвать куратора, если чек-лист так и не закрыт
+CHECKLIST_ESCALATE_MINUTES = int(os.getenv("CHECKLIST_ESCALATE_MINUTES", "15"))
+
 # Сколько секунд держать соединение long polling. Короче — меньше шансов,
 # что провайдер оборвёт его на середине.
 POLLING_TIMEOUT = int(os.getenv("POLLING_TIMEOUT", "15"))

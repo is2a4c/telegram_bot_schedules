@@ -28,6 +28,20 @@ class FrozenAfterService(real_datetime):
         return cls(today.year, today.month, today.day, 10, 30, tzinfo=tz)
 
 
+class FrozenBeforeService(real_datetime):
+    @classmethod
+    def now(cls, tz=None):
+        today = date_cls.today()
+        return cls(today.year, today.month, today.day, 9, 50, tzinfo=tz)
+
+
+class FrozenFiveBeforeService(real_datetime):
+    @classmethod
+    def now(cls, tz=None):
+        today = date_cls.today()
+        return cls(today.year, today.month, today.day, 9, 58, tzinfo=tz)
+
+
 class ChecklistTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -238,6 +252,7 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         bot._checklist_attempts.clear()
+        bot._checklist_control_attempts.clear()
         self.path_patch.stop()
         self.tmp.cleanup()
 
@@ -292,6 +307,111 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         with self.sending_now() as send:
             self.assertEqual(await bot.send_checklist_trackers(), 0)
         send.assert_not_awaited()
+
+    @contextmanager
+    def control_at(self, frozen):
+        with patch('bot.sending_allowed', return_value=True), \
+                patch('bot.datetime', frozen), \
+                patch.object(bot.bot, 'send_message', new=AsyncMock()) as send, \
+                patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+            yield send, notify
+
+    def prepare_control(self, marked=None):
+        db.set_service_start(self.team, date_cls.today().weekday(), '10:00')
+        db.set_checklist_time(self.checklist, '09:00')
+        db.mark_checklist_sent(
+            self.checklist, self.schedule, 42,
+            when=f'{date_cls.today().isoformat()}T08:00:00',
+        )
+        item = db.add_checklist_item(self.checklist, 'Батареи')
+        if marked:
+            db.set_checklist_mark(item, self.schedule, marked, 42)
+
+    async def test_reminds_about_unmarked_checklist_before_service(self):
+        self.prepare_control()
+        with self.control_at(FrozenDateTime) as (send, notify):
+            self.assertEqual(await bot.send_checklist_controls(), 1)
+            self.assertEqual(await bot.send_checklist_controls(), 0)
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args[0], 42)
+        self.assertIn('Не отмечено: 1 из 1', send.await_args.args[1])
+        notify.assert_not_awaited()
+
+    async def test_no_reminder_when_checklist_is_marked(self):
+        self.prepare_control(marked='ok')
+        with self.control_at(FrozenDateTime) as (send, notify):
+            self.assertEqual(await bot.send_checklist_controls(), 0)
+        send.assert_not_awaited()
+        notify.assert_not_awaited()
+
+    async def test_escalates_to_curator_before_service_start(self):
+        self.prepare_control()
+        with self.control_at(FrozenBeforeService) as (send, notify):
+            self.assertEqual(await bot.send_checklist_controls(), 2)
+            self.assertEqual(await bot.send_checklist_controls(), 0)
+        send.assert_awaited_once()
+        notify.assert_awaited_once()
+        self.assertEqual(notify.await_args.kwargs['role'], self.role)
+        self.assertIn('не отмечено 1 из 1', notify.await_args.args[1])
+
+    async def test_escalation_reports_issue_even_when_all_items_marked(self):
+        self.prepare_control(marked='issue')
+        with self.control_at(FrozenBeforeService) as (send, notify):
+            self.assertEqual(await bot.send_checklist_controls(), 1)
+        send.assert_not_awaited()
+        notify.assert_awaited_once()
+        self.assertIn('проблем: 1', notify.await_args.args[1])
+
+    async def test_no_control_without_service_start(self):
+        db.set_checklist_time(self.checklist, '09:00')
+        db.mark_checklist_sent(
+            self.checklist, self.schedule, 42,
+            when=f'{date_cls.today().isoformat()}T08:00:00',
+        )
+        db.add_checklist_item(self.checklist, 'Батареи')
+        with self.control_at(FrozenBeforeService) as (send, notify):
+            self.assertEqual(await bot.send_checklist_controls(), 0)
+        send.assert_not_awaited()
+        notify.assert_not_awaited()
+
+    async def test_one_reminder_per_person_for_multiple_assignments(self):
+        db.set_service_start(self.team, date_cls.today().weekday(), '10:00')
+        teamwide = db.add_checklist(self.team, None, 'Команда')
+        db.mark_checklist_sent(
+            teamwide, self.schedule, 42,
+            when=f'{date_cls.today().isoformat()}T08:00:00',
+        )
+        db.add_checklist_item(teamwide, 'Пункт')
+        other = db.add_role(self.team, '🎧', 'Звук', 1, 'Звук')
+        db.put_assignment(self.schedule, other, 0, self.person, 'confirmed')
+        with self.control_at(FrozenDateTime) as (send, _):
+            self.assertEqual(await bot.send_checklist_controls(), 1)
+        send.assert_awaited_once()
+
+    async def test_grace_does_not_block_escalation(self):
+        db.set_service_start(self.team, date_cls.today().weekday(), '10:00')
+        db.set_checklist_time(self.checklist, '09:55')
+        db.mark_checklist_sent(
+            self.checklist, self.schedule, 42,
+            when=f'{date_cls.today().isoformat()}T09:55:00',
+        )
+        db.add_checklist_item(self.checklist, 'Батареи')
+        with self.control_at(FrozenFiveBeforeService) as (send, notify):
+            self.assertEqual(await bot.send_checklist_controls(), 1)
+        send.assert_not_awaited()
+        notify.assert_awaited_once()
+
+    async def test_reminder_attempts_are_capped(self):
+        self.prepare_control()
+        failing = AsyncMock(side_effect=RuntimeError('blocked'))
+        with patch('bot.sending_allowed', return_value=True), \
+                patch('bot.datetime', FrozenDateTime), \
+                patch.object(bot.bot, 'send_message', new=failing), \
+                patch.object(bot, 'notify_team', new=AsyncMock()):
+            for _ in range(bot.MAX_CHECKLIST_ATTEMPTS):
+                await bot.send_checklist_controls()
+            self.assertEqual(await bot.send_checklist_controls(), 0)
+        self.assertEqual(failing.await_count, bot.MAX_CHECKLIST_ATTEMPTS)
 
 
 if __name__ == '__main__':
