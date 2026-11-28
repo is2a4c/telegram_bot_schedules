@@ -4,9 +4,11 @@
 """
 import logging
 from datetime import date as date_cls, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import db
 import scheduler
+from config import MONTHS_NOM, NOTIFICATION_TIMEZONE
 from notifications import sending_allowed
 
 log = logging.getLogger("media_bot.auto")
@@ -109,10 +111,71 @@ async def publish_due(team_id: int) -> list:
     return done
 
 
+def _previous_month(today) -> tuple[str, str, str, int]:
+    """(первое число, последнее число, 'YYYY-MM', номер месяца) прошлого месяца."""
+    last = today.replace(day=1) - timedelta(days=1)
+    first = last.replace(day=1)
+    return first.isoformat(), last.isoformat(), f"{last.year}-{last.month:02d}", last.month
+
+
+def _report_text(stats: dict, month: int, team_name: str) -> str:
+    from bot import esc
+
+    lines = [
+        f"📊 <b>{esc(team_name)}</b> — итоги за {MONTHS_NOM[month - 1]}",
+        f"Служений: {stats['schedules']} · вакансий: {stats['vacant']}",
+    ]
+    if stats["served"]:
+        lines += ["", "<b>Служили:</b>"]
+        for row in stats["served"][:15]:
+            lines.append(f"• {esc(row['name'])} — {row['n']}")
+        if len(stats["served"]) > 15:
+            lines.append(f"… и ещё {len(stats['served']) - 15}")
+    else:
+        lines += ["", "Подтверждённых служений за месяц нет."]
+    if stats["declined"]:
+        lines += ["", "<b>Отказы:</b>"]
+        for row in stats["declined"][:8]:
+            lines.append(f"• {esc(row['name'])} — {row['n']}")
+        if len(stats["declined"]) > 8:
+            lines.append(f"… и ещё {len(stats['declined']) - 8}")
+    if stats["unserved"]:
+        names = ", ".join(esc(n) for n in stats["unserved"][:10])
+        tail = (f" и ещё {len(stats['unserved']) - 10}"
+                if len(stats["unserved"]) > 10 else "")
+        lines += ["", f"Без служений: {len(stats['unserved'])} — {names}{tail}"]
+    if stats["served"]:
+        counts = [row["n"] for row in stats["served"]]
+        lines.append(f"\nРазброс нагрузки: {min(counts)}–{max(counts)} служений.")
+    return "\n".join(lines)
+
+
+async def monthly_reports(today=None) -> list:
+    """1-го числа — итоги прошлого месяца кураторам и суперадминам."""
+    from bot import notify_team
+
+    today = today or datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE)).date()
+    if today.day > 3:
+        return []
+    first, last, period, month = _previous_month(today)
+    sent = []
+    for team in db.all_teams():
+        key = f"monthly_report:{team['id']}"
+        if db.get_app_setting(key) == period:
+            continue
+        stats = db.monthly_stats(team["id"], first, last)
+        if stats["schedules"]:
+            await notify_team(team["id"], _report_text(stats, month, team["name"]))
+        db.set_app_setting(key, period)
+        sent.append(team["id"])
+    return sent
+
+
 async def tick():
     """Один проход автопилота по всем командам."""
     if not sending_allowed():
         return
+    await monthly_reports()
     for team in db.all_teams():
         if not db.get_flag(team["id"], "auto_enabled"):
             continue

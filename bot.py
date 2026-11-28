@@ -44,6 +44,8 @@ from notifications import sending_allowed
 from config import (
     ADMINS,
     BOT_TOKEN,
+    CHECKLIST_ESCALATE_MINUTES,
+    CHECKLIST_REMIND_MINUTES,
     DEFAULT_ROLES,
     LEARN_HALF_LIFE_DAYS,
     MAX_API_URL,
@@ -312,20 +314,26 @@ def ask_keyboard(assignment_id: int, has_checklists: bool = False) -> InlineKeyb
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def notify_team(team_id: int, text: str, markup=None, role: Optional[str] = None):
+async def notify_team(
+    team_id: int, text: str, markup=None, role: Optional[str] = None
+) -> int:
     """Написать куратору команды и всем суперадминам (а если событие про
-    конкретную роль — ещё и её кураторам); недоступность одного не мешает остальным."""
+    конкретную роль — ещё и её кураторам); недоступность одного не мешает
+    остальным. Возвращает число доставленных сообщений."""
     team = db.get_team(team_id)
     recipients = set(ADMINS)
     if team and team["curator_tg_id"]:
         recipients.add(team["curator_tg_id"])
     if role:
         recipients.update(db.role_curators(team_id, role))
+    delivered = 0
     for admin_id in recipients:
         try:
             await bot.send_message(admin_id, text, reply_markup=markup)
+            delivered += 1
         except Exception as e:
             log.warning("не отправил %s: %s", admin_id, e)
+    return delivered
 
 
 def publish_kwargs(team_id: int) -> dict:
@@ -1109,7 +1117,9 @@ async def flush_deferred_questions():
 
 _checklist_lock = asyncio.Lock()
 _checklist_attempts = {}
+_checklist_control_attempts = {}
 MAX_CHECKLIST_ATTEMPTS = 3
+CHECKLIST_GRACE_SECONDS = 10 * 60
 
 
 async def send_checklist_trackers() -> int:
@@ -1175,12 +1185,117 @@ async def send_checklist_trackers() -> int:
         return sent
 
 
+async def send_checklist_controls() -> int:
+    """Напомнить ответственному о незакрытых пунктах и позвать куратора,
+    если к началу служения чек-лист так и не закрыт. Работает только для
+    служений с заданным временем начала — иначе не от чего отсчитывать."""
+    if not sending_allowed():
+        return 0
+    now = datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE))
+    rows = db.checklist_control_rows(now.date().isoformat())
+    if not rows:
+        return 0
+    groups: dict = {}
+    for row in rows:
+        groups.setdefault((row["checklist_id"], row["schedule_id"]), []).append(row)
+    now_minutes = now.hour * 60 + now.minute
+    sent = 0
+    for group in groups.values():
+        row = group[0]
+        start = db.service_start_for(row["team_id"], row["date"])
+        if not start:
+            continue
+        left = clock_minutes(start) - now_minutes
+        if left <= 0 or left > CHECKLIST_REMIND_MINUTES:
+            continue
+        unmarked = row["total"] - row["marked"]
+        if unmarked > 0:
+            now_naive = datetime.now()
+            seen = set()
+            for item in group:
+                if item["tg_id"] in seen:
+                    continue
+                seen.add(item["tg_id"])
+                if item["reminded_at"]:
+                    continue
+                # Не тревожим сразу после первой отправки: человек только что
+                # получил чек-лист и ещё не успел его открыть.
+                sent_at = datetime.fromisoformat(item["sent_at"])
+                if (now_naive - sent_at).total_seconds() < CHECKLIST_GRACE_SECONDS:
+                    continue
+                text = (
+                    f"🔔 <b>{esc(item['title'])}</b> на "
+                    f"{scheduler.human_date(item['date'])}. "
+                    f"Не отмечено: {unmarked} из {item['total']}. "
+                    "Открой чек-лист и отметь, что проверил."
+                )
+                key = (item["checklist_id"], item["schedule_id"], item["tg_id"])
+                try:
+                    await bot.send_message(
+                        item["tg_id"], text,
+                        reply_markup=kb.open_checklist(
+                            item["team_id"], item["checklist_id"],
+                            item["date"], item["assignment_id"],
+                        ),
+                    )
+                except Exception as e:
+                    attempts = _checklist_control_attempts.get(key, 0) + 1
+                    _checklist_control_attempts[key] = attempts
+                    log.warning(
+                        "напоминание о чек-листе не ушло %s (попытка %s/%s): %s",
+                        item["name"], attempts, MAX_CHECKLIST_ATTEMPTS, e,
+                    )
+                    if attempts >= MAX_CHECKLIST_ATTEMPTS:
+                        db.mark_checklist_reminded(
+                            item["checklist_id"], item["schedule_id"], item["tg_id"]
+                        )
+                        _checklist_control_attempts.pop(key, None)
+                    continue
+                db.mark_checklist_reminded(
+                    item["checklist_id"], item["schedule_id"], item["tg_id"]
+                )
+                _checklist_control_attempts.pop(key, None)
+                sent += 1
+        if left > CHECKLIST_ESCALATE_MINUTES:
+            continue
+        if any(item["escalated_at"] for item in group):
+            continue
+        if unmarked == 0 and not row["issues"]:
+            continue
+        names = ", ".join(esc(n) for n in sorted({item["name"] for item in group}))
+        problem = []
+        if unmarked:
+            problem.append(f"не отмечено {unmarked} из {row['total']}")
+        if row["issues"]:
+            problem.append(f"проблем: {row['issues']}")
+        text = (
+            f"⚠️ Чек-лист <b>{esc(row['title'])}</b> на "
+            f"{scheduler.human_date(row['date'])} не закрыт: "
+            f"{', '.join(problem)}.\nОтвечают: {names}."
+        )
+        delivered = await notify_team(
+            row["team_id"], text,
+            markup=kb.open_checklist(
+                row["team_id"], row["checklist_id"],
+                row["date"], row["assignment_id"],
+            ),
+            role=row["checklist_role"],
+        )
+        if delivered:
+            db.mark_checklist_escalated(row["checklist_id"], row["schedule_id"])
+            sent += 1
+    return sent
+
+
 async def checklist_loop():
     while True:
         try:
             sent = await send_checklist_trackers()
             if sent:
                 log.info("отправлено чек-листов: %s", sent)
+            controlled = await send_checklist_controls()
+            if controlled:
+                log.info("чек-листы: напоминаний и сигналов — %s", controlled)
         except Exception as e:
             log.exception("сбой в отправке чек-листов: %s", e)
         await asyncio.sleep(30)
