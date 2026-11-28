@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS checklists (
     title      TEXT NOT NULL,
     send_time  TEXT,                  -- ЧЧ:ММ, когда присылать ответственным
     send_before INTEGER,              -- или за сколько минут до служения
+    weekdays   TEXT,                  -- «0,6» — только эти дни; NULL — каждый день
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checklists_team ON checklists(team_id);
@@ -183,7 +184,8 @@ CREATE TABLE IF NOT EXISTS checklist_items (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     checklist_id INTEGER NOT NULL REFERENCES checklists(id) ON DELETE CASCADE,
     text         TEXT NOT NULL,
-    sort_order   INTEGER NOT NULL DEFAULT 0
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    archived     INTEGER NOT NULL DEFAULT 0  -- удалённый пункт остаётся в истории
 );
 CREATE INDEX IF NOT EXISTS idx_checklist_items ON checklist_items(checklist_id);
 
@@ -205,6 +207,8 @@ CREATE TABLE IF NOT EXISTS checklist_sends (
     failed       INTEGER NOT NULL DEFAULT 0,
     reminded_at  TEXT,
     escalated_at TEXT,
+    failure_notified_at TEXT,
+    reported_at  TEXT,
     PRIMARY KEY (checklist_id, schedule_id, tg_id)
 );
 """
@@ -257,6 +261,8 @@ def init():
             c.execute("ALTER TABLE checklists ADD COLUMN send_time TEXT")
         if "send_before" not in checklist_cols:
             c.execute("ALTER TABLE checklists ADD COLUMN send_before INTEGER")
+        if "weekdays" not in checklist_cols:
+            c.execute("ALTER TABLE checklists ADD COLUMN weekdays TEXT")
         send_cols = {r["name"] for r in c.execute("PRAGMA table_info(checklist_sends)")}
         if "failed" not in send_cols:
             c.execute(
@@ -266,6 +272,15 @@ def init():
             c.execute("ALTER TABLE checklist_sends ADD COLUMN reminded_at TEXT")
         if "escalated_at" not in send_cols:
             c.execute("ALTER TABLE checklist_sends ADD COLUMN escalated_at TEXT")
+        if "failure_notified_at" not in send_cols:
+            c.execute("ALTER TABLE checklist_sends ADD COLUMN failure_notified_at TEXT")
+        if "reported_at" not in send_cols:
+            c.execute("ALTER TABLE checklist_sends ADD COLUMN reported_at TEXT")
+        item_cols = {r["name"] for r in c.execute("PRAGMA table_info(checklist_items)")}
+        if "archived" not in item_cols:
+            c.execute(
+                "ALTER TABLE checklist_items ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
     _migrate_to_teams()
     _fix_dangling_schedule_fk()
     _seed_worship_role()
@@ -1481,6 +1496,29 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
             "SELECT id, name FROM people WHERE team_id = ? AND active = 1 ORDER BY name",
             (team_id,),
         ).fetchall()
+        checklists = c.execute(
+            """SELECT c.id AS checklist_id, s.id AS schedule_id,
+                      (SELECT COUNT(*) FROM checklist_items i
+                        WHERE i.checklist_id = c.id AND i.archived = 0) AS total,
+                      (SELECT COUNT(*) FROM checklist_items i
+                        WHERE i.checklist_id = c.id AND i.archived = 0
+                          AND EXISTS (SELECT 1 FROM checklist_marks m
+                                      WHERE m.item_id = i.id
+                                        AND m.schedule_id = s.id)) AS marked,
+                      (SELECT COUNT(*) FROM checklist_items i
+                        JOIN checklist_marks m
+                          ON m.item_id = i.id AND m.schedule_id = s.id
+                        WHERE i.checklist_id = c.id AND i.archived = 0
+                          AND m.status = 'issue') AS issues
+               FROM checklists c
+               JOIN schedules s
+                 ON s.team_id = c.team_id AND s.date BETWEEN ? AND ?
+               WHERE c.team_id = ?
+                 AND EXISTS (SELECT 1 FROM checklist_sends cs
+                             WHERE cs.checklist_id = c.id
+                               AND cs.schedule_id = s.id AND cs.failed = 0)""",
+            (first, last, team_id),
+        ).fetchall()
     served_ids = {r["person_id"] for r in served}
     return {
         "schedules": schedules,
@@ -1488,6 +1526,11 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
         "declined": declined,
         "vacant": vacant,
         "unserved": [r["name"] for r in active if r["id"] not in served_ids],
+        "checklist_sent": len(checklists),
+        "checklist_closed": sum(
+            1 for r in checklists if r["marked"] >= r["total"]
+        ),
+        "checklist_issues": sum(1 for r in checklists if r["issues"]),
     }
 
 
@@ -1741,7 +1784,8 @@ def delete_checklist(checklist_id: int):
 def add_checklist_item(checklist_id: int, text: str) -> int:
     with conn() as c:
         order = c.execute(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM checklist_items WHERE checklist_id = ?",
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM checklist_items "
+            "WHERE checklist_id = ? AND archived = 0",
             (checklist_id,),
         ).fetchone()["n"]
         c.execute(
@@ -1764,22 +1808,119 @@ def update_checklist_item(item_id: int, text: str):
 
 
 def delete_checklist_item(item_id: int):
+    """Убрать пункт из работы, сохранив его отметки в истории."""
     with conn() as c:
-        c.execute("DELETE FROM checklist_items WHERE id = ?", (item_id,))
+        c.execute(
+            "UPDATE checklist_items SET archived = 1 WHERE id = ?", (item_id,)
+        )
 
 
-def checklist_state(checklist_id: int, schedule_id: Optional[int]) -> list[sqlite3.Row]:
-    """Пункты чек-листа и их отметки на конкретную дату (schedule_id может быть None)."""
+def checklist_state(
+    checklist_id: int, schedule_id: Optional[int], include_archived: bool = False
+) -> list[sqlite3.Row]:
+    """Пункты чек-листа и их отметки на конкретную дату (schedule_id может быть None).
+
+    include_archived — показать удалённые пункты, у которых есть отметка на эту дату:
+    так прошлые даты не теряют историю."""
+    archived = (
+        "(i.archived = 0 OR m.item_id IS NOT NULL)" if include_archived
+        else "i.archived = 0"
+    )
     with conn() as c:
         return c.execute(
-            """SELECT i.id, i.text, i.sort_order, m.status, m.tg_id, p.name AS marker
+            f"""SELECT i.id, i.text, i.sort_order, i.archived,
+                       m.status, m.tg_id, m.updated_at, p.name AS marker
                FROM checklist_items i
                LEFT JOIN checklist_marks m
                       ON m.item_id = i.id AND m.schedule_id = ?
                LEFT JOIN people p ON p.tg_id = m.tg_id
-               WHERE i.checklist_id = ?
+               WHERE i.checklist_id = ? AND {archived}
                ORDER BY i.sort_order, i.id""",
             (schedule_id, checklist_id),
+        ).fetchall()
+
+
+def move_checklist_item(item_id: int, delta: int) -> bool:
+    """Сдвинуть активный пункт на delta позиций; порядок перенумеровывается."""
+    with conn() as c:
+        item = c.execute(
+            "SELECT * FROM checklist_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        if not item or item["archived"]:
+            return False
+        ids = [
+            r["id"] for r in c.execute(
+                "SELECT id FROM checklist_items "
+                "WHERE checklist_id = ? AND archived = 0 "
+                "ORDER BY sort_order, id",
+                (item["checklist_id"],),
+            )
+        ]
+        try:
+            index = ids.index(item_id)
+        except ValueError:
+            return False
+        target = index + delta
+        if target < 0 or target >= len(ids):
+            return False
+        ids[index], ids[target] = ids[target], ids[index]
+        for order, iid in enumerate(ids):
+            c.execute(
+                "UPDATE checklist_items SET sort_order = ? WHERE id = ?",
+                (order, iid),
+            )
+        return True
+
+
+def copy_checklist(checklist_id: int, role: Optional[str]) -> Optional[int]:
+    """Копия чек-листа с активными пунктами, но без правила отправки и отметок."""
+    with conn() as c:
+        src = c.execute(
+            "SELECT * FROM checklists WHERE id = ?", (checklist_id,)
+        ).fetchone()
+        if not src:
+            return None
+        title = (src["title"] + " (копия)")[:80]
+        c.execute(
+            "INSERT INTO checklists (team_id, role, title, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (src["team_id"], role, title,
+             datetime.now().isoformat(timespec="seconds")),
+        )
+        new_id = c.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+        items = c.execute(
+            "SELECT text, sort_order FROM checklist_items "
+            "WHERE checklist_id = ? AND archived = 0 ORDER BY sort_order, id",
+            (checklist_id,),
+        ).fetchall()
+        for item in items:
+            c.execute(
+                "INSERT INTO checklist_items (checklist_id, text, sort_order) "
+                "VALUES (?, ?, ?)",
+                (new_id, item["text"], item["sort_order"]),
+            )
+        return new_id
+
+
+def checklist_schedule_dates(
+    checklist_id: int, role: Optional[str], date_from: str, date_to: str
+) -> list[sqlite3.Row]:
+    """Даты, где чек-лист уместно открыть: на роли кто-то стоял или есть отметки."""
+    with conn() as c:
+        return c.execute(
+            """SELECT DISTINCT s.* FROM schedules s
+               WHERE s.team_id = (SELECT team_id FROM checklists WHERE id = ?)
+                 AND s.date BETWEEN ? AND ?
+                 AND (
+                   EXISTS (SELECT 1 FROM assignments a
+                           WHERE a.schedule_id = s.id AND a.person_id IS NOT NULL
+                             AND (? IS NULL OR a.role = ?))
+                   OR EXISTS (SELECT 1 FROM checklist_marks m
+                              JOIN checklist_items i ON i.id = m.item_id
+                              WHERE m.schedule_id = s.id AND i.checklist_id = ?)
+                 )
+               ORDER BY s.date""",
+            (checklist_id, date_from, date_to, role, role, checklist_id),
         ).fetchall()
 
 
@@ -1821,6 +1962,33 @@ def set_checklist_before(checklist_id: int, minutes: Optional[int]):
         )
 
 
+def set_checklist_weekdays(checklist_id: int, days: Optional[set]):
+    """Пустой набор или все семь дней — значит «каждый день» (NULL)."""
+    value = (
+        ",".join(str(d) for d in sorted(days))
+        if days and len(days) < 7 else None
+    )
+    with conn() as c:
+        c.execute(
+            "UPDATE checklists SET weekdays = ? WHERE id = ?",
+            (value, checklist_id),
+        )
+
+
+def checklist_weekdays(checklist) -> set[int]:
+    try:
+        raw = checklist["weekdays"]
+    except (KeyError, IndexError):
+        raw = None
+    if not raw:
+        return set(range(7))
+    days = {
+        int(part) for part in str(raw).split(",")
+        if part.isdigit() and 0 <= int(part) <= 6
+    }
+    return days or set(range(7))
+
+
 def pending_checklist_sends(today: str) -> list[sqlite3.Row]:
     """Сегодняшние служения (pending/confirmed) и чек-листы с правилом отправки,
     которые человек ещё не получал на эту дату. Время отправки вычисляет bot:
@@ -1828,7 +1996,7 @@ def pending_checklist_sends(today: str) -> list[sqlite3.Row]:
     with conn() as c:
         return c.execute(
             """SELECT c.id AS checklist_id, c.team_id, c.role AS checklist_role,
-                      c.title, c.send_time, c.send_before,
+                      c.title, c.send_time, c.send_before, c.weekdays,
                       s.id AS schedule_id, s.date,
                       a.id AS assignment_id, a.role AS assignment_role, a.slot,
                       p.name, p.tg_id
@@ -1858,21 +2026,22 @@ def checklist_control_rows(today: str) -> list[sqlite3.Row]:
     with conn() as c:
         return c.execute(
             """SELECT c.id AS checklist_id, c.team_id, c.role AS checklist_role,
-                      c.title, s.id AS schedule_id, s.date,
+                      c.title, c.weekdays, s.id AS schedule_id, s.date,
                       a.id AS assignment_id, a.role AS assignment_role, a.slot,
                       p.name, p.tg_id,
-                      cs.sent_at, cs.reminded_at, cs.escalated_at,
+                      cs.sent_at, cs.reminded_at, cs.escalated_at, cs.reported_at,
                       (SELECT COUNT(*) FROM checklist_items i
-                        WHERE i.checklist_id = c.id) AS total,
+                        WHERE i.checklist_id = c.id AND i.archived = 0) AS total,
                       (SELECT COUNT(*) FROM checklist_items i
-                        WHERE i.checklist_id = c.id
+                        WHERE i.checklist_id = c.id AND i.archived = 0
                           AND EXISTS (SELECT 1 FROM checklist_marks m
                                       WHERE m.item_id = i.id AND m.schedule_id = s.id))
                         AS marked,
                       (SELECT COUNT(*) FROM checklist_items i
                         JOIN checklist_marks m
                           ON m.item_id = i.id AND m.schedule_id = s.id
-                        WHERE i.checklist_id = c.id AND m.status = 'issue') AS issues
+                        WHERE i.checklist_id = c.id AND i.archived = 0
+                          AND m.status = 'issue') AS issues
                FROM checklists c
                JOIN schedules s ON s.team_id = c.team_id AND s.date = ?
                JOIN assignments a ON a.schedule_id = s.id
@@ -1900,7 +2069,8 @@ def mark_checklist_sent(
                    (checklist_id, schedule_id, tg_id, sent_at, failed)
                VALUES (?, ?, ?, ?, 0)
                ON CONFLICT(checklist_id, schedule_id, tg_id)
-               DO UPDATE SET sent_at = excluded.sent_at, failed = 0""",
+               DO UPDATE SET sent_at = excluded.sent_at, failed = 0,
+                             failure_notified_at = NULL""",
             (checklist_id, schedule_id, tg_id,
              when or datetime.now().isoformat(timespec="seconds")),
         )
@@ -1918,6 +2088,88 @@ def mark_checklist_failed(checklist_id: int, schedule_id: int, tg_id: int):
             (checklist_id, schedule_id, tg_id,
              datetime.now().isoformat(timespec="seconds")),
         )
+
+
+def claim_checklist_failure(checklist_id: int, schedule_id: int, tg_id: int) -> bool:
+    """True ровно один раз: куратор уже предупреждён об этом отказе."""
+    with conn() as c:
+        cur = c.execute(
+            """UPDATE checklist_sends SET failure_notified_at = ?
+               WHERE checklist_id = ? AND schedule_id = ? AND tg_id = ?
+                 AND failure_notified_at IS NULL""",
+            (datetime.now().isoformat(timespec="seconds"),
+             checklist_id, schedule_id, tg_id),
+        )
+        return cur.rowcount > 0
+
+
+def release_checklist_failure(checklist_id: int, schedule_id: int, tg_id: int):
+    """Уведомление не доставлено — вернуть попытку на следующий проход."""
+    with conn() as c:
+        c.execute(
+            """UPDATE checklist_sends SET failure_notified_at = NULL
+               WHERE checklist_id = ? AND schedule_id = ? AND tg_id = ?""",
+            (checklist_id, schedule_id, tg_id),
+        )
+
+
+def failed_checklist_sends(today: str) -> list[sqlite3.Row]:
+    """Неудачные отправки, о которых куратор ещё не предупреждён (сегодня и вчера)."""
+    with conn() as c:
+        return c.execute(
+            """SELECT c.id AS checklist_id, c.team_id, c.role AS checklist_role,
+                      c.title, s.id AS schedule_id, s.date,
+                      COALESCE(MIN(a.id), 0) AS assignment_id,
+                      p.name, p.tg_id
+               FROM checklist_sends cs
+               JOIN checklists c ON c.id = cs.checklist_id
+               JOIN schedules s ON s.id = cs.schedule_id AND s.team_id = c.team_id
+               JOIN people p ON p.tg_id = cs.tg_id
+               LEFT JOIN assignments a
+                      ON a.schedule_id = s.id AND a.person_id = p.id
+                     AND (c.role IS NULL OR a.role = c.role)
+                     AND a.status IN ('pending', 'confirmed')
+               WHERE s.date IN (?, date(?, '-1 day'))
+                 AND cs.failed = 1 AND cs.failure_notified_at IS NULL
+               GROUP BY cs.checklist_id, cs.schedule_id, cs.tg_id
+               ORDER BY c.id, s.date, cs.tg_id""",
+            (today, today),
+        ).fetchall()
+
+
+def checklist_recipients(checklist_id: int, iso: str) -> list[sqlite3.Row]:
+    """Кому отправлять чек-лист на дату вручную: все ответственные по его роли."""
+    with conn() as c:
+        return c.execute(
+            """SELECT c.id AS checklist_id, c.team_id, c.role AS checklist_role,
+                      c.title, s.id AS schedule_id, s.date,
+                      a.id AS assignment_id, a.role AS assignment_role,
+                      p.name, p.tg_id
+               FROM checklists c
+               JOIN schedules s ON s.team_id = c.team_id AND s.date = ?
+               JOIN assignments a ON a.schedule_id = s.id
+               JOIN people p ON p.id = a.person_id
+               WHERE c.id = ?
+                 AND (c.role IS NULL OR c.role = a.role)
+                 AND a.status IN ('pending', 'confirmed')
+                 AND a.person_id IS NOT NULL
+                 AND p.tg_id IS NOT NULL AND p.active = 1
+               ORDER BY a.role, a.slot""",
+            (iso, checklist_id),
+        ).fetchall()
+
+
+def checklist_issue_count(checklist_id: int, schedule_id: int) -> int:
+    with conn() as c:
+        return c.execute(
+            """SELECT COUNT(*) AS n
+               FROM checklist_items i
+               JOIN checklist_marks m
+                 ON m.item_id = i.id AND m.schedule_id = ?
+               WHERE i.checklist_id = ? AND i.archived = 0
+                 AND m.status = 'issue'""",
+            (schedule_id, checklist_id),
+        ).fetchone()["n"]
 
 
 def mark_checklist_reminded(checklist_id: int, schedule_id: int, tg_id: int):
@@ -1940,17 +2192,15 @@ def mark_checklist_escalated(checklist_id: int, schedule_id: int):
         )
 
 
-def schedules_with_role_from(team_id: int, role: str, date_from: str) -> list[sqlite3.Row]:
-    """Будущие расписания, где на роли уже кто-то стоит (есть что проверять)."""
+def mark_checklist_reported(checklist_id: int, schedule_id: int):
+    """Итог по чек-листу и дате отправлен один раз."""
     with conn() as c:
-        return c.execute(
-            """SELECT DISTINCT s.* FROM schedules s
-               JOIN assignments a ON a.schedule_id = s.id
-               WHERE s.team_id = ? AND s.date >= ?
-                 AND a.role = ? AND a.person_id IS NOT NULL
-               ORDER BY s.date""",
-            (team_id, date_from, role),
-        ).fetchall()
+        c.execute(
+            """UPDATE checklist_sends SET reported_at = ?
+               WHERE checklist_id = ? AND schedule_id = ? AND reported_at IS NULL""",
+            (datetime.now().isoformat(timespec="seconds"),
+             checklist_id, schedule_id),
+        )
 
 
 def upcoming_assignments_for_tg(tg_id: int, today: str) -> list[sqlite3.Row]:

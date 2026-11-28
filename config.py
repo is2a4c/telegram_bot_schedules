@@ -64,6 +64,9 @@ CHECKLIST_REMIND_MINUTES = int(os.getenv("CHECKLIST_REMIND_MINUTES", "60"))
 # За сколько минут до служения позвать куратора, если чек-лист так и не закрыт
 CHECKLIST_ESCALATE_MINUTES = int(os.getenv("CHECKLIST_ESCALATE_MINUTES", "15"))
 
+# Через сколько минут после начала служения прислать куратору итог по чек-листу
+CHECKLIST_REPORT_DELAY_MINUTES = int(os.getenv("CHECKLIST_REPORT_DELAY_MINUTES", "120"))
+
 # Сколько секунд держать соединение long polling. Короче — меньше шансов,
 # что провайдер оборвёт его на середине.
 POLLING_TIMEOUT = int(os.getenv("POLLING_TIMEOUT", "15"))
