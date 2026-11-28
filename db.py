@@ -1918,9 +1918,13 @@ def checklist_schedule_dates(
                    OR EXISTS (SELECT 1 FROM checklist_marks m
                               JOIN checklist_items i ON i.id = m.item_id
                               WHERE m.schedule_id = s.id AND i.checklist_id = ?)
+                   OR EXISTS (SELECT 1 FROM checklist_sends cs
+                              WHERE cs.schedule_id = s.id
+                                AND cs.checklist_id = ?)
                  )
                ORDER BY s.date""",
-            (checklist_id, date_from, date_to, role, role, checklist_id),
+            (checklist_id, date_from, date_to, role, role,
+             checklist_id, checklist_id),
         ).fetchall()
 
 
