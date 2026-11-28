@@ -23,7 +23,8 @@ src = sqlite3.connect(f"file:{SRC}?mode=ro", uri=True)
 dst = sqlite3.connect(tmp)
 with dst:
     src.backup(dst)
-dst.close(); src.close()
+dst.close()
+src.close()
 
 with open(tmp, "rb") as f_in, gzip.open(f"{tmp}.gz", "wb") as f_out:
     shutil.copyfileobj(f_in, f_out)
