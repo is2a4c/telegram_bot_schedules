@@ -144,6 +144,13 @@ def _report_text(stats: dict, month: int, team_name: str) -> str:
         tail = (f" и ещё {len(stats['unserved']) - 10}"
                 if len(stats["unserved"]) > 10 else "")
         lines += ["", f"Без служений: {len(stats['unserved'])} — {names}{tail}"]
+    if stats.get("checklist_sent"):
+        lines += [
+            "",
+            f"<b>Чек-листы:</b> отправлено {stats['checklist_sent']}, "
+            f"закрыто {stats['checklist_closed']}, "
+            f"с проблемами {stats['checklist_issues']}.",
+        ]
     if stats["served"]:
         counts = [row["n"] for row in stats["served"]]
         lines.append(f"\nРазброс нагрузки: {min(counts)}–{max(counts)} служений.")

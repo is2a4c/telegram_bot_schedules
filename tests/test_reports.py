@@ -48,6 +48,22 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await auto.monthly_reports(date_cls(2026, 11, 1)), [])
         self.assertEqual(notify.await_count, 1)
 
+    async def test_report_includes_checklist_summary(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        item = db.add_checklist_item(checklist, 'Батареи')
+        schedule = db.get_schedule(self.team, '2026-10-04')
+        db.set_checklist_mark(item, schedule['id'], 'issue', 42)
+        db.mark_checklist_sent(checklist, schedule['id'], 42)
+
+        with patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+            await auto.monthly_reports(date_cls(2026, 11, 1))
+
+        text = notify.await_args.args[1]
+        self.assertIn('Чек-листы', text)
+        self.assertIn('отправлено 1', text)
+        self.assertIn('закрыто 1', text)
+        self.assertIn('с проблемами 1', text)
+
     async def test_catches_up_on_the_second_day(self):
         with patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
             self.assertEqual(await auto.monthly_reports(date_cls(2026, 11, 2)), [self.team])
