@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
-from datetime import date as date_cls, datetime as real_datetime
+from datetime import date as date_cls, datetime as real_datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -33,6 +33,20 @@ class FrozenBeforeService(real_datetime):
     def now(cls, tz=None):
         today = date_cls.today()
         return cls(today.year, today.month, today.day, 9, 50, tzinfo=tz)
+
+
+class FrozenAfterReport(real_datetime):
+    @classmethod
+    def now(cls, tz=None):
+        today = date_cls.today()
+        return cls(today.year, today.month, today.day, 13, 30, tzinfo=tz)
+
+
+class FrozenLateReport(real_datetime):
+    @classmethod
+    def now(cls, tz=None):
+        today = date_cls.today()
+        return cls(today.year, today.month, today.day, 20, 59, tzinfo=tz)
 
 
 class FrozenFiveBeforeService(real_datetime):
@@ -163,6 +177,194 @@ class ChecklistTests(unittest.TestCase):
 
         rows = db.checklists_for_role(self.team, self.role)
         self.assertEqual({r['id'] for r in rows}, {own, teamwide})
+
+    def test_item_delete_keeps_history(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        item = db.add_checklist_item(checklist, 'Пункт')
+        schedule = db.create_schedule(self.team, '2026-12-06')
+        db.set_checklist_mark(item, schedule, 'ok', 42)
+
+        db.delete_checklist_item(item)
+
+        self.assertEqual(db.checklist_state(checklist, schedule), [])
+        archived = db.checklist_state(checklist, schedule, include_archived=True)
+        self.assertEqual(archived[0]['status'], 'ok')
+        self.assertEqual(archived[0]['archived'], 1)
+        with db.conn() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM checklist_marks").fetchone()[0], 1)
+
+    def test_dates_include_recent_past_and_near_future(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        person = db.add_person_by_tg_id(self.team, 42)
+        today = date_cls.today()
+        for delta in (-2, 2, 70):
+            schedule = db.create_schedule(
+                self.team, (today + timedelta(days=delta)).isoformat()
+            )
+            db.put_assignment(schedule, self.role, 0, person, 'confirmed')
+
+        dates = [
+            d['date'] for d in bot.checklist_dates(db.get_checklist(checklist))
+        ]
+        self.assertIn((today - timedelta(days=2)).isoformat(), dates)
+        self.assertIn((today + timedelta(days=2)).isoformat(), dates)
+        self.assertNotIn((today + timedelta(days=70)).isoformat(), dates)
+        self.assertLess(dates[0], today.isoformat())
+
+    def test_pick_date_prefers_today_or_future(self):
+        today = date_cls.today()
+        self.assertEqual(bot.pick_checklist_date([
+            {'date': (today - timedelta(days=1)).isoformat()},
+            {'date': (today + timedelta(days=1)).isoformat()},
+        ]), (today + timedelta(days=1)).isoformat())
+
+    def test_text_lists_who_marked(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        item = db.add_checklist_item(checklist, 'Пункт')
+        schedule = db.create_schedule(self.team, '2026-12-06')
+        db.add_person_by_tg_id(self.team, 42)
+        db.set_checklist_mark(item, schedule, 'ok', 42)
+
+        text = bot.checklist_text(
+            db.get_checklist(checklist), '2026-12-06',
+            db.checklist_state(checklist, schedule), False, True,
+        )
+        self.assertIn('Отметили: id 42 — 1', text)
+
+    def test_bulk_item_lines_are_split(self):
+        self.assertEqual(
+            bot.parse_checklist_items(' Камера \n\n Батареи\nФокус '),
+            ['Камера', 'Батареи', 'Фокус'],
+        )
+        many = '\n'.join(str(n) for n in range(80))
+        self.assertEqual(len(bot.parse_checklist_items(many)), 50)
+
+    def test_items_move_and_stop_at_edges(self):
+        checklist = db.add_checklist(self.team, self.role, 'Порядок')
+        first = db.add_checklist_item(checklist, 'Первый')
+        second = db.add_checklist_item(checklist, 'Второй')
+        third = db.add_checklist_item(checklist, 'Третий')
+
+        self.assertTrue(db.move_checklist_item(third, -1))
+        self.assertEqual(
+            [i['id'] for i in db.checklist_state(checklist, None)],
+            [first, third, second],
+        )
+        self.assertFalse(db.move_checklist_item(first, -1))
+        self.assertFalse(db.move_checklist_item(second, 1))
+
+    def test_copy_keeps_items_but_not_rule_or_marks(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        db.add_checklist_item(checklist, 'Батареи')
+        removed = db.add_checklist_item(checklist, 'Старый пункт')
+        db.add_checklist_item(checklist, 'Фокус')
+        db.delete_checklist_item(removed)
+        db.set_checklist_time(checklist, '09:00')
+        schedule = db.create_schedule(self.team, '2026-12-06')
+        db.set_checklist_mark(
+            db.checklist_state(checklist, None)[0]['id'], schedule, 'ok', 42
+        )
+
+        new_id = db.copy_checklist(checklist, None)
+        copied = db.get_checklist(new_id)
+
+        self.assertIn('(копия)', copied['title'])
+        self.assertIsNone(copied['role'])
+        self.assertIsNone(copied['send_time'])
+        self.assertIsNone(copied['send_before'])
+        self.assertEqual(
+            [i['text'] for i in db.checklist_state(new_id, None)],
+            ['Батареи', 'Фокус'],
+        )
+        self.assertTrue(all(
+            i['status'] is None for i in db.checklist_state(new_id, schedule)
+        ))
+
+    def test_long_checklist_is_paged(self):
+        checklist = db.add_checklist(self.team, self.role, 'Длинный')
+        for n in range(30):
+            db.add_checklist_item(checklist, f'Пункт {n}')
+        db.set_team_curator(self.team, 88)
+
+        text, markup, _ = bot.checklist_view(
+            self.team, db.get_checklist(checklist), None, 88
+        )
+        self.assertIn('Проверено: 0/30', text)
+        self.assertIn('1/2', str(markup))
+
+        _, second, _ = bot.checklist_view(
+            self.team, db.get_checklist(checklist), None, 88, page=1
+        )
+        self.assertIn('2/2', str(second))
+
+    def test_weekdays_default_and_limited(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        self.assertEqual(
+            db.checklist_weekdays(db.get_checklist(checklist)), set(range(7))
+        )
+        db.set_checklist_weekdays(checklist, {0, 6})
+        self.assertEqual(
+            db.checklist_weekdays(db.get_checklist(checklist)), {0, 6}
+        )
+        db.set_checklist_weekdays(checklist, set(range(7)))
+        self.assertEqual(
+            db.checklist_weekdays(db.get_checklist(checklist)), set(range(7))
+        )
+
+    def test_mark_status_cycles_through_not_applicable(self):
+        self.assertEqual(bot.next_checklist_status(None), 'ok')
+        self.assertEqual(bot.next_checklist_status('ok'), 'issue')
+        self.assertEqual(bot.next_checklist_status('issue'), 'na')
+        self.assertIsNone(bot.next_checklist_status('na'))
+
+    def test_not_applicable_closes_item_without_problem(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        item = db.add_checklist_item(checklist, 'Пункт')
+        schedule = db.create_schedule(self.team, '2026-12-06')
+        db.add_person_by_tg_id(self.team, 42)
+        db.set_checklist_mark(item, schedule, 'na', 42)
+
+        text = bot.checklist_text(
+            db.get_checklist(checklist), '2026-12-06',
+            db.checklist_state(checklist, schedule), False, True,
+        )
+        self.assertIn('➖ неприменимо: 1', text)
+        self.assertNotIn('проблем: 1', text)
+
+    def test_can_mark_on_date_blocks_past_for_assignee(self):
+        person = db.add_person_by_tg_id(self.team, 42)
+        yesterday = (date_cls.today() - timedelta(days=1)).isoformat()
+        schedule = db.create_schedule(self.team, yesterday)
+        db.put_assignment(schedule, self.role, 0, person, 'confirmed')
+
+        self.assertFalse(bot.can_mark_on_date(
+            self.team, self.role, schedule, 42, yesterday
+        ))
+        self.assertTrue(bot.can_mark_on_date(
+            self.team, self.role, schedule, 42, date_cls.today().isoformat()
+        ))
+        db.set_team_curator(self.team, 88)
+        self.assertTrue(bot.can_mark_on_date(
+            self.team, self.role, schedule, 88, yesterday
+        ))
+
+    def test_archived_item_has_no_action_buttons_in_history(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        item = db.add_checklist_item(checklist, 'Старый пункт')
+        yesterday = (date_cls.today() - timedelta(days=1)).isoformat()
+        schedule = db.create_schedule(self.team, yesterday)
+        db.add_person_by_tg_id(self.team, 42)
+        db.set_checklist_mark(item, schedule, 'ok', 42)
+        db.delete_checklist_item(item)
+        db.set_team_curator(self.team, 88)
+
+        _, markup, _ = bot.checklist_view(
+            self.team, db.get_checklist(checklist), yesterday, 88
+        )
+        rendered = str(markup)
+        self.assertIn('удалён', rendered)
+        self.assertNotIn('itemedit:', rendered)
+        self.assertNotIn('mark:', rendered)
 
     def test_edit_item_text(self):
         checklist = db.add_checklist(self.team, self.role, 'Проверка')
@@ -398,6 +600,165 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         db.add_checklist_item(self.checklist, 'Батареи')
         with self.control_at(FrozenFiveBeforeService) as (send, notify):
             self.assertEqual(await bot.send_checklist_controls(), 1)
+        send.assert_not_awaited()
+        notify.assert_awaited_once()
+
+    async def test_failed_send_warns_curator_once(self):
+        db.set_checklist_time(self.checklist, '09:00')
+        failing = AsyncMock(side_effect=RuntimeError('blocked'))
+        with patch('bot.sending_allowed', return_value=True), \
+                patch('bot.datetime', FrozenDateTime), \
+                patch.object(bot.bot, 'send_message', new=failing), \
+                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            for _ in range(bot.MAX_CHECKLIST_ATTEMPTS):
+                await bot.send_checklist_trackers()
+            self.assertEqual(await bot.send_checklist_trackers(), 0)
+        notify.assert_awaited_once()
+        self.assertIn('не получил', notify.await_args.args[1])
+
+    async def test_manual_send_reaches_assignees_and_marks_delivery(self):
+        with patch.object(bot.bot, 'send_message', new=AsyncMock()) as send:
+            sent, failed = await bot.send_checklist_now(
+                self.team, db.get_checklist(self.checklist), self.today
+            )
+        self.assertEqual((sent, failed), (1, 0))
+        send.assert_awaited_once()
+        self.assertEqual(len(db.checklist_control_rows(self.today)), 1)
+
+    async def test_manual_send_refuses_when_nobody_is_assigned(self):
+        db.put_assignment(self.schedule, self.role, 0, None, 'vacant')
+        with patch.object(bot.bot, 'send_message', new=AsyncMock()) as send:
+            sent, failed = await bot.send_checklist_now(
+                self.team, db.get_checklist(self.checklist), self.today
+            )
+        self.assertEqual((sent, failed), (0, 0))
+        send.assert_not_awaited()
+
+    async def test_first_issue_warns_curator(self):
+        item_id = db.add_checklist_item(self.checklist, 'Батареи')
+        item = db.get_checklist_item(item_id)
+        checklist = db.get_checklist(self.checklist)
+        with patch('bot.sending_allowed', return_value=True), \
+                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            self.assertTrue(await bot.notify_checklist_issue(
+                self.team, checklist, self.today, self.schedule, item, 42, 'Алиса', 1,
+            ))
+            self.assertFalse(await bot.notify_checklist_issue(
+                self.team, checklist, self.today, self.schedule, item, 42,
+                'Алиса', 1, had_issues=True,
+            ))
+        notify.assert_awaited_once()
+        self.assertIn('проблема', notify.await_args.args[1])
+
+    async def test_issue_marked_by_curator_does_not_warn(self):
+        item_id = db.add_checklist_item(self.checklist, 'Батареи')
+        item = db.get_checklist_item(item_id)
+        checklist = db.get_checklist(self.checklist)
+        db.set_team_curator(self.team, 88)
+        with patch('bot.sending_allowed', return_value=True), \
+                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            self.assertFalse(await bot.notify_checklist_issue(
+                self.team, checklist, self.today, self.schedule, item, 88, 'Куратор', 1,
+            ))
+        notify.assert_not_awaited()
+
+    async def test_weekday_restriction_skips_send(self):
+        db.set_checklist_time(self.checklist, '09:00')
+        other_day = (date_cls.today().weekday() + 1) % 7
+        db.set_checklist_weekdays(self.checklist, {other_day})
+        with self.sending_now() as send:
+            self.assertEqual(await bot.send_checklist_trackers(), 0)
+        send.assert_not_awaited()
+
+        db.set_checklist_weekdays(self.checklist, {date_cls.today().weekday()})
+        with self.sending_now() as send:
+            self.assertEqual(await bot.send_checklist_trackers(), 1)
+        send.assert_awaited_once()
+
+    async def test_summary_after_service_is_sent_once(self):
+        self.prepare_control()
+        with self.control_at(FrozenAfterReport) as (send, notify):
+            self.assertEqual(await bot.send_checklist_reports(), 1)
+            self.assertEqual(await bot.send_checklist_reports(), 0)
+        send.assert_not_awaited()
+        notify.assert_awaited_once()
+        self.assertIn('Итог чек-листа', notify.await_args.args[1])
+
+    async def test_no_summary_when_checklist_is_closed(self):
+        self.prepare_control(marked='ok')
+        with self.control_at(FrozenAfterReport) as (send, notify):
+            self.assertEqual(await bot.send_checklist_reports(), 0)
+            self.assertEqual(await bot.send_checklist_reports(), 0)
+        send.assert_not_awaited()
+        notify.assert_not_awaited()
+
+    async def test_summary_waits_configured_delay(self):
+        self.prepare_control()
+        with self.control_at(FrozenAfterService) as (send, notify):
+            self.assertEqual(await bot.send_checklist_reports(), 0)
+        send.assert_not_awaited()
+        notify.assert_not_awaited()
+
+    async def test_failed_notice_retried_when_curator_unreachable(self):
+        db.set_checklist_time(self.checklist, '09:00')
+        failing = AsyncMock(side_effect=RuntimeError('blocked'))
+        with patch('bot.sending_allowed', return_value=True), \
+                patch('bot.datetime', FrozenDateTime), \
+                patch.object(bot.bot, 'send_message', new=failing), \
+                patch.object(bot, 'notify_team', new=AsyncMock(return_value=0)):
+            for _ in range(bot.MAX_CHECKLIST_ATTEMPTS):
+                await bot.send_checklist_trackers()
+
+        with patch('bot.sending_allowed', return_value=True), \
+                patch('bot.datetime', FrozenDateTime), \
+                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            self.assertEqual(await bot.notify_checklist_failures(), 1)
+            self.assertEqual(await bot.notify_checklist_failures(), 0)
+        notify.assert_awaited_once()
+
+    async def test_late_service_summary_is_sent_before_window_closes(self):
+        db.set_service_start(self.team, date_cls.today().weekday(), '20:00')
+        db.set_checklist_time(self.checklist, '09:00')
+        db.mark_checklist_sent(
+            self.checklist, self.schedule, 42,
+            when=f'{date_cls.today().isoformat()}T08:00:00',
+        )
+        db.add_checklist_item(self.checklist, 'Батареи')
+        with self.control_at(FrozenLateReport) as (send, notify):
+            self.assertEqual(await bot.send_checklist_reports(), 1)
+        send.assert_not_awaited()
+        notify.assert_awaited_once()
+
+    async def test_yesterday_late_summary_is_sent_next_morning(self):
+        yesterday = date_cls.today() - timedelta(days=1)
+        schedule = db.create_schedule(self.team, yesterday.isoformat())
+        person = db.add_person_by_tg_id(self.team, 44)
+        db.put_assignment(schedule, self.role, 0, person, 'confirmed')
+        db.set_service_start(self.team, yesterday.weekday(), '21:30')
+        db.set_checklist_time(self.checklist, '20:00')
+        db.mark_checklist_sent(
+            self.checklist, schedule, 44,
+            when=f'{yesterday.isoformat()}T20:00:00',
+        )
+        db.add_checklist_item(self.checklist, 'Батареи')
+
+        with self.control_at(FrozenDateTime) as (send, notify):
+            self.assertEqual(await bot.send_checklist_reports(), 1)
+            self.assertEqual(await bot.send_checklist_reports(), 0)
+        send.assert_not_awaited()
+        notify.assert_awaited_once()
+
+    async def test_summary_not_repeated_for_new_recipient(self):
+        self.prepare_control()
+        with self.control_at(FrozenAfterReport) as (send, notify):
+            self.assertEqual(await bot.send_checklist_reports(), 1)
+            second = db.add_person_by_tg_id(self.team, 43)
+            db.put_assignment(self.schedule, self.role, 1, second, 'confirmed')
+            db.mark_checklist_sent(
+                self.checklist, self.schedule, 43,
+                when=f'{date_cls.today().isoformat()}T08:00:00',
+            )
+            self.assertEqual(await bot.send_checklist_reports(), 0)
         send.assert_not_awaited()
         notify.assert_awaited_once()
 

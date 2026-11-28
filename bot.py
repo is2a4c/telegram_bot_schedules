@@ -46,6 +46,7 @@ from config import (
     BOT_TOKEN,
     CHECKLIST_ESCALATE_MINUTES,
     CHECKLIST_REMIND_MINUTES,
+    CHECKLIST_REPORT_DELAY_MINUTES,
     DEFAULT_ROLES,
     LEARN_HALF_LIFE_DAYS,
     MAX_API_URL,
@@ -213,6 +214,18 @@ def can_mark_checklist(
         and (role is None or a["role"] == role)
         for a in db.assignments_of(schedule_id)
     )
+
+
+def can_mark_on_date(
+    team_id: int, role: Optional[str], schedule_id: Optional[int],
+    user_id: int, iso: Optional[str],
+) -> bool:
+    """Отметки на прошлую дату — только у куратора: история не переписывается."""
+    if not can_mark_checklist(team_id, role, schedule_id, user_id):
+        return False
+    if iso and iso < date_cls.today().isoformat():
+        return can_edit_checklist(team_id, role, user_id)
+    return True
 
 
 def has_console_access(user_id: int) -> bool:
@@ -1142,6 +1155,9 @@ async def send_checklist_trackers() -> int:
             due, _ = checklist_rule(row, service_start)
             if not due or due > now_hhmm:
                 continue
+            if (date_cls.fromisoformat(row["date"]).weekday()
+                    not in db.checklist_weekdays(row)):
+                continue
             due_minutes = clock_minutes(due)
             if not (window_start <= due_minutes < window_end):
                 continue
@@ -1175,6 +1191,28 @@ async def send_checklist_trackers() -> int:
                         row["checklist_id"], row["schedule_id"], row["tg_id"]
                     )
                     _checklist_attempts.pop(key, None)
+                    if db.claim_checklist_failure(
+                        row["checklist_id"], row["schedule_id"], row["tg_id"]
+                    ):
+                        delivered = await notify_team(
+                            row["team_id"],
+                            f"⚠️ Не смог отправить чек-лист "
+                            f"«{esc(row['title'])}» на "
+                            f"{scheduler.human_date(row['date'])}: "
+                            f"{esc(row['name'])} его не получил.\n"
+                            f"Причина: {esc(str(e))}.\n"
+                            "Открой чек-лист и отправь вручную.",
+                            markup=kb.open_checklist(
+                                row["team_id"], row["checklist_id"],
+                                row["date"], row["assignment_id"],
+                            ),
+                            role=row["checklist_role"],
+                        )
+                        if not delivered:
+                            db.release_checklist_failure(
+                                row["checklist_id"], row["schedule_id"],
+                                row["tg_id"],
+                            )
                 continue
             db.mark_checklist_sent(
                 row["checklist_id"], row["schedule_id"], row["tg_id"]
@@ -1204,6 +1242,9 @@ async def send_checklist_controls() -> int:
         row = group[0]
         start = db.service_start_for(row["team_id"], row["date"])
         if not start:
+            continue
+        if (date_cls.fromisoformat(row["date"]).weekday()
+                not in db.checklist_weekdays(row)):
             continue
         left = clock_minutes(start) - now_minutes
         if left <= 0 or left > CHECKLIST_REMIND_MINUTES:
@@ -1287,6 +1328,153 @@ async def send_checklist_controls() -> int:
     return sent
 
 
+async def send_checklist_reports() -> int:
+    """Итог по чек-листу после служения — один раз, только если есть проблемы."""
+    if not sending_allowed():
+        return 0
+    now = datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE))
+    today = now.date().isoformat()
+    yesterday = (now.date() - timedelta(days=1)).isoformat()
+    rows = (
+        db.checklist_control_rows(today)
+        + db.checklist_control_rows(yesterday)
+    )
+    if not rows:
+        return 0
+    groups: dict = {}
+    for row in rows:
+        groups.setdefault((row["checklist_id"], row["schedule_id"]), []).append(row)
+    now_minutes = now.hour * 60 + now.minute
+    sent = 0
+    for group in groups.values():
+        row = group[0]
+        if any(item["reported_at"] for item in group):
+            continue
+        start = db.service_start_for(row["team_id"], row["date"])
+        if not start:
+            continue
+        if (date_cls.fromisoformat(row["date"]).weekday()
+                not in db.checklist_weekdays(row)):
+            continue
+        if row["date"] == today:
+            start_minutes = clock_minutes(start)
+            window_end = NOTIFICATION_END_HOUR * 60
+            if start_minutes >= window_end:
+                continue
+            due = min(
+                start_minutes + CHECKLIST_REPORT_DELAY_MINUTES, window_end - 1
+            )
+            if now_minutes < due:
+                continue
+        unmarked = row["total"] - row["marked"]
+        if not unmarked and not row["issues"]:
+            db.mark_checklist_reported(row["checklist_id"], row["schedule_id"])
+            continue
+        problem = []
+        if unmarked:
+            problem.append(f"не отмечено {unmarked} из {row['total']}")
+        if row["issues"]:
+            problem.append(f"проблем: {row['issues']}")
+        names = ", ".join(esc(n) for n in sorted({item["name"] for item in group}))
+        delivered = await notify_team(
+            row["team_id"],
+            f"📊 Итог чек-листа <b>{esc(row['title'])}</b> на "
+            f"{scheduler.human_date(row['date'])}: {', '.join(problem)}.\n"
+            f"Отвечали: {names}.",
+            markup=kb.open_checklist(
+                row["team_id"], row["checklist_id"],
+                row["date"], row["assignment_id"],
+            ),
+            role=row["checklist_role"],
+        )
+        if delivered:
+            db.mark_checklist_reported(row["checklist_id"], row["schedule_id"])
+            sent += 1
+    return sent
+
+
+async def notify_checklist_failures() -> int:
+    """Повторить предупреждения об отказах, которые не удалось доставить сразу."""
+    if not sending_allowed():
+        return 0
+    now = datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE))
+    rows = db.failed_checklist_sends(now.date().isoformat())
+    sent = 0
+    for row in rows:
+        key = (row["checklist_id"], row["schedule_id"], row["tg_id"])
+        if not db.claim_checklist_failure(*key):
+            continue
+        delivered = await notify_team(
+            row["team_id"],
+            f"⚠️ {esc(row['name'])} не получил чек-лист "
+            f"«{esc(row['title'])}» на {scheduler.human_date(row['date'])} — "
+            "отправка не удалась.\n"
+            "Открой чек-лист и отправь вручную.",
+            markup=kb.open_checklist(
+                row["team_id"], row["checklist_id"],
+                row["date"], row["assignment_id"],
+            ),
+            role=row["checklist_role"],
+        )
+        if delivered:
+            sent += 1
+        else:
+            db.release_checklist_failure(*key)
+    return sent
+
+
+async def send_checklist_now(team_id: int, checklist, iso: str) -> tuple[int, int]:
+    """Отправить чек-лист ответственным на дату вручную. (ушло, не ушло)."""
+    rows = db.checklist_recipients(checklist["id"], iso)
+    seen, sent, failed = set(), 0, 0
+    for row in rows:
+        if row["tg_id"] in seen:
+            continue
+        seen.add(row["tg_id"])
+        role = db.role_by_key(team_id, row["assignment_role"])
+        role_label = f"{role.emoji} {role.title}" if role else row["assignment_role"]
+        text = (
+            f"🔔 {esc(row['name'])}, чек-лист «{esc(checklist['title'])}» "
+            f"на {scheduler.human_date(iso)}.\n"
+            f"Служение: {esc(role_label)}. Отметь, что проверил."
+        )
+        try:
+            await bot.send_message(
+                row["tg_id"], text,
+                reply_markup=kb.open_checklist(
+                    team_id, checklist["id"], iso, row["assignment_id"]
+                ),
+            )
+        except Exception as e:
+            failed += 1
+            log.warning("чек-лист не ушёл вручную %s: %s", row["name"], e)
+            continue
+        db.mark_checklist_sent(checklist["id"], row["schedule_id"], row["tg_id"])
+        sent += 1
+        await asyncio.sleep(0.05)
+    return sent, failed
+
+
+async def notify_checklist_issue(
+    team_id: int, checklist, iso: str, schedule_id: int, item,
+    actor_id: int, actor_name: str, aid: int = 0, had_issues: bool = False,
+) -> bool:
+    """Первый ⚠️ по чек-листу и дате — сразу кураторам, не дожидаясь эскалации."""
+    if had_issues or not sending_allowed():
+        return False
+    if can_edit_checklist(team_id, checklist["role"], actor_id):
+        return False
+    delivered = await notify_team(
+        team_id,
+        f"⚠️ В чек-листе <b>{esc(checklist['title'])}</b> на "
+        f"{scheduler.human_date(iso)} отмечена проблема: "
+        f"{esc(item['text'])}.\nОтметил: {esc(actor_name)}.",
+        markup=kb.open_checklist(team_id, checklist["id"], iso, aid),
+        role=checklist["role"],
+    )
+    return delivered > 0
+
+
 async def checklist_loop():
     while True:
         try:
@@ -1296,6 +1484,12 @@ async def checklist_loop():
             controlled = await send_checklist_controls()
             if controlled:
                 log.info("чек-листы: напоминаний и сигналов — %s", controlled)
+            reported = await send_checklist_reports()
+            if reported:
+                log.info("чек-листы: итогов после служения — %s", reported)
+            failed_notices = await notify_checklist_failures()
+            if failed_notices:
+                log.info("чек-листы: предупреждений об отказах — %s", failed_notices)
         except Exception as e:
             log.exception("сбой в отправке чек-листов: %s", e)
         await asyncio.sleep(30)
@@ -3372,18 +3566,43 @@ def checklist_rule_ok(checklist, service_start: Optional[str]) -> bool:
     return NOTIFICATION_START_HOUR * 60 <= minutes < NOTIFICATION_END_HOUR * 60
 
 
-def checklist_dates(team_id: int, role: Optional[str]) -> list:
-    """Будущие служения, на которые можно открыть чек-лист. Для роли — сначала
-    только дни, где на ней кто-то стоит; если таких нет, даём любые будущие."""
+def checklist_dates(checklist) -> list:
+    """Даты вокруг сегодня: до пяти прошлых и до пяти будущих. Прошлые нужны,
+    чтобы открыть историю отметок; будущие — чтобы отметить заранее."""
+    today = date_cls.today()
+    rows = db.checklist_schedule_dates(
+        checklist["id"], checklist["role"],
+        (today - timedelta(days=30)).isoformat(),
+        (today + timedelta(days=60)).isoformat(),
+    )
+    iso = today.isoformat()
+    past = [r for r in rows if r["date"] < iso][-5:]
+    future = [r for r in rows if r["date"] >= iso][:5]
+    return past + future
+
+
+def pick_checklist_date(dates: list) -> Optional[str]:
+    """Ближайшая дата для открытия по умолчанию: сегодня или ближайшее будущее."""
     today = date_cls.today().isoformat()
-    rows = db.schedules_with_role_from(team_id, role, today) if role else []
-    if not rows:
-        rows = db.schedules_from(team_id, today)
-    return rows[:5]
+    for d in dates:
+        if d["date"] >= today:
+            return d["date"]
+    return dates[-1]["date"] if dates else None
+
+
+def parse_checklist_items(text: str) -> list[str]:
+    """Пункты из одного сообщения: каждая непустая строка — отдельный пункт."""
+    return [line.strip() for line in text.splitlines() if line.strip()][:50]
+
+
+def next_checklist_status(status: Optional[str]) -> Optional[str]:
+    """Цикл отметки: ⬜ → ✅ → ⚠️ → ➖ → ⬜."""
+    return {"ok": "issue", "issue": "na", "na": None}.get(status, "ok")
 
 
 def checklist_text(
-    checklist, iso: Optional[str], items: list, can_mark: bool, can_edit: bool
+    checklist, iso: Optional[str], items: list, can_mark: bool, can_edit: bool,
+    is_past: bool = False,
 ) -> str:
     role = db.role_by_key(checklist["team_id"], checklist["role"]) if checklist["role"] else None
     scope = f"{role.emoji} {esc(role.title)}" if role else "👥 Вся команда"
@@ -3397,26 +3616,53 @@ def checklist_text(
     else:
         due, rule = checklist_rule_any_day(checklist)
     done = sum(1 for i in items if i["status"] == "ok")
+    na = sum(1 for i in items if i["status"] == "na")
     issues = [i for i in items if i["status"] == "issue"]
+    progress = f"Проверено: {done}/{len(items)}"
+    if na:
+        progress += f" · ➖ неприменимо: {na}"
+    if issues:
+        progress += f" · ⚠️ проблем: {len(issues)}"
     lines = [
         f"<b>✅ {esc(checklist['title'])}</b>",
         f"{scope} · {when}",
-        f"Проверено: {done}/{len(items)}" + (f" · ⚠️ проблем: {len(issues)}" if issues else ""),
+        progress,
         (f"⏰ Отправка ответственным: {esc(rule)}" if due
          else (f"⏳ Отправка: {esc(rule)}" if checklist["send_before"] is not None
                else ("⏰ Время автоотправки не задано — задай кнопкой ниже." if can_edit
                      else "⏰ Автоотправка не настроена"))),
     ]
+    days = db.checklist_weekdays(checklist)
+    if len(days) < 7:
+        lines.append(
+            "📅 Дни: " + ", ".join(kb.WEEKDAYS[d] for d in sorted(days)) + "."
+        )
     if not items:
         lines.append(
             "\nПунктов пока нет — добавь их кнопкой «➕ Пункт»." if can_edit
             else "\nПунктов пока нет."
         )
+    elif can_mark:
+        lines.append("\nНажми пункт: ⬜ → ✅ → ⚠️ → ➖.")
+    elif is_past:
+        lines.append("\n📜 Прошлая дата — только просмотр.")
     else:
-        lines.append("\n" + (
-            "Нажми пункт: ⬜ → ✅ → ⚠️." if can_mark
-            else "Отмечать может тот, кто служит на этой роли в этот день, и куратор."
-        ))
+        lines.append("\nОтмечать может тот, кто служит на этой роли в этот день, и куратор.")
+    marked = [i for i in items if i["status"]]
+    if marked:
+        by_name = {}
+        for item in marked:
+            name = item["marker"] or "без имени"
+            by_name[name] = by_name.get(name, 0) + 1
+        names = ", ".join(
+            f"{esc(name)} — {n}"
+            for name, n in sorted(by_name.items(), key=lambda pair: (-pair[1], pair[0]))
+        )
+        last = max((i["updated_at"] for i in marked if i["updated_at"]), default="")
+        line = f"\n👤 Отметили: {names}"
+        if last:
+            line += f" · последняя {last[11:16]}"
+        lines.append(line)
     if issues:
         lines.append("\nТребует внимания:")
         for item in issues[:12]:
@@ -3428,10 +3674,16 @@ def checklist_text(
     return "\n".join(lines)
 
 
-def checklist_view(team_id: int, checklist, iso: Optional[str], user_id: int, aid: int = 0) -> tuple:
+CHECKLIST_PAGE_SIZE = 25
+
+
+def checklist_view(
+    team_id: int, checklist, iso: Optional[str], user_id: int,
+    aid: int = 0, page: int = 0,
+) -> tuple:
     """Текст, клавиатура и фактическая дата (или None, если расписаний нет)."""
     can_edit = can_edit_checklist(team_id, checklist["role"], user_id)
-    dates = checklist_dates(team_id, checklist["role"])
+    dates = checklist_dates(checklist)
     if not can_edit:
         dates = [
             d for d in dates
@@ -3441,12 +3693,22 @@ def checklist_view(team_id: int, checklist, iso: Optional[str], user_id: int, ai
     if iso and iso != "-" and db.get_schedule(team_id, iso):
         chosen = iso
     elif dates:
-        chosen = dates[0]["date"]
+        chosen = pick_checklist_date(dates)
     schedule = db.get_schedule(team_id, chosen) if chosen else None
     schedule_id = schedule["id"] if schedule else None
-    items = db.checklist_state(checklist["id"], schedule_id)
-    can_mark = can_mark_checklist(team_id, checklist["role"], schedule_id, user_id)
-    text = checklist_text(checklist, chosen, items, can_mark, can_edit)
+    is_past = bool(chosen and chosen < date_cls.today().isoformat())
+    all_items = db.checklist_state(
+        checklist["id"], schedule_id, include_archived=is_past
+    )
+    can_mark = can_mark_on_date(
+        team_id, checklist["role"], schedule_id, user_id, chosen
+    )
+    text = checklist_text(checklist, chosen, all_items, can_mark, can_edit, is_past)
+    pages = max(1, (len(all_items) + CHECKLIST_PAGE_SIZE - 1) // CHECKLIST_PAGE_SIZE)
+    page = min(max(page, 0), pages - 1)
+    items = all_items[
+        page * CHECKLIST_PAGE_SIZE:(page + 1) * CHECKLIST_PAGE_SIZE
+    ]
     due, _ = checklist_rule(checklist, team_service_start(team_id, chosen))
     if due:
         send_label = f"⏰ Отправка: {due}"
@@ -3455,9 +3717,43 @@ def checklist_view(team_id: int, checklist, iso: Optional[str], user_id: int, ai
     else:
         send_label = "⏰ Задать время отправки"
     markup = kb.checklist_screen(
-        team_id, checklist, chosen, items, dates, can_edit, can_mark, aid, send_label
+        team_id, checklist, chosen, items, dates, can_edit, can_mark, aid,
+        send_label, page, pages,
     )
     return text, markup, chosen
+
+
+def checklist_days_view(team_id: int, checklist, iso: Optional[str]):
+    days = db.checklist_weekdays(checklist)
+    label = (
+        "каждый день" if len(days) == 7
+        else ", ".join(kb.WEEKDAYS[d] for d in sorted(days))
+    )
+    text = (
+        f"<b>📅 Дни отправки «{esc(checklist['title'])}»</b>\n\n"
+        f"Сейчас: {label}.\n\n"
+        "Нажми день, чтобы включить или выключить. "
+        "«Каждый день» сбрасывает ограничение."
+    )
+    return text, kb.checklist_days_menu(team_id, checklist["id"], iso, days)
+
+
+def checklist_order_view(team_id: int, checklist, iso: Optional[str], page: int = 0):
+    """Экран перемещения пунктов: он общий для всех дат."""
+    all_items = db.checklist_state(checklist["id"], None)
+    pages = max(1, (len(all_items) + CHECKLIST_PAGE_SIZE - 1) // CHECKLIST_PAGE_SIZE)
+    page = min(max(page, 0), pages - 1)
+    items = all_items[
+        page * CHECKLIST_PAGE_SIZE:(page + 1) * CHECKLIST_PAGE_SIZE
+    ]
+    text = (
+        f"<b>🔀 Порядок: {esc(checklist['title'])}</b>\n\n"
+        "Стрелки меняют порядок пунктов — он общий для всех дат."
+    )
+    markup = kb.checklist_order_screen(
+        team_id, checklist, iso, items, page, pages
+    )
+    return text, markup
 
 
 def visible_checklists(team_id: int, user_id: int) -> list:
@@ -3572,7 +3868,8 @@ async def cb_checklists(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Нет доступа", show_alert=True)
             return
         aid = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
-        text, markup, _ = checklist_view(team_id, checklist, iso, uid, aid)
+        page = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+        text, markup, _ = checklist_view(team_id, checklist, iso, uid, aid, page)
         await cb.message.edit_text(text, reply_markup=markup)
         await cb.answer()
         return
@@ -3581,38 +3878,190 @@ async def cb_checklists(cb: CallbackQuery, state: FSMContext):
         iso = parts[4] if len(parts) > 4 else ""
         item_id = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else None
         aid = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+        page = int(parts[7]) if len(parts) > 7 and parts[7].isdigit() else 0
         schedule = db.get_schedule(team_id, iso) if iso else None
         if not schedule or not item_id:
             await cb.answer("Нет расписания на эту дату", show_alert=True)
             return
-        if not can_mark_checklist(team_id, checklist["role"], schedule["id"], uid):
-            await cb.answer("Отмечать может тот, кто служит на роли в этот день", show_alert=True)
+        if not can_mark_on_date(
+            team_id, checklist["role"], schedule["id"], uid, iso
+        ):
+            if iso < date_cls.today().isoformat():
+                await cb.answer("Прошлая дата — только просмотр", show_alert=True)
+            else:
+                await cb.answer(
+                    "Отмечать может тот, кто служит на роли в этот день",
+                    show_alert=True,
+                )
             return
         items = db.checklist_state(checklist["id"], schedule["id"])
         item = next((i for i in items if i["id"] == item_id), None)
         if not item:
             await cb.answer("Пункт уже удалён", show_alert=True)
             return
-        new_status = {"ok": "issue", "issue": None}.get(item["status"], "ok")
+        had_issues = db.checklist_issue_count(checklist["id"], schedule["id"]) > 0
+        new_status = next_checklist_status(item["status"])
         if new_status:
             db.set_checklist_mark(item_id, schedule["id"], new_status, uid)
         else:
             db.clear_checklist_mark(item_id, schedule["id"])
-        text, markup, _ = checklist_view(team_id, checklist, iso, uid, aid)
+        if new_status == "issue":
+            actor = db.get_person_by_tg_id(uid)
+            try:
+                await notify_checklist_issue(
+                    team_id, checklist, iso, schedule["id"], item, uid,
+                    actor["name"] if actor else "куратор", aid, had_issues,
+                )
+            except Exception as e:
+                log.warning("не предупредил о проблеме в чек-листе: %s", e)
+        text, markup, _ = checklist_view(team_id, checklist, iso, uid, aid, page)
         await cb.message.edit_text(text, reply_markup=markup)
-        await cb.answer({"ok": "✅ Проверено", "issue": "⚠️ Проблема", None: "⬜ Снял отметку"}[new_status])
+        await cb.answer({
+            "ok": "✅ Проверено", "issue": "⚠️ Проблема",
+            "na": "➖ Неприменимо", None: "⬜ Снял отметку",
+        }[new_status])
         return
 
     if not can_edit_checklist(team_id, checklist["role"], uid):
         await cb.answer("Менять чек-лист может его куратор", show_alert=True)
         return
 
+    if action == "sendnow":
+        iso = parts[4] if len(parts) > 4 else None
+        if not iso or iso == "-":
+            await cb.answer("Сначала выбери дату служения", show_alert=True)
+            return
+        sent, failed = await send_checklist_now(team_id, checklist, iso)
+        if not sent and not failed:
+            await cb.answer("На эту дату нет ответственных", show_alert=True)
+            return
+        text, markup, _ = checklist_view(team_id, checklist, iso, uid)
+        await cb.message.edit_text(text, reply_markup=markup)
+        note = f"Отправлено: {sent}" + (f", не ушло: {failed}" if failed else "")
+        try:
+            weekday = date_cls.fromisoformat(iso).weekday()
+        except ValueError:
+            weekday = None
+        if (weekday is not None
+                and weekday not in db.checklist_weekdays(checklist)):
+            note += " · вне выбранных дней: напоминаний и итога не будет"
+        await cb.answer(note)
+        return
+
+    if action == "order":
+        iso = parts[4] if len(parts) > 4 else None
+        page = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
+        text, markup = checklist_order_view(team_id, checklist, iso, page)
+        await cb.message.edit_text(text, reply_markup=markup)
+        await cb.answer()
+        return
+
+    if action in {"orderup", "orderdown"}:
+        item_id = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None
+        iso = parts[5] if len(parts) > 5 else None
+        page = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+        item = db.get_checklist_item(item_id) if item_id else None
+        if (not item or item["checklist_id"] != checklist["id"]
+                or item["archived"]):
+            await cb.answer("Пункт уже удалён", show_alert=True)
+            return
+        if not db.move_checklist_item(item_id, -1 if action == "orderup" else 1):
+            await cb.answer("Дальше некуда", show_alert=True)
+            return
+        text, markup = checklist_order_view(team_id, checklist, iso, page)
+        await cb.message.edit_text(text, reply_markup=markup)
+        await cb.answer("Порядок обновлён")
+        return
+
+    if action == "copy":
+        scope = role_scope(team_id, uid)
+        roles = [r for r in db.roles_for_team(team_id)
+                 if scope is None or r.key in scope]
+        if not roles and scope is not None:
+            await cb.answer("У тебя нет ролей", show_alert=True)
+            return
+        await cb.message.edit_text(
+            f"<b>Копия «{esc(checklist['title'])}»</b>\n\nКуда скопировать? "
+            "Правило отправки и отметки не копируются.",
+            reply_markup=kb.checklist_copy_scope(
+                team_id, checklist_id, roles, allow_teamwide=scope is None
+            ),
+        )
+        await cb.answer()
+        return
+
+    if action == "copyto":
+        raw = parts[4] if len(parts) > 4 else "-"
+        role_key = None if raw == "-" else raw
+        if role_key is None:
+            if not can_manage(team_id, uid):
+                await cb.answer(
+                    "Общекомандный чек-лист создаёт куратор команды",
+                    show_alert=True,
+                )
+                return
+        else:
+            if not can_manage_role(team_id, role_key, uid):
+                await cb.answer("Это не твоя роль", show_alert=True)
+                return
+            if not db.role_by_key(team_id, role_key):
+                await cb.answer("Роли уже нет", show_alert=True)
+                return
+        if not db.copy_checklist(checklist_id, role_key):
+            await cb.answer("Не смог скопировать", show_alert=True)
+            return
+        await show_checklists_menu(
+            cb, team_id, uid,
+            note=f"Создана копия «{esc(checklist['title'])}».",
+        )
+        await cb.answer("Скопировал")
+        return
+
+    if action == "days":
+        iso = parts[4] if len(parts) > 4 else None
+        text, markup = checklist_days_view(team_id, checklist, iso)
+        await cb.message.edit_text(text, reply_markup=markup)
+        await cb.answer()
+        return
+
+    if action == "daytoggle":
+        iso = parts[4] if len(parts) > 4 else None
+        weekday = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else -1
+        if not 0 <= weekday <= 6:
+            await cb.answer("Не понял день", show_alert=True)
+            return
+        days = db.checklist_weekdays(checklist)
+        if weekday in days:
+            if len(days) == 1:
+                await cb.answer(
+                    "Должен остаться хотя бы один день", show_alert=True
+                )
+                return
+            days.discard(weekday)
+        else:
+            days.add(weekday)
+        db.set_checklist_weekdays(checklist_id, days)
+        checklist = db.get_checklist(checklist_id)
+        text, markup = checklist_days_view(team_id, checklist, iso)
+        await cb.message.edit_text(text, reply_markup=markup)
+        await cb.answer()
+        return
+
+    if action == "daysall":
+        iso = parts[4] if len(parts) > 4 else None
+        db.set_checklist_weekdays(checklist_id, set(range(7)))
+        checklist = db.get_checklist(checklist_id)
+        text, markup = checklist_days_view(team_id, checklist, iso)
+        await cb.message.edit_text(text, reply_markup=markup)
+        await cb.answer("Теперь каждый день")
+        return
+
     if action == "time":
         iso = parts[4] if len(parts) > 4 else None
         rule_iso = iso if iso and iso != "-" else None
         if not rule_iso:
-            dates = checklist_dates(team_id, checklist["role"])
-            rule_iso = dates[0]["date"] if dates else None
+            dates = checklist_dates(checklist)
+            rule_iso = pick_checklist_date(dates)
         if rule_iso:
             start_time = team_service_start(team_id, rule_iso)
             start = start_time or "не задано"
@@ -3713,7 +4162,8 @@ async def cb_checklists(cb: CallbackQuery, state: FSMContext):
             checklist_iso=None if iso == "-" else iso,
         )
         await cb.message.edit_text(
-            f"<b>{esc(checklist['title'])}</b>\n\nПришли текст пункта, который нужно проверить.",
+            f"<b>{esc(checklist['title'])}</b>\n\n"
+            "Пришли текст пункта. Можно несколько — каждый с новой строки.",
             reply_markup=kb.cancel_to(f"cl:{team_id}:show:{checklist_id}:{iso or '-'}"),
         )
         await cb.answer()
@@ -3722,8 +4172,10 @@ async def cb_checklists(cb: CallbackQuery, state: FSMContext):
     if action == "itemedit":
         item_id = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None
         iso = parts[5] if len(parts) > 5 else None
+        page = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
         item = db.get_checklist_item(item_id) if item_id else None
-        if not item or item["checklist_id"] != checklist["id"]:
+        if (not item or item["checklist_id"] != checklist["id"]
+                or item["archived"]):
             await cb.answer("Пункт уже удалён", show_alert=True)
             return
         await state.set_state(ChecklistForm.waiting_item_edit)
@@ -3734,7 +4186,9 @@ async def cb_checklists(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(
             f"<b>{esc(checklist['title'])}</b>\n\nСейчас: {esc(item['text'])}\n\n"
             "Пришли новый текст пункта.",
-            reply_markup=kb.cancel_to(f"cl:{team_id}:show:{checklist_id}:{iso or '-'}"),
+            reply_markup=kb.cancel_to(
+                f"cl:{team_id}:show:{checklist_id}:{iso or '-'}:0:{page}"
+            ),
         )
         await cb.answer()
         return
@@ -3742,14 +4196,33 @@ async def cb_checklists(cb: CallbackQuery, state: FSMContext):
     if action == "itemdel":
         item_id = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None
         iso = parts[5] if len(parts) > 5 else None
-        items = db.checklist_state(checklist["id"], None)
-        if not item_id or not any(i["id"] == item_id for i in items):
+        page = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+        item = db.get_checklist_item(item_id) if item_id else None
+        if (not item or item["checklist_id"] != checklist["id"] or item["archived"]):
+            await cb.answer("Пункт уже удалён", show_alert=True)
+            return
+        await cb.message.edit_text(
+            f"Удалить пункт «{esc(item['text'])}»?\n\n"
+            "Он исчезнет из текущих списков, но отметки прошлых дат сохранятся.",
+            reply_markup=kb.checklist_item_delete_confirm(
+                team_id, checklist_id, item_id, iso, page
+            ),
+        )
+        await cb.answer()
+        return
+
+    if action == "itemdel_yes":
+        item_id = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else None
+        iso = parts[5] if len(parts) > 5 else None
+        page = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+        item = db.get_checklist_item(item_id) if item_id else None
+        if not item or item["checklist_id"] != checklist["id"]:
             await cb.answer("Пункт уже удалён", show_alert=True)
             return
         db.delete_checklist_item(item_id)
-        text, markup, _ = checklist_view(team_id, checklist, iso, uid)
+        text, markup, _ = checklist_view(team_id, checklist, iso, uid, 0, page)
         await cb.message.edit_text(text, reply_markup=markup)
-        await cb.answer("Удалил пункт")
+        await cb.answer("Пункт удалён, история сохранена")
         return
 
     if action == "del":
@@ -3841,11 +4314,14 @@ async def on_checklist_item(message: Message, state: FSMContext):
         text, markup, _ = checklist_view(team_id, checklist, iso, message.from_user.id)
         await message.answer(text, reply_markup=markup)
         return
-    if not text_value:
+    values = parse_checklist_items(text_value)
+    if not values:
         await message.answer("Пусто. Пришли текст пункта.")
         return
-    db.add_checklist_item(checklist["id"], text_value[:200])
-    await finish_checklist_edit(message, state, team_id, checklist, iso)
+    for value in values:
+        db.add_checklist_item(checklist["id"], value[:200])
+    note = f"Добавил пунктов: {len(values)}." if len(values) > 1 else ""
+    await finish_checklist_edit(message, state, team_id, checklist, iso, note)
 
 
 @dp.message(ChecklistForm.waiting_item_edit)
@@ -3861,10 +4337,11 @@ async def on_checklist_item_edit(message: Message, state: FSMContext):
             or not can_edit_checklist(team_id, checklist["role"], message.from_user.id)):
         await state.clear()
         return
-    text_value = (message.text or "").strip()
-    if text_value.startswith("/"):
+    raw = (message.text or "").strip()
+    if raw.startswith("/"):
         await finish_checklist_edit(message, state, team_id, checklist, iso)
         return
+    text_value = " ".join(raw.split())
     if not text_value:
         await message.answer("Пусто. Пришли новый текст пункта.")
         return

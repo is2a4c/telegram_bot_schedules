@@ -64,7 +64,8 @@ def proxy_alive(url: str) -> bool:
     """Прокси слушает и Bot API отвечает через него."""
     u = urlparse(url)
     try:
-        s = socket.socket(); s.settimeout(3)
+        s = socket.socket()
+        s.settimeout(3)
         s.connect((u.hostname, u.port or 1080))
         s.close()
     except OSError:
@@ -97,9 +98,11 @@ def works(ip: str, tok: str, timeout: int = 10, tries: int = 1) -> bool:
 
 
 def port_open(ip: str, timeout: float = 1.5) -> bool:
-    s = socket.socket(); s.settimeout(timeout)
+    s = socket.socket()
+    s.settimeout(timeout)
     try:
-        s.connect((ip, 443)); return True
+        s.connect((ip, 443))
+        return True
     except OSError:
         return False
     finally:
@@ -114,8 +117,8 @@ def current() -> str:
 
 
 def write_hosts(ip: str):
-    lines = [l for l in HOSTS.read_text().splitlines()
-             if HOST not in l and MARK not in l]
+    lines = [line for line in HOSTS.read_text().splitlines()
+             if HOST not in line and MARK not in line]
     while lines and not lines[-1].strip():
         lines.pop()
     lines += ["", f"{MARK} — провайдер режет часть адресов Telegram", f"{ip} {HOST}"]
