@@ -62,7 +62,10 @@ class KeyboardTests(unittest.TestCase):
             {'id': item, 'text': 'Батареи', 'status': 'ok', 'archived': 0},
             {'id': item + 1, 'text': 'Фокус', 'status': None, 'archived': 0},
         ]
-        dates = [{'date': self.iso}, {'date': '2026-12-13'}]
+        entries = [
+            {'id': c['id'], 'label': c['title'], 'iso': self.iso}
+            for c in db.checklists_for_team(self.team)
+        ]
         markups = [
             keyboards.roster(self.team),
             keyboards.person(self.a, self.team),
@@ -72,18 +75,21 @@ class KeyboardTests(unittest.TestCase):
             keyboards.auto_menu(self.team),
             keyboards.roles_menu(self.team),
             keyboards.reservation_slots(self.team, self.iso),
-            keyboards.checklists_menu(
-                self.team, db.checklists_for_team(self.team), True
-            ),
+            keyboards.checklists_menu(self.team, entries, True),
             keyboards.checklist_screen(
-                self.team, checklist, self.iso, items, dates, True, True,
+                self.team, checklist, self.iso, items, True, True,
                 aid=1, page=1, pages=3,
             ),
-            keyboards.checklist_order_screen(
+            keyboards.checklist_card_screen(self.team, checklist, self.iso),
+            keyboards.checklist_items_screen(
                 self.team, checklist, self.iso, items, page=1, pages=2
             ),
-            keyboards.checklist_days_menu(self.team, cid, self.iso, {1, 3}),
-            keyboards.checklist_time_menu(self.team, cid, self.iso, True),
+            keyboards.checklist_rule_screen(
+                self.team, checklist, self.iso, {1, 3}, True
+            ),
+            keyboards.checklist_history_screen(
+                self.team, checklist, [(self.iso, '06.12 · 1/2')]
+            ),
             keyboards.person_checklists([(1, self.iso, 'Проверка')]),
             keyboards.assignment_checklist_menu(
                 1, db.checklists_for_team(self.team), self.team, self.iso
@@ -167,35 +173,69 @@ class KeyboardTests(unittest.TestCase):
             {'id': item + 1, 'text': 'Устаревший', 'status': None, 'archived': 1},
         ]
         markup = keyboards.checklist_screen(
-            self.team, checklist, self.iso, items, [], can_edit=False, can_mark=False
+            self.team, checklist, self.iso, items,
+            can_mark=False, can_edit=False,
         )
         texts = button_texts(markup)
         self.assertIn('✅ Батареи', texts)
         self.assertIn('⬜ Устаревший · удалён', texts)
         self.assertNotIn('➕ Пункт', texts)
+        self.assertFalse(any('itemedit:' in (d or '') for d in callbacks(markup)))
 
-    def test_checklist_screen_navigation_and_actions(self):
+    def test_checklist_screen_navigation_and_card_link(self):
         cid, item = self._checklist()
         checklist = db.get_checklist(cid)
         items = [{'id': item, 'text': 'Батареи', 'status': 'issue', 'archived': 0}]
         markup = keyboards.checklist_screen(
             self.team, checklist, self.iso, items,
-            [{'date': self.iso}, {'date': '2026-12-13'}],
-            can_edit=True, can_mark=True, page=1, pages=3,
+            can_mark=True, can_edit=True, page=1, pages=3,
         )
         texts = button_texts(markup)
         self.assertIn('⬅️', texts)
         self.assertIn('➡️', texts)
         self.assertIn('2/3', texts)
-        self.assertIn('🗑 Удалить чек-лист', texts)
-        self.assertTrue(any('•06.12' in t for t in texts))
+        self.assertIn('⚙️ К карточке', texts)
+        self.assertNotIn('🗑 Удалить чек-лист', texts)
+        self.assertNotIn('06.12', texts)
+        self.assertTrue(any('card:' in (d or '') for d in callbacks(markup)))
 
-    def test_checklist_days_menu_hides_every_day_when_all_selected(self):
+    def test_checklist_rule_screen_hides_every_day_when_all_selected(self):
         cid, _ = self._checklist()
+        checklist = db.get_checklist(cid)
         texts = button_texts(
-            keyboards.checklist_days_menu(self.team, cid, None, set(range(7)))
+            keyboards.checklist_rule_screen(
+                self.team, checklist, None, set(range(7)), True
+            )
         )
         self.assertNotIn('Каждый день', texts)
+        self.assertIn('🚫 Не присылать', texts)
+        self.assertIn('✅Пн', texts)
+        self.assertIn('🕘 В конкретное время', texts)
+
+    def test_checklist_items_screen_has_edit_and_order_controls(self):
+        cid, item = self._checklist()
+        checklist = db.get_checklist(cid)
+        items = [{'id': item, 'text': 'Батареи', 'status': 'ok', 'archived': 0}]
+        markup = keyboards.checklist_items_screen(
+            self.team, checklist, self.iso, items
+        )
+        texts = button_texts(markup)
+        self.assertTrue(any('✏️ Батареи' in t for t in texts))
+        self.assertIn('↑', texts)
+        self.assertIn('↓', texts)
+        self.assertIn('🗑', texts)
+        self.assertIn('➕ Добавить пункты', texts)
+
+    def test_checklist_card_offers_execution_and_management(self):
+        cid, _ = self._checklist()
+        checklist = db.get_checklist(cid)
+        texts = button_texts(
+            keyboards.checklist_card_screen(self.team, checklist, self.iso)
+        )
+        self.assertTrue(any('Пройти' in t for t in texts))
+        self.assertIn('✏️ Пункты', texts)
+        self.assertIn('⏰ Отправка', texts)
+        self.assertIn('📅 История', texts)
 
     def test_teams_menu_shows_role_flags(self):
         db.set_team_curator(self.team, 42)

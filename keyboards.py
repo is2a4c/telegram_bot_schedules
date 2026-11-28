@@ -505,12 +505,14 @@ def reservation_candidates(team_id: int, iso: str, role: str, slot: int, candida
 CHECK_ICONS = {"ok": "✅", "issue": "⚠️", "na": "➖", None: "⬜"}
 
 
-def checklists_menu(team_id: int, checklists: list, can_create: bool) -> InlineKeyboardMarkup:
+def checklists_menu(team_id: int, entries: list, can_create: bool) -> InlineKeyboardMarkup:
+    """entries — [{id, label, iso}]: название ведёт в карточку, ▶️ — в прохождение."""
     rows = []
-    for c in checklists:
-        role = db.role_by_key(team_id, c["role"]) if c["role"] else None
-        prefix = f"{role.emoji} {role.title}: " if role else "👥 Вся команда: "
-        rows.append([btn(f"{prefix}{c['title']}", f"cl:{team_id}:show:{c['id']}")])
+    for entry in entries:
+        row = [btn(entry["label"], f"cl:{team_id}:card:{entry['id']}")]
+        if entry.get("iso"):
+            row.append(btn("▶️", f"cl:{team_id}:show:{entry['id']}:{entry['iso']}:0:0"))
+        rows.append(row)
     if can_create:
         rows.append([btn("➕ Создать чек-лист", f"cl:{team_id}:new")])
     rows.append([back(f"tm:{team_id}:cat:work")])
@@ -538,14 +540,13 @@ def checklist_screen(
     checklist,
     iso: Optional[str],
     items: list,
-    dates: list,
-    can_edit: bool,
     can_mark: bool,
+    can_edit: bool,
     aid: int = 0,
-    send_label: str = "⏰ Задать время отправки",
     page: int = 0,
     pages: int = 1,
 ) -> InlineKeyboardMarkup:
+    """Экран прохождения: только отметки, без редактирования."""
     rows = []
     for item in items:
         icon = CHECK_ICONS.get(item["status"], "⬜")
@@ -564,19 +565,7 @@ def checklist_screen(
             )
         else:
             data = f"cl:{team_id}:show:{checklist['id']}:{iso or '-'}:{aid}:{page}"
-        row = [btn(f"{icon} {label}", data)]
-        if can_edit:
-            row.append(btn(
-                "✏️",
-                f"cl:{team_id}:itemedit:{checklist['id']}:{item['id']}:"
-                f"{iso or '-'}:{page}",
-            ))
-            row.append(btn(
-                "🗑",
-                f"cl:{team_id}:itemdel:{checklist['id']}:{item['id']}:"
-                f"{iso or '-'}:{page}",
-            ))
-        rows.append(row)
+        rows.append([btn(f"{icon} {label}", data)])
     if pages > 1:
         nav = []
         if page > 0:
@@ -594,71 +583,129 @@ def checklist_screen(
                 f"cl:{team_id}:show:{checklist['id']}:{iso or '-'}:{aid}:{page + 1}",
             ))
         rows.append(nav)
-    if len(dates) > 1:
-        for start in range(0, len(dates), 5):
-            date_row = []
-            for s in dates[start:start + 5]:
-                mark = "•" if iso == s["date"] else ""
-                date_row.append(btn(
-                    f"{mark}{_short_date(s['date'])}",
-                    f"cl:{team_id}:show:{checklist['id']}:{s['date']}:{aid}",
-                ))
-            rows.append(date_row)
     if can_edit:
-        rows.append([btn(send_label, f"cl:{team_id}:time:{checklist['id']}:{iso or '-'}")])
-        if iso:
-            rows.append([btn(
-                "📤 Отправить сейчас",
-                f"cl:{team_id}:sendnow:{checklist['id']}:{iso}",
-            )])
-        rows.append([btn("➕ Пункт", f"cl:{team_id}:itemadd:{checklist['id']}:{iso or '-'}")])
-        rows.append([
-            btn(
-                "🔀 Порядок",
-                f"cl:{team_id}:order:{checklist['id']}:{iso or '-'}:{page}",
-            ),
-            btn(
-                "📄 Копировать",
-                f"cl:{team_id}:copy:{checklist['id']}:{iso or '-'}",
-            ),
-        ])
-        rows.append([btn("🗑 Удалить чек-лист", f"cl:{team_id}:del:{checklist['id']}")])
-    rows.append([back(f"clr:{aid}" if aid else f"cl:{team_id}")])
+        rows.append([btn(
+            "⚙️ К карточке", f"cl:{team_id}:card:{checklist['id']}"
+        )])
+    elif aid:
+        rows.append([back(f"clr:{aid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def checklist_order_screen(
+def checklist_card_screen(
+    team_id: int, checklist, iso: Optional[str]
+) -> InlineKeyboardMarkup:
+    """Карточка управления: отдельно прохождение, пункты, правило и история."""
+    cid = checklist["id"]
+    iso_arg = iso or "-"
+    rows = []
+    if iso:
+        rows.append([btn(
+            f"▶️ Пройти · {_short_date(iso)}",
+            f"cl:{team_id}:show:{cid}:{iso}:0:0",
+        )])
+    rows.append([
+        btn("✏️ Пункты", f"cl:{team_id}:items:{cid}:{iso_arg}:0"),
+        btn("⏰ Отправка", f"cl:{team_id}:rule:{cid}:{iso_arg}"),
+    ])
+    rows.append([
+        btn("📅 История", f"cl:{team_id}:history:{cid}:{iso_arg}"),
+        btn("📄 Копировать", f"cl:{team_id}:copy:{cid}:{iso_arg}"),
+    ])
+    if iso:
+        rows.append([btn(
+            "📤 Отправить сейчас", f"cl:{team_id}:sendnow:{cid}:{iso}"
+        )])
+    rows.append([btn("🗑 Удалить", f"cl:{team_id}:del:{cid}")])
+    rows.append([back(f"cl:{team_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def checklist_items_screen(
     team_id: int, checklist, iso: Optional[str], items: list,
     page: int = 0, pages: int = 1,
 ) -> InlineKeyboardMarkup:
+    cid = checklist["id"]
+    iso_arg = iso or "-"
     rows = []
-    base = f"cl:{team_id}:order:{checklist['id']}:{iso or '-'}"
     for item in items:
         label = item["text"]
-        if len(label) > 40:
-            label = label[:39] + "…"
+        if len(label) > 35:
+            label = label[:34] + "…"
         rows.append([
             btn(
-                "↑",
-                f"cl:{team_id}:orderup:{checklist['id']}:{item['id']}:"
-                f"{iso or '-'}:{page}",
+                f"✏️ {label}",
+                f"cl:{team_id}:itemedit:{cid}:{item['id']}:{iso_arg}:{page}",
             ),
-            btn(label, f"{base}:{page}"),
+            btn(
+                "↑",
+                f"cl:{team_id}:itemup:{cid}:{item['id']}:{iso_arg}:{page}",
+            ),
             btn(
                 "↓",
-                f"cl:{team_id}:orderdown:{checklist['id']}:{item['id']}:"
-                f"{iso or '-'}:{page}",
+                f"cl:{team_id}:itemdown:{cid}:{item['id']}:{iso_arg}:{page}",
+            ),
+            btn(
+                "🗑",
+                f"cl:{team_id}:itemdel:{cid}:{item['id']}:{iso_arg}:{page}",
             ),
         ])
     if pages > 1:
         nav = []
         if page > 0:
-            nav.append(btn("⬅️", f"{base}:{page - 1}"))
-        nav.append(btn(f"{page + 1}/{pages}", f"{base}:{page}"))
+            nav.append(btn("⬅️", f"cl:{team_id}:items:{cid}:{iso_arg}:{page - 1}"))
+        nav.append(btn(
+            f"{page + 1}/{pages}",
+            f"cl:{team_id}:items:{cid}:{iso_arg}:{page}",
+        ))
         if page < pages - 1:
-            nav.append(btn("➡️", f"{base}:{page + 1}"))
+            nav.append(btn("➡️", f"cl:{team_id}:items:{cid}:{iso_arg}:{page + 1}"))
         rows.append(nav)
-    rows.append([back(f"cl:{team_id}:show:{checklist['id']}:{iso or '-'}:0:{page}")])
+    rows.append([btn(
+        "➕ Добавить пункты", f"cl:{team_id}:itemadd:{cid}:{iso_arg}:{page}"
+    )])
+    rows.append([back(f"cl:{team_id}:card:{cid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def checklist_rule_screen(
+    team_id: int, checklist, iso: Optional[str], days: set, has_rule: bool
+) -> InlineKeyboardMarkup:
+    cid = checklist["id"]
+    iso_arg = iso or "-"
+    rows = [
+        [btn("🕘 В конкретное время", f"cl:{team_id}:time_fixed:{cid}:{iso_arg}")],
+        [btn("⏳ За N минут до служения", f"cl:{team_id}:time_before:{cid}:{iso_arg}")],
+    ]
+    if has_rule:
+        rows.append([btn("🚫 Не присылать", f"cl:{team_id}:time_off:{cid}:{iso_arg}")])
+    day_row = []
+    for weekday, label in enumerate(WEEKDAYS):
+        icon = "✅" if weekday in days else "⬜"
+        day_row.append(btn(
+            f"{icon}{label}",
+            f"cl:{team_id}:daytoggle:{cid}:{iso_arg}:{weekday}",
+        ))
+        if len(day_row) == 4:
+            rows.append(day_row)
+            day_row = []
+    if day_row:
+        rows.append(day_row)
+    if len(days) < 7:
+        rows.append([btn("Каждый день", f"cl:{team_id}:daysall:{cid}:{iso_arg}")])
+    rows.append([back(f"cl:{team_id}:card:{cid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def checklist_history_screen(
+    team_id: int, checklist, entries: list
+) -> InlineKeyboardMarkup:
+    cid = checklist["id"]
+    rows = [
+        [btn(label, f"cl:{team_id}:show:{cid}:{iso}:0:0")]
+        for iso, label in entries
+    ]
+    rows.append([back(f"cl:{team_id}:card:{cid}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -672,7 +719,7 @@ def checklist_copy_scope(
         rows.append([
             btn(f"{r.emoji} {r.title}", f"cl:{team_id}:copyto:{checklist_id}:{r.key}")
         ])
-    rows.append([back(f"cl:{team_id}:show:{checklist_id}:-")])
+    rows.append([back(f"cl:{team_id}:card:{checklist_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -686,14 +733,14 @@ def checklist_item_delete_confirm(
             "Да, удалить",
             f"cl:{team_id}:itemdel_yes:{checklist_id}:{item_id}:{iso}:{page}",
         ),
-        btn("Отмена", f"cl:{team_id}:show:{checklist_id}:{iso}:0:{page}"),
+        btn("Отмена", f"cl:{team_id}:items:{checklist_id}:{iso}:{page}"),
     ]])
 
 
 def checklist_delete_confirm(team_id: int, checklist_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         btn("Да, удалить", f"cl:{team_id}:del:{checklist_id}:yes"),
-        btn("Отмена", f"cl:{team_id}:show:{checklist_id}"),
+        btn("Отмена", f"cl:{team_id}:card:{checklist_id}"),
     ]])
 
 
@@ -707,45 +754,6 @@ def open_checklist(team_id: int, checklist_id: int, iso: str, aid: int) -> Inlin
     return InlineKeyboardMarkup(inline_keyboard=[[
         btn("📋 Открыть чек-лист", f"cl:{team_id}:show:{checklist_id}:{iso}:{aid}"),
     ]])
-
-
-def checklist_time_menu(
-    team_id: int, checklist_id: int, iso: Optional[str], has_rule: bool
-) -> InlineKeyboardMarkup:
-    iso = iso or "-"
-    rows = [
-        [btn("🕘 Конкретное время", f"cl:{team_id}:time_fixed:{checklist_id}:{iso}")],
-        [btn("⏳ За N минут до служения", f"cl:{team_id}:time_before:{checklist_id}:{iso}")],
-        [btn("📅 Дни недели", f"cl:{team_id}:days:{checklist_id}:{iso}")],
-    ]
-    if has_rule:
-        rows.append([btn("🚫 Не присылать", f"cl:{team_id}:time_off:{checklist_id}:{iso}")])
-    rows.append([back(f"cl:{team_id}:show:{checklist_id}:{iso}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def checklist_days_menu(
-    team_id: int, checklist_id: int, iso: Optional[str], days: set
-) -> InlineKeyboardMarkup:
-    iso = iso or "-"
-    rows, row = [], []
-    for weekday, label in enumerate(WEEKDAYS):
-        icon = "✅" if weekday in days else "⬜"
-        row.append(btn(
-            f"{icon}{label}",
-            f"cl:{team_id}:daytoggle:{checklist_id}:{iso}:{weekday}",
-        ))
-        if len(row) == 4:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    if len(days) < 7:
-        rows.append([btn(
-            "Каждый день", f"cl:{team_id}:daysall:{checklist_id}:{iso}"
-        )])
-    rows.append([back(f"cl:{team_id}:time:{checklist_id}:{iso}")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def person_checklists(assignments: list) -> InlineKeyboardMarkup:
