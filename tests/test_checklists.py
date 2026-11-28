@@ -366,6 +366,126 @@ class ChecklistTests(unittest.TestCase):
         self.assertNotIn('itemedit:', rendered)
         self.assertNotIn('mark:', rendered)
 
+    def test_card_has_management_actions_not_marks(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        db.add_checklist_item(checklist, 'Пункт')
+        db.create_schedule(self.team, date_cls.today().isoformat())
+        db.set_team_curator(self.team, 88)
+
+        text, markup = bot.checklist_card_view(
+            self.team, db.get_checklist(checklist)
+        )
+        rendered = str(markup)
+        self.assertIn('Пройти', rendered)
+        self.assertIn('Пункты', rendered)
+        self.assertIn('Отправка', rendered)
+        self.assertIn('История', rendered)
+        self.assertNotIn(':mark:', rendered)
+        self.assertIn('Пунктов: 1', text)
+
+    def test_items_screen_opens_edit_and_reorder(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        db.add_checklist_item(checklist, 'Первый')
+        db.add_checklist_item(checklist, 'Второй')
+
+        text, markup = bot.checklist_items_view(
+            self.team, db.get_checklist(checklist), None
+        )
+        rendered = str(markup)
+        self.assertIn('itemedit:', rendered)
+        self.assertIn('itemup:', rendered)
+        self.assertIn('itemdown:', rendered)
+        self.assertIn('itemdel:', rendered)
+        self.assertNotIn(':mark:', rendered)
+        self.assertIn('Пункты', text)
+
+    def test_rule_screen_has_time_and_days(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        text, markup = bot.checklist_rule_view(
+            self.team, db.get_checklist(checklist), None
+        )
+        rendered = str(markup)
+        self.assertIn('time_fixed:', rendered)
+        self.assertIn('time_before:', rendered)
+        self.assertIn('daytoggle:', rendered)
+        self.assertIn('Дни:', text)
+
+    def test_history_lists_dates_and_issues(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        item = db.add_checklist_item(checklist, 'Пункт')
+        db.add_person_by_tg_id(self.team, 42)
+        schedule = db.create_schedule(self.team, date_cls.today().isoformat())
+        db.set_checklist_mark(item, schedule, 'issue', 42)
+
+        text, markup = bot.checklist_history_view(
+            self.team, db.get_checklist(checklist)
+        )
+        self.assertIn('История', text)
+        self.assertIn('⚠️ 1', text)
+        self.assertIn(':show:', str(markup))
+
+    def test_menu_entry_shows_partial_progress_and_quick_run(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        first = db.add_checklist_item(checklist, 'Первый')
+        db.add_checklist_item(checklist, 'Второй')
+        person = db.add_person_by_tg_id(self.team, 42)
+        today = date_cls.today().isoformat()
+        schedule = db.create_schedule(self.team, today)
+        db.put_assignment(schedule, self.role, 0, person, 'confirmed')
+        db.set_checklist_mark(first, schedule, 'ok', 42)
+
+        entries = bot.checklist_menu_entries(
+            self.team, db.checklists_for_team(self.team)
+        )
+        self.assertEqual(entries[0]['iso'], today)
+        self.assertIn('1/2', entries[0]['label'])
+
+    def test_run_screen_has_no_editor_actions(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        db.add_checklist_item(checklist, 'Пункт')
+        db.create_schedule(self.team, date_cls.today().isoformat())
+        db.set_team_curator(self.team, 88)
+
+        text, markup, _ = bot.checklist_view(
+            self.team, db.get_checklist(checklist),
+            date_cls.today().isoformat(), 88,
+        )
+        rendered = str(markup)
+        self.assertIn(':mark:', rendered)
+        self.assertIn('К карточке', rendered)
+        self.assertNotIn('itemedit:', rendered)
+        self.assertNotIn('time_fixed:', rendered)
+        self.assertNotIn('Дни:', text)
+
+    def test_assignee_run_screen_has_only_marks_and_back(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        db.add_checklist_item(checklist, 'Пункт')
+        person = db.add_person_by_tg_id(self.team, 42)
+        today = date_cls.today().isoformat()
+        schedule = db.create_schedule(self.team, today)
+        db.put_assignment(schedule, self.role, 0, person, 'confirmed')
+        aid = db.assignments_of(schedule)[0]['id']
+
+        _, markup, _ = bot.checklist_view(
+            self.team, db.get_checklist(checklist), today, 42, aid
+        )
+        rendered = str(markup)
+        self.assertIn(':mark:', rendered)
+        self.assertIn(f'clr:{aid}', rendered)
+        self.assertNotIn('card:', rendered)
+        self.assertNotIn('itemedit:', rendered)
+
+    def test_history_keeps_dates_with_sent_checklist(self):
+        checklist = db.add_checklist(self.team, self.role, 'Проверка')
+        yesterday = (date_cls.today() - timedelta(days=1)).isoformat()
+        schedule = db.create_schedule(self.team, yesterday)
+        db.mark_checklist_sent(checklist, schedule, 42)
+
+        dates = [
+            d['date'] for d in bot.checklist_dates(db.get_checklist(checklist))
+        ]
+        self.assertIn(yesterday, dates)
+
     def test_edit_item_text(self):
         checklist = db.add_checklist(self.team, self.role, 'Проверка')
         item = db.add_checklist_item(checklist, 'Старый текст')
