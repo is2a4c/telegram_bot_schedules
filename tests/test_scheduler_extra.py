@@ -28,17 +28,16 @@ class SchedulerExtraTests(unittest.TestCase):
             self.team, '🎧', 'Звук', 2, plural='Звуки', key='sound'
         )
         self.band = db.add_role(
-            self.team, '🎸', 'Группа', 1, key='band', text_input=True
+            self.team, '🎸', 'Группа', 1, key='band'
         )
         self.clean = db.add_role(
             self.team, '🧹', 'Уборка', 1, key='clean'
         )
-        db.cycle_role_mode(self.team, self.clean)  # среди уже занятых
 
-        self.a = db.add_person(self.team, 'Аня', 'anya', [('sound', True)])
-        self.b = db.add_person(self.team, 'Борис', None, [('sound', False)])
-        self.c = db.add_person(self.team, 'Вера', None, [('sound', True)])
-        self.d = db.add_person(self.team, 'Глеб', None, [('clean', True)])
+        self.a = db.add_person(self.team, 'Аня', 'anya', [('sound', 'responsible')])
+        self.b = db.add_person(self.team, 'Борис', None, [('sound', 'responsible')])
+        self.c = db.add_person(self.team, 'Вера', None, [('sound', 'responsible')])
+        self.d = db.add_person(self.team, 'Глеб', None, [('clean', 'responsible')])
 
     def tearDown(self):
         self.path_patch.stop()
@@ -97,18 +96,15 @@ class SchedulerExtraTests(unittest.TestCase):
         )
         self.assertEqual(scheduler.explain(self.team, 'sound', self.iso, self.c), '')
 
-    def test_rank_candidates_keeps_primary_before_substitute(self):
+    def test_rank_candidates_ignores_legacy_primary_flag(self):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, 'sound', 0, self.b, 'confirmed')
-        db.set_assignment_status(
-            db.assignments_of(sid)[0]['id'], 'confirmed'
-        )
         db.add_signal('manual_add', self.b, 'sound', self.iso)
 
         ranked = scheduler.rank_candidates(
             self.team, 'sound', self.iso, busy=set()
         )
-        self.assertTrue(ranked[0]['is_primary'])
+        self.assertEqual({p['mastery'] for p in ranked}, {'responsible'})
         self.assertIn(self.b, [p['id'] for p in ranked])
 
     def test_rank_candidates_excludes_busy_and_declined(self):
@@ -117,13 +113,8 @@ class SchedulerExtraTests(unittest.TestCase):
         )
         self.assertEqual([p['id'] for p in ranked], [self.b])
 
-    def test_pick_from_serving_role_needs_busy_people(self):
-        self.assertEqual(
-            scheduler.rank_candidates(self.team, 'clean', self.iso, busy=set()), []
-        )
-        ranked = scheduler.rank_candidates(
-            self.team, 'clean', self.iso, busy={self.d}
-        )
+    def test_roles_have_uniform_assignment_rules(self):
+        ranked = scheduler.rank_candidates(self.team, 'clean', self.iso, busy=set())
         self.assertEqual([p['id'] for p in ranked], [self.d])
 
     def test_build_draft_fills_normal_roles(self):
@@ -132,21 +123,6 @@ class SchedulerExtraTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(a['status'] == 'pending' for a in rows))
         self.assertEqual(len({a['person_id'] for a in rows}), 2)
-
-    def test_build_draft_keeps_confirmed_text_only_when_asked(self):
-        sid = db.create_schedule(self.team, self.iso)
-        db.put_assignment(sid, 'band', 0, None, 'confirmed', text_value='Илья')
-
-        kept = scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
-        band = [a for a in db.assignments_of(kept) if a['role'] == 'band'][0]
-        self.assertEqual(band['text_value'], 'Илья')
-        self.assertEqual(band['status'], 'confirmed')
-
-        db.put_assignment(sid, 'band', 0, None, 'confirmed', text_value='Илья')
-        rebuilt = scheduler.build_draft(self.team, self.iso)
-        band = [a for a in db.assignments_of(rebuilt) if a['role'] == 'band'][0]
-        self.assertIsNone(band['text_value'])
-        self.assertEqual(band['status'], 'vacant')
 
     def test_build_draft_leaves_vacant_when_no_candidates(self):
         for person in (self.a, self.b, self.c):
@@ -170,42 +146,38 @@ class SchedulerExtraTests(unittest.TestCase):
         sid = db.create_schedule(self.team, self.iso)
         self.assertEqual(scheduler.open_slots(sid, 'нет-такой'), [])
 
-    def test_broadcast_does_not_count_pending_as_busy(self):
-        sid = db.create_schedule(self.team, self.iso)
-        db.put_assignment(sid, 'sound', 0, self.a, 'pending')
-
-        candidates = scheduler.broadcast_candidates(self.team, 'sound', self.iso)
+    def test_rank_candidates_includes_pending_people(self):
+        candidates = scheduler.rank_candidates(self.team, 'sound', self.iso, busy=set())
         self.assertEqual({p['id'] for p in candidates}, {self.a, self.b, self.c})
 
-    def test_broadcast_skips_confirmed_and_text_roles(self):
+    def test_rank_candidates_excludes_busy_people(self):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, 'sound', 0, self.a, 'confirmed')
 
-        candidates = scheduler.broadcast_candidates(self.team, 'sound', self.iso)
+        candidates = scheduler.rank_candidates(self.team, 'sound', self.iso, busy={self.a})
         self.assertNotIn(self.a, [p['id'] for p in candidates])
-        self.assertEqual(scheduler.broadcast_candidates(self.team, 'band', self.iso), [])
+        self.assertEqual(scheduler.rank_candidates(self.team, 'band', self.iso, busy=set()), [])
 
-    def test_broadcast_for_serving_role_uses_busy_people(self):
+    def test_rank_candidates_excludes_busy_people_for_other_roles(self):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, 'sound', 0, self.d, 'pending')
-        # Глеб не умеет звук; добавим навык, чтобы он считался занятым
-        db.set_skill(self.d, 'sound', True)
+        db.set_skill(self.d, 'sound', 'responsible')
 
-        candidates = scheduler.broadcast_candidates(self.team, 'clean', self.iso)
-        self.assertEqual([p['id'] for p in candidates], [self.d])
+        candidates = scheduler.rank_candidates(self.team, 'clean', self.iso, busy={self.d})
+        self.assertEqual(candidates, [])
 
     def test_render_plain_and_draft(self):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, 'sound', 0, self.a, 'confirmed')
         db.put_assignment(sid, 'sound', 1, None, 'vacant')
-        db.put_assignment(sid, 'band', 0, None, 'confirmed', text_value='Илья')
+        db.put_assignment(sid, 'band', 0, None, 'vacant')
 
         text = scheduler.render(sid)
         self.assertIn('РАСПИСАНИЕ НА 6 ДЕКАБРЯ', text)
         self.assertIn('🎧 Звуки:', text)
         self.assertIn('Аня @anya', text)
         self.assertIn('— нужен человек —', text)
-        self.assertIn('🎸 Группа • Илья', text)
+        self.assertIn('🎸 Группа • — нужен человек —', text)
         self.assertNotIn('❌', text)
 
         draft = scheduler.render(sid, draft=True)
@@ -213,6 +185,7 @@ class SchedulerExtraTests(unittest.TestCase):
         self.assertIn('⚠️', draft)
 
     def test_promotion_hints_need_two_manual_adds(self):
+        db.set_skill(self.b, 'sound', 'trainee')
         db.add_signal('manual_add', self.b, 'sound', self.iso)
         db.add_signal('manual_add', self.b, 'sound', '2026-11-29')
         db.add_signal('manual_add', self.a, 'sound', self.iso)

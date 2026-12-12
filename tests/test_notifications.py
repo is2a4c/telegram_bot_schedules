@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
 import auto
-import bot
+import app
+import assignments
 import db
 from notifications import sending_allowed
 
@@ -40,12 +41,12 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             db.put_assignment(self.schedule, role, 0, self.person, 'pending')
         self.ids = [a['id'] for a in db.assignments_of(self.schedule)]
         self.sender = AsyncMock()
-        self.send_patch = patch.object(bot.bot, 'send_message', self.sender)
+        self.send_patch = patch.object(app.bot, 'send_message', self.sender)
         self.send_patch.start()
-        self.notify_patch = patch.object(bot, 'notify_team', AsyncMock())
+        self.notify_patch = patch.object(assignments, 'notify_team', AsyncMock())
         self.notify_patch.start()
-        bot._question_lock = asyncio.Lock()
-        bot._reminder_lock = asyncio.Lock()
+        assignments._question_lock = asyncio.Lock()
+        assignments._reminder_lock = asyncio.Lock()
 
     async def asyncTearDown(self):
         self.notify_patch.stop()
@@ -54,15 +55,15 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_night_question_survives_reinit_and_is_sent_once(self):
-        with patch.object(bot, 'sending_allowed', return_value=False):
-            self.assertFalse(await bot.ask_person(self.ids[0]))
-            self.assertEqual(await bot.run_reminders(), 0)
+        with patch.object(assignments, 'sending_allowed', return_value=False):
+            self.assertFalse(await assignments.ask_person(self.ids[0]))
+            self.assertEqual(await assignments.run_reminders(), 0)
         self.sender.assert_not_awaited()
         db.init()
         self.assertEqual(len(db.deferred_questions()), 1)
-        with patch.object(bot, 'sending_allowed', return_value=True):
-            await bot.flush_deferred_questions()
-            await bot.ask_person(self.ids[0])
+        with patch.object(assignments, 'sending_allowed', return_value=True):
+            await assignments.flush_deferred_questions()
+            await assignments.ask_person(self.ids[0])
         questions = [
             c for c in self.sender.await_args_list
             if getattr(c.kwargs.get('reply_markup'), 'inline_keyboard', None)
@@ -74,9 +75,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         old = (datetime.now() - timedelta(hours=25)).isoformat(timespec='seconds')
         for aid in self.ids:
             db.mark_asked(aid, old)
-        with patch.object(bot, 'sending_allowed', return_value=True):
-            self.assertEqual(await bot.run_reminders(), 1)
-            self.assertEqual(await bot.run_reminders(), 0)
+        with patch.object(assignments, 'sending_allowed', return_value=True):
+            self.assertEqual(await assignments.run_reminders(), 1)
+            self.assertEqual(await assignments.run_reminders(), 0)
         self.sender.assert_awaited_once()
         keyboard = self.sender.call_args.kwargs['reply_markup']
         self.assertEqual(len(keyboard.inline_keyboard), 2)
@@ -94,15 +95,15 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_six_hours_is_too_soon(self):
         db.mark_asked(self.ids[0], (datetime.now() - timedelta(hours=6)).isoformat())
-        with patch.object(bot, 'sending_allowed', return_value=True), patch.object(bot, 'REMIND_AFTER_HOURS', 24):
-            self.assertEqual(await bot.run_reminders(), 0)
+        with patch.object(assignments, 'sending_allowed', return_value=True), patch.object(assignments, 'REMIND_AFTER_HOURS', 24):
+            self.assertEqual(await assignments.run_reminders(), 0)
         self.sender.assert_not_awaited()
 
     async def test_stale_deferred_assignment_is_discarded(self):
         db.defer_question(self.ids[0], self.person)
         db.set_assignment_status(self.ids[0], 'confirmed')
-        with patch.object(bot, 'sending_allowed', return_value=True):
-            await bot.flush_deferred_questions()
+        with patch.object(assignments, 'sending_allowed', return_value=True):
+            await assignments.flush_deferred_questions()
         self.sender.assert_not_awaited()
         self.assertEqual(db.deferred_questions(), [])
 
@@ -112,8 +113,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             create.assert_not_awaited()
 
     async def test_concurrent_asks_do_not_duplicate(self):
-        with patch.object(bot, 'sending_allowed', return_value=True):
-            results = await asyncio.gather(bot.ask_person(self.ids[0]), bot.ask_person(self.ids[0]))
+        with patch.object(assignments, 'sending_allowed', return_value=True):
+            results = await asyncio.gather(assignments.ask_person(self.ids[0]), assignments.ask_person(self.ids[0]))
         self.assertEqual(sorted(results), [False, True])
         questions = [
             c for c in self.sender.await_args_list
