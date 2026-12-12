@@ -6,10 +6,14 @@ import logging
 from datetime import date as date_cls, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+import keyboards as kb
 import db
 import scheduler
+from access import esc
+from assignments import ask_everyone, publish_schedule
 from config import MONTHS_NOM, NOTIFICATION_TIMEZONE
-from notifications import sending_allowed
+from notifications import local_now, sending_allowed
+from notifier import notify_team
 
 log = logging.getLogger("media_bot.auto")
 
@@ -23,13 +27,11 @@ def _hours_left(team_id: int, iso: str) -> float:
         start = datetime.combine(day, time(hours, minutes))
     else:
         start = datetime.combine(day, datetime.min.time())
-    return (start - datetime.now()).total_seconds() / 3600
+    return (start - local_now()).total_seconds() / 3600
 
 
 async def create_due_schedules(team_id: int) -> list:
     """Собрать расписания команды на ближайшие служения и разослать вопросы."""
-    from bot import ask_everyone, notify_team, esc
-
     lead = db.get_int(team_id, "lead_days")
     days = db.service_days(team_id)
     today = date_cls.today()
@@ -43,9 +45,10 @@ async def create_due_schedules(team_id: int) -> list:
         existing = db.get_schedule(team_id, iso)
         if existing and existing["status"] not in {"draft", "reserved"}:
             continue          # уже опрашиваем или опубликовано — не вмешиваемся
-        # черновик мог быть собран заранее руками: тогда просто рассылаем вопросы
-        schedule_id = (existing["id"] if existing and existing["status"] != "reserved"
-                       else scheduler.build_draft(team_id, iso, keep_confirmed=True))
+        schedule_id = (
+            existing["id"] if existing and existing["status"] == "draft"
+            else scheduler.build_draft(team_id, iso, keep_confirmed=True)
+        )
         asked = await ask_everyone(schedule_id)
         db.set_schedule_status(schedule_id, "polling")
         created.append(iso)
@@ -63,12 +66,8 @@ async def create_due_schedules(team_id: int) -> list:
 
 async def publish_due(team_id: int) -> list:
     """Опубликовать то, что вот-вот начнётся (или попросить куратора нажать кнопку)."""
-    from bot import bot, notify_team, esc, publish_kwargs
-    import keyboards as kb
-
     hours = db.get_int(team_id, "publish_hours")
     auto_publish = db.get_flag(team_id, "auto_publish")
-    chat = db.get_setting(team_id, "publish_chat")
     done = []
 
     for s in db.schedules_from(team_id, date_cls.today().isoformat()):
@@ -76,12 +75,11 @@ async def publish_due(team_id: int) -> list:
             continue
         if _hours_left(team_id, s["date"]) > hours:
             continue
-        text = scheduler.render(s["id"], draft=False)
-        if auto_publish and chat:
+        if auto_publish:
             try:
-                await bot.send_message(chat, text, parse_mode=None, **publish_kwargs(team_id))
+                if not await publish_schedule(s["id"]):
+                    continue
             except Exception as e:
-                # не долбим куратора каждые полчаса: помечаем и просим нажать кнопку
                 log.warning("не смог опубликовать: %s", e)
                 if s["status"] != "ready":
                     db.set_schedule_status(s["id"], "ready")
@@ -92,20 +90,15 @@ async def publish_due(team_id: int) -> list:
                         markup=kb.publish_prompt(team_id, s["date"]),
                     )
                 continue
-            db.set_schedule_status(s["id"], "published")
             done.append(s["date"])
             await notify_team(team_id, f"🤖 Опубликовал расписание на {scheduler.human_date(s['date'])}.")
         elif s["status"] != "ready":
             db.set_schedule_status(s["id"], "ready")
             done.append(s["date"])
-            silent = [
-                esc(a["name"]) for a in db.assignments_of(s["id"]) if a["status"] == "pending"
-            ]
-            tail = "\n\nЕщё не ответили: " + ", ".join(silent) if silent else ""
+            text = scheduler.render(s["id"], draft=False)
             await notify_team(
                 team_id,
-                f"🤖 Расписание на {scheduler.human_date(s['date'])} готово.{tail}"
-                f"\n\n<pre>{esc(text)}</pre>",
+                f"🤖 Расписание на {scheduler.human_date(s['date'])} готово.\n\n<pre>{esc(text)}</pre>",
             )
             await notify_team(team_id, "Публикуем?", markup=kb.publish_prompt(team_id, s["date"]))
     return done
@@ -119,8 +112,6 @@ def _previous_month(today) -> tuple[str, str, str, int]:
 
 
 def _report_text(stats: dict, month: int, team_name: str) -> str:
-    from bot import esc
-
     lines = [
         f"📊 <b>{esc(team_name)}</b> — итоги за {MONTHS_NOM[month - 1]}",
         f"Служений: {stats['schedules']} · вакансий: {stats['vacant']}",
@@ -159,8 +150,6 @@ def _report_text(stats: dict, month: int, team_name: str) -> str:
 
 async def monthly_reports(today=None) -> list:
     """1-го числа — итоги прошлого месяца кураторам и суперадминам."""
-    from bot import notify_team
-
     today = today or datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE)).date()
     if today.day > 3:
         return []
