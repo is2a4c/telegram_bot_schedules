@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
 
-import bot
+import app
+import access
+import checklists
 import db
 
 
@@ -123,22 +125,22 @@ class ChecklistTests(unittest.TestCase):
         db.put_assignment(schedule, self.role, 0, person, 'confirmed')
         stranger = db.add_person_by_tg_id(self.team, 99)
 
-        self.assertTrue(bot.can_mark_checklist(self.team, self.role, schedule, 42))
-        self.assertFalse(bot.can_mark_checklist(self.team, self.role, schedule, 99))
-        self.assertFalse(bot.can_edit_checklist(self.team, self.role, 42))
-        self.assertTrue(bot.assigned_on_checklist(self.team, self.role, '2026-12-06', 42))
-        self.assertFalse(bot.assigned_on_checklist(self.team, self.role, '2026-12-13', 42))
+        self.assertTrue(access.can_mark_checklist(self.team, self.role, schedule, 42))
+        self.assertFalse(access.can_mark_checklist(self.team, self.role, schedule, 99))
+        self.assertFalse(access.can_edit_checklist(self.team, self.role, 42))
+        self.assertTrue(checklists.assigned_on_checklist(self.team, self.role, '2026-12-06', 42))
+        self.assertFalse(checklists.assigned_on_checklist(self.team, self.role, '2026-12-13', 42))
 
         db.add_role_curator(self.team, self.role, 77)
-        self.assertTrue(bot.can_edit_checklist(self.team, self.role, 77))
-        self.assertFalse(bot.can_edit_checklist(self.team, None, 77))
-        self.assertTrue(bot.can_see_checklist(self.team, self.role, 77))
-        self.assertFalse(bot.can_see_checklist(self.team, None, 77))
-        self.assertTrue(bot.can_mark_checklist(self.team, self.role, schedule, 77))
+        self.assertTrue(access.can_edit_checklist(self.team, self.role, 77))
+        self.assertFalse(access.can_edit_checklist(self.team, None, 77))
+        self.assertTrue(access.can_see_checklist(self.team, self.role, 77))
+        self.assertFalse(access.can_see_checklist(self.team, None, 77))
+        self.assertTrue(access.can_mark_checklist(self.team, self.role, schedule, 77))
 
         db.set_team_curator(self.team, 88)
-        self.assertTrue(bot.can_edit_checklist(self.team, None, 88))
-        self.assertTrue(bot.can_edit_checklist(self.team, self.role, 88))
+        self.assertTrue(access.can_edit_checklist(self.team, None, 88))
+        self.assertTrue(access.can_edit_checklist(self.team, self.role, 88))
         self.assertIsNotNone(stranger)
 
     def test_upcoming_assignments_report_checklists(self):
@@ -162,7 +164,7 @@ class ChecklistTests(unittest.TestCase):
         for n in range(40):
             item = db.add_checklist_item(checklist, f'Пункт {n}: ' + 'проверить очень внимательно ' * 8)
             db.set_checklist_mark(item, schedule, 'issue', 42)
-        text = bot.checklist_text(
+        text = checklists.checklist_text(
             db.get_checklist(checklist), '2026-12-06',
             db.checklist_state(checklist, schedule), False, True,
         )
@@ -204,7 +206,7 @@ class ChecklistTests(unittest.TestCase):
             db.put_assignment(schedule, self.role, 0, person, 'confirmed')
 
         dates = [
-            d['date'] for d in bot.checklist_dates(db.get_checklist(checklist))
+            d['date'] for d in checklists.checklist_dates(db.get_checklist(checklist))
         ]
         self.assertIn((today - timedelta(days=2)).isoformat(), dates)
         self.assertIn((today + timedelta(days=2)).isoformat(), dates)
@@ -213,7 +215,7 @@ class ChecklistTests(unittest.TestCase):
 
     def test_pick_date_prefers_today_or_future(self):
         today = date_cls.today()
-        self.assertEqual(bot.pick_checklist_date([
+        self.assertEqual(checklists.pick_checklist_date([
             {'date': (today - timedelta(days=1)).isoformat()},
             {'date': (today + timedelta(days=1)).isoformat()},
         ]), (today + timedelta(days=1)).isoformat())
@@ -225,7 +227,7 @@ class ChecklistTests(unittest.TestCase):
         db.add_person_by_tg_id(self.team, 42)
         db.set_checklist_mark(item, schedule, 'ok', 42)
 
-        text = bot.checklist_text(
+        text = checklists.checklist_text(
             db.get_checklist(checklist), '2026-12-06',
             db.checklist_state(checklist, schedule), False, True,
         )
@@ -233,11 +235,11 @@ class ChecklistTests(unittest.TestCase):
 
     def test_bulk_item_lines_are_split(self):
         self.assertEqual(
-            bot.parse_checklist_items(' Камера \n\n Батареи\nФокус '),
+            checklists.parse_checklist_items(' Камера \n\n Батареи\nФокус '),
             ['Камера', 'Батареи', 'Фокус'],
         )
         many = '\n'.join(str(n) for n in range(80))
-        self.assertEqual(len(bot.parse_checklist_items(many)), 50)
+        self.assertEqual(len(checklists.parse_checklist_items(many)), 50)
 
     def test_items_move_and_stop_at_edges(self):
         checklist = db.add_checklist(self.team, self.role, 'Порядок')
@@ -286,13 +288,13 @@ class ChecklistTests(unittest.TestCase):
             db.add_checklist_item(checklist, f'Пункт {n}')
         db.set_team_curator(self.team, 88)
 
-        text, markup, _ = bot.checklist_view(
+        text, markup, _ = checklists.checklist_view(
             self.team, db.get_checklist(checklist), None, 88
         )
         self.assertIn('Проверено: 0/30', text)
         self.assertIn('1/2', str(markup))
 
-        _, second, _ = bot.checklist_view(
+        _, second, _ = checklists.checklist_view(
             self.team, db.get_checklist(checklist), None, 88, page=1
         )
         self.assertIn('2/2', str(second))
@@ -312,10 +314,10 @@ class ChecklistTests(unittest.TestCase):
         )
 
     def test_mark_status_cycles_through_not_applicable(self):
-        self.assertEqual(bot.next_checklist_status(None), 'ok')
-        self.assertEqual(bot.next_checklist_status('ok'), 'issue')
-        self.assertEqual(bot.next_checklist_status('issue'), 'na')
-        self.assertIsNone(bot.next_checklist_status('na'))
+        self.assertEqual(checklists.next_checklist_status(None), 'ok')
+        self.assertEqual(checklists.next_checklist_status('ok'), 'issue')
+        self.assertEqual(checklists.next_checklist_status('issue'), 'na')
+        self.assertIsNone(checklists.next_checklist_status('na'))
 
     def test_not_applicable_closes_item_without_problem(self):
         checklist = db.add_checklist(self.team, self.role, 'Проверка')
@@ -324,7 +326,7 @@ class ChecklistTests(unittest.TestCase):
         db.add_person_by_tg_id(self.team, 42)
         db.set_checklist_mark(item, schedule, 'na', 42)
 
-        text = bot.checklist_text(
+        text = checklists.checklist_text(
             db.get_checklist(checklist), '2026-12-06',
             db.checklist_state(checklist, schedule), False, True,
         )
@@ -337,14 +339,14 @@ class ChecklistTests(unittest.TestCase):
         schedule = db.create_schedule(self.team, yesterday)
         db.put_assignment(schedule, self.role, 0, person, 'confirmed')
 
-        self.assertFalse(bot.can_mark_on_date(
+        self.assertFalse(access.can_mark_on_date(
             self.team, self.role, schedule, 42, yesterday
         ))
-        self.assertTrue(bot.can_mark_on_date(
+        self.assertTrue(access.can_mark_on_date(
             self.team, self.role, schedule, 42, date_cls.today().isoformat()
         ))
         db.set_team_curator(self.team, 88)
-        self.assertTrue(bot.can_mark_on_date(
+        self.assertTrue(access.can_mark_on_date(
             self.team, self.role, schedule, 88, yesterday
         ))
 
@@ -358,7 +360,7 @@ class ChecklistTests(unittest.TestCase):
         db.delete_checklist_item(item)
         db.set_team_curator(self.team, 88)
 
-        _, markup, _ = bot.checklist_view(
+        _, markup, _ = checklists.checklist_view(
             self.team, db.get_checklist(checklist), yesterday, 88
         )
         rendered = str(markup)
@@ -372,7 +374,7 @@ class ChecklistTests(unittest.TestCase):
         db.create_schedule(self.team, date_cls.today().isoformat())
         db.set_team_curator(self.team, 88)
 
-        text, markup = bot.checklist_card_view(
+        text, markup = checklists.checklist_card_view(
             self.team, db.get_checklist(checklist)
         )
         rendered = str(markup)
@@ -388,7 +390,7 @@ class ChecklistTests(unittest.TestCase):
         db.add_checklist_item(checklist, 'Первый')
         db.add_checklist_item(checklist, 'Второй')
 
-        text, markup = bot.checklist_items_view(
+        text, markup = checklists.checklist_items_view(
             self.team, db.get_checklist(checklist), None
         )
         rendered = str(markup)
@@ -401,7 +403,7 @@ class ChecklistTests(unittest.TestCase):
 
     def test_rule_screen_has_time_and_days(self):
         checklist = db.add_checklist(self.team, self.role, 'Проверка')
-        text, markup = bot.checklist_rule_view(
+        text, markup = checklists.checklist_rule_view(
             self.team, db.get_checklist(checklist), None
         )
         rendered = str(markup)
@@ -417,7 +419,7 @@ class ChecklistTests(unittest.TestCase):
         schedule = db.create_schedule(self.team, date_cls.today().isoformat())
         db.set_checklist_mark(item, schedule, 'issue', 42)
 
-        text, markup = bot.checklist_history_view(
+        text, markup = checklists.checklist_history_view(
             self.team, db.get_checklist(checklist)
         )
         self.assertIn('История', text)
@@ -434,7 +436,7 @@ class ChecklistTests(unittest.TestCase):
         db.put_assignment(schedule, self.role, 0, person, 'confirmed')
         db.set_checklist_mark(first, schedule, 'ok', 42)
 
-        entries = bot.checklist_menu_entries(
+        entries = checklists.checklist_menu_entries(
             self.team, db.checklists_for_team(self.team)
         )
         self.assertEqual(entries[0]['iso'], today)
@@ -446,7 +448,7 @@ class ChecklistTests(unittest.TestCase):
         db.create_schedule(self.team, date_cls.today().isoformat())
         db.set_team_curator(self.team, 88)
 
-        text, markup, _ = bot.checklist_view(
+        text, markup, _ = checklists.checklist_view(
             self.team, db.get_checklist(checklist),
             date_cls.today().isoformat(), 88,
         )
@@ -466,7 +468,7 @@ class ChecklistTests(unittest.TestCase):
         db.put_assignment(schedule, self.role, 0, person, 'confirmed')
         aid = db.assignments_of(schedule)[0]['id']
 
-        _, markup, _ = bot.checklist_view(
+        _, markup, _ = checklists.checklist_view(
             self.team, db.get_checklist(checklist), today, 42, aid
         )
         rendered = str(markup)
@@ -482,7 +484,7 @@ class ChecklistTests(unittest.TestCase):
         db.mark_checklist_sent(checklist, schedule, 42)
 
         dates = [
-            d['date'] for d in bot.checklist_dates(db.get_checklist(checklist))
+            d['date'] for d in checklists.checklist_dates(db.get_checklist(checklist))
         ]
         self.assertIn(yesterday, dates)
 
@@ -515,45 +517,45 @@ class ChecklistTests(unittest.TestCase):
     def test_rule_without_date_lists_configured_days(self):
         checklist = db.add_checklist(self.team, self.role, 'Проверка')
         db.set_checklist_before(checklist, 60)
-        text = bot.checklist_text(db.get_checklist(checklist), None, [], False, True)
+        text = checklists.checklist_text(db.get_checklist(checklist), None, [], False, True)
         self.assertIn('время начала не задано', text)
 
         db.set_service_start(self.team, 6, '10:00')
-        text = bot.checklist_text(db.get_checklist(checklist), None, [], False, True)
+        text = checklists.checklist_text(db.get_checklist(checklist), None, [], False, True)
         self.assertIn('Вс в 09:00', text)
 
         # Дата без своего времени (понедельник) не должна прятать правило,
         # которое сработает в другие дни.
-        text = bot.checklist_text(db.get_checklist(checklist), '2026-11-23', [], False, True)
+        text = checklists.checklist_text(db.get_checklist(checklist), '2026-11-23', [], False, True)
         self.assertIn('Вс в 09:00', text)
 
     def test_parse_clock(self):
-        self.assertEqual(bot.parse_clock('9:30'), '09:30')
-        self.assertEqual(bot.parse_clock('09.30'), '09:30')
-        self.assertEqual(bot.parse_clock('930'), '09:30')
-        self.assertEqual(bot.parse_clock('2330'), '23:30')
-        self.assertIsNone(bot.parse_clock('24:00'))
-        self.assertIsNone(bot.parse_clock('9:70'))
-        self.assertIsNone(bot.parse_clock('вечером'))
+        self.assertEqual(checklists.parse_clock('9:30'), '09:30')
+        self.assertEqual(checklists.parse_clock('09.30'), '09:30')
+        self.assertEqual(checklists.parse_clock('930'), '09:30')
+        self.assertEqual(checklists.parse_clock('2330'), '23:30')
+        self.assertIsNone(checklists.parse_clock('24:00'))
+        self.assertIsNone(checklists.parse_clock('9:70'))
+        self.assertIsNone(checklists.parse_clock('вечером'))
 
     def test_send_rule_fixed_and_before_service(self):
         checklist = db.add_checklist(self.team, self.role, 'Проверка')
         db.set_checklist_time(checklist, '09:30')
         self.assertEqual(
-            bot.checklist_rule(db.get_checklist(checklist), '10:00'),
+            checklists.checklist_rule(db.get_checklist(checklist), '10:00'),
             ('09:30', 'в 09:30'),
         )
 
         db.set_checklist_before(checklist, 60)
-        due, label = bot.checklist_rule(db.get_checklist(checklist), '10:00')
+        due, label = checklists.checklist_rule(db.get_checklist(checklist), '10:00')
         self.assertEqual(due, '09:00')
         self.assertIn('за 60 мин', label)
 
-        due, _ = bot.checklist_rule(db.get_checklist(checklist), None)
+        due, _ = checklists.checklist_rule(db.get_checklist(checklist), None)
         self.assertIsNone(due)
 
         db.set_checklist_before(checklist, 60)
-        due, label = bot.checklist_rule(db.get_checklist(checklist), '22:00')
+        due, label = checklists.checklist_rule(db.get_checklist(checklist), '22:00')
         self.assertEqual(due, '21:00')
         self.assertIn('вне окна', label)
 
@@ -573,23 +575,23 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.checklist = db.add_checklist(self.team, self.role, 'Проверка камер')
 
     async def asyncTearDown(self):
-        bot._checklist_attempts.clear()
-        bot._checklist_control_attempts.clear()
+        checklists._checklist_attempts.clear()
+        checklists._checklist_control_attempts.clear()
         self.path_patch.stop()
         self.tmp.cleanup()
 
     @contextmanager
     def sending_now(self):
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', FrozenDateTime), \
-                patch.object(bot.bot, 'send_message', new=AsyncMock()) as send:
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', FrozenDateTime), \
+                patch.object(app.bot, 'send_message', new=AsyncMock()) as send:
             yield send
 
     async def test_sends_once_at_due_time(self):
         db.set_checklist_time(self.checklist, '09:00')
         with self.sending_now() as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 1)
-            self.assertEqual(await bot.send_checklist_trackers(), 0)
+            self.assertEqual(await checklists.send_checklist_trackers(), 1)
+            self.assertEqual(await checklists.send_checklist_trackers(), 0)
         send.assert_awaited_once()
         self.assertEqual(send.await_args.args[0], 42)
         self.assertIn('Открыть чек-лист', str(send.await_args.kwargs['reply_markup']))
@@ -598,11 +600,11 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         db.set_service_start(self.team, date_cls.today().weekday(), '10:00')
         db.set_checklist_before(self.checklist, 60)
         with self.sending_now() as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 1)
+            self.assertEqual(await checklists.send_checklist_trackers(), 1)
         send.assert_awaited_once()
 
     async def test_skips_when_rule_has_no_time_yet(self):
-        self.assertEqual(await bot.send_checklist_trackers(), 0)
+        self.assertEqual(await checklists.send_checklist_trackers(), 0)
 
     async def test_role_checklist_not_sent_to_person_on_other_role(self):
         other = db.add_role(self.team, '🎧', 'Звук', 1, 'Звук')
@@ -611,31 +613,32 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         db.put_assignment(self.schedule, other, 0, other_person, 'confirmed')
         db.set_checklist_time(self.checklist, '09:00')
         with self.sending_now() as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 0)
+            self.assertEqual(await checklists.send_checklist_trackers(), 0)
         send.assert_not_awaited()
 
     async def test_before_rule_is_not_sent_after_service_started(self):
         db.set_service_start(self.team, date_cls.today().weekday(), '10:00')
         db.set_checklist_before(self.checklist, 60)
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', FrozenAfterService), \
-                patch.object(bot.bot, 'send_message', new=AsyncMock()) as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 0)
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', FrozenAfterService), \
+                patch.object(app.bot, 'send_message', new=AsyncMock()) as send:
+            self.assertEqual(await checklists.send_checklist_trackers(), 0)
         send.assert_not_awaited()
 
     async def test_failed_send_is_not_retried_after_restart(self):
         db.set_checklist_time(self.checklist, '09:00')
         db.mark_checklist_failed(self.checklist, self.schedule, 42)
         with self.sending_now() as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 0)
+            self.assertEqual(await checklists.send_checklist_trackers(), 0)
         send.assert_not_awaited()
 
     @contextmanager
     def control_at(self, frozen):
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', frozen), \
-                patch.object(bot.bot, 'send_message', new=AsyncMock()) as send, \
-                patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', frozen), \
+                patch('notifications.datetime', frozen), \
+                patch.object(app.bot, 'send_message', new=AsyncMock()) as send, \
+                patch.object(checklists, 'notify_team', new=AsyncMock()) as notify:
             yield send, notify
 
     def prepare_control(self, marked=None):
@@ -652,8 +655,8 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_reminds_about_unmarked_checklist_before_service(self):
         self.prepare_control()
         with self.control_at(FrozenDateTime) as (send, notify):
-            self.assertEqual(await bot.send_checklist_controls(), 1)
-            self.assertEqual(await bot.send_checklist_controls(), 0)
+            self.assertEqual(await checklists.send_checklist_controls(), 1)
+            self.assertEqual(await checklists.send_checklist_controls(), 0)
         send.assert_awaited_once()
         self.assertEqual(send.await_args.args[0], 42)
         self.assertIn('Не отмечено: 1 из 1', send.await_args.args[1])
@@ -662,15 +665,15 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_reminder_when_checklist_is_marked(self):
         self.prepare_control(marked='ok')
         with self.control_at(FrozenDateTime) as (send, notify):
-            self.assertEqual(await bot.send_checklist_controls(), 0)
+            self.assertEqual(await checklists.send_checklist_controls(), 0)
         send.assert_not_awaited()
         notify.assert_not_awaited()
 
     async def test_escalates_to_curator_before_service_start(self):
         self.prepare_control()
         with self.control_at(FrozenBeforeService) as (send, notify):
-            self.assertEqual(await bot.send_checklist_controls(), 2)
-            self.assertEqual(await bot.send_checklist_controls(), 0)
+            self.assertEqual(await checklists.send_checklist_controls(), 2)
+            self.assertEqual(await checklists.send_checklist_controls(), 0)
         send.assert_awaited_once()
         notify.assert_awaited_once()
         self.assertEqual(notify.await_args.kwargs['role'], self.role)
@@ -679,7 +682,7 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_escalation_reports_issue_even_when_all_items_marked(self):
         self.prepare_control(marked='issue')
         with self.control_at(FrozenBeforeService) as (send, notify):
-            self.assertEqual(await bot.send_checklist_controls(), 1)
+            self.assertEqual(await checklists.send_checklist_controls(), 1)
         send.assert_not_awaited()
         notify.assert_awaited_once()
         self.assertIn('проблем: 1', notify.await_args.args[1])
@@ -692,7 +695,7 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         db.add_checklist_item(self.checklist, 'Батареи')
         with self.control_at(FrozenBeforeService) as (send, notify):
-            self.assertEqual(await bot.send_checklist_controls(), 0)
+            self.assertEqual(await checklists.send_checklist_controls(), 0)
         send.assert_not_awaited()
         notify.assert_not_awaited()
 
@@ -707,7 +710,7 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         other = db.add_role(self.team, '🎧', 'Звук', 1, 'Звук')
         db.put_assignment(self.schedule, other, 0, self.person, 'confirmed')
         with self.control_at(FrozenDateTime) as (send, _):
-            self.assertEqual(await bot.send_checklist_controls(), 1)
+            self.assertEqual(await checklists.send_checklist_controls(), 1)
         send.assert_awaited_once()
 
     async def test_grace_does_not_block_escalation(self):
@@ -719,26 +722,26 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         db.add_checklist_item(self.checklist, 'Батареи')
         with self.control_at(FrozenFiveBeforeService) as (send, notify):
-            self.assertEqual(await bot.send_checklist_controls(), 1)
+            self.assertEqual(await checklists.send_checklist_controls(), 1)
         send.assert_not_awaited()
         notify.assert_awaited_once()
 
     async def test_failed_send_warns_curator_once(self):
         db.set_checklist_time(self.checklist, '09:00')
         failing = AsyncMock(side_effect=RuntimeError('blocked'))
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', FrozenDateTime), \
-                patch.object(bot.bot, 'send_message', new=failing), \
-                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
-            for _ in range(bot.MAX_CHECKLIST_ATTEMPTS):
-                await bot.send_checklist_trackers()
-            self.assertEqual(await bot.send_checklist_trackers(), 0)
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', FrozenDateTime), \
+                patch.object(app.bot, 'send_message', new=failing), \
+                patch.object(checklists, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            for _ in range(checklists.MAX_CHECKLIST_ATTEMPTS):
+                await checklists.send_checklist_trackers()
+            self.assertEqual(await checklists.send_checklist_trackers(), 0)
         notify.assert_awaited_once()
         self.assertIn('не получил', notify.await_args.args[1])
 
     async def test_manual_send_reaches_assignees_and_marks_delivery(self):
-        with patch.object(bot.bot, 'send_message', new=AsyncMock()) as send:
-            sent, failed = await bot.send_checklist_now(
+        with patch.object(app.bot, 'send_message', new=AsyncMock()) as send:
+            sent, failed = await checklists.send_checklist_now(
                 self.team, db.get_checklist(self.checklist), self.today
             )
         self.assertEqual((sent, failed), (1, 0))
@@ -747,8 +750,8 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_send_refuses_when_nobody_is_assigned(self):
         db.put_assignment(self.schedule, self.role, 0, None, 'vacant')
-        with patch.object(bot.bot, 'send_message', new=AsyncMock()) as send:
-            sent, failed = await bot.send_checklist_now(
+        with patch.object(app.bot, 'send_message', new=AsyncMock()) as send:
+            sent, failed = await checklists.send_checklist_now(
                 self.team, db.get_checklist(self.checklist), self.today
             )
         self.assertEqual((sent, failed), (0, 0))
@@ -758,12 +761,12 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         item_id = db.add_checklist_item(self.checklist, 'Батареи')
         item = db.get_checklist_item(item_id)
         checklist = db.get_checklist(self.checklist)
-        with patch('bot.sending_allowed', return_value=True), \
-                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
-            self.assertTrue(await bot.notify_checklist_issue(
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch.object(checklists, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            self.assertTrue(await checklists.notify_checklist_issue(
                 self.team, checklist, self.today, self.schedule, item, 42, 'Алиса', 1,
             ))
-            self.assertFalse(await bot.notify_checklist_issue(
+            self.assertFalse(await checklists.notify_checklist_issue(
                 self.team, checklist, self.today, self.schedule, item, 42,
                 'Алиса', 1, had_issues=True,
             ))
@@ -775,9 +778,9 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         item = db.get_checklist_item(item_id)
         checklist = db.get_checklist(self.checklist)
         db.set_team_curator(self.team, 88)
-        with patch('bot.sending_allowed', return_value=True), \
-                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
-            self.assertFalse(await bot.notify_checklist_issue(
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch.object(checklists, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            self.assertFalse(await checklists.notify_checklist_issue(
                 self.team, checklist, self.today, self.schedule, item, 88, 'Куратор', 1,
             ))
         notify.assert_not_awaited()
@@ -787,19 +790,19 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         other_day = (date_cls.today().weekday() + 1) % 7
         db.set_checklist_weekdays(self.checklist, {other_day})
         with self.sending_now() as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 0)
+            self.assertEqual(await checklists.send_checklist_trackers(), 0)
         send.assert_not_awaited()
 
         db.set_checklist_weekdays(self.checklist, {date_cls.today().weekday()})
         with self.sending_now() as send:
-            self.assertEqual(await bot.send_checklist_trackers(), 1)
+            self.assertEqual(await checklists.send_checklist_trackers(), 1)
         send.assert_awaited_once()
 
     async def test_summary_after_service_is_sent_once(self):
         self.prepare_control()
         with self.control_at(FrozenAfterReport) as (send, notify):
-            self.assertEqual(await bot.send_checklist_reports(), 1)
-            self.assertEqual(await bot.send_checklist_reports(), 0)
+            self.assertEqual(await checklists.send_checklist_reports(), 1)
+            self.assertEqual(await checklists.send_checklist_reports(), 0)
         send.assert_not_awaited()
         notify.assert_awaited_once()
         self.assertIn('Итог чек-листа', notify.await_args.args[1])
@@ -807,33 +810,33 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_summary_when_checklist_is_closed(self):
         self.prepare_control(marked='ok')
         with self.control_at(FrozenAfterReport) as (send, notify):
-            self.assertEqual(await bot.send_checklist_reports(), 0)
-            self.assertEqual(await bot.send_checklist_reports(), 0)
+            self.assertEqual(await checklists.send_checklist_reports(), 0)
+            self.assertEqual(await checklists.send_checklist_reports(), 0)
         send.assert_not_awaited()
         notify.assert_not_awaited()
 
     async def test_summary_waits_configured_delay(self):
         self.prepare_control()
         with self.control_at(FrozenAfterService) as (send, notify):
-            self.assertEqual(await bot.send_checklist_reports(), 0)
+            self.assertEqual(await checklists.send_checklist_reports(), 0)
         send.assert_not_awaited()
         notify.assert_not_awaited()
 
     async def test_failed_notice_retried_when_curator_unreachable(self):
         db.set_checklist_time(self.checklist, '09:00')
         failing = AsyncMock(side_effect=RuntimeError('blocked'))
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', FrozenDateTime), \
-                patch.object(bot.bot, 'send_message', new=failing), \
-                patch.object(bot, 'notify_team', new=AsyncMock(return_value=0)):
-            for _ in range(bot.MAX_CHECKLIST_ATTEMPTS):
-                await bot.send_checklist_trackers()
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', FrozenDateTime), \
+                patch.object(app.bot, 'send_message', new=failing), \
+                patch.object(checklists, 'notify_team', new=AsyncMock(return_value=0)):
+            for _ in range(checklists.MAX_CHECKLIST_ATTEMPTS):
+                await checklists.send_checklist_trackers()
 
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', FrozenDateTime), \
-                patch.object(bot, 'notify_team', new=AsyncMock(return_value=1)) as notify:
-            self.assertEqual(await bot.notify_checklist_failures(), 1)
-            self.assertEqual(await bot.notify_checklist_failures(), 0)
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', FrozenDateTime), \
+                patch.object(checklists, 'notify_team', new=AsyncMock(return_value=1)) as notify:
+            self.assertEqual(await checklists.notify_checklist_failures(), 1)
+            self.assertEqual(await checklists.notify_checklist_failures(), 0)
         notify.assert_awaited_once()
 
     async def test_late_service_summary_is_sent_before_window_closes(self):
@@ -845,7 +848,7 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         )
         db.add_checklist_item(self.checklist, 'Батареи')
         with self.control_at(FrozenLateReport) as (send, notify):
-            self.assertEqual(await bot.send_checklist_reports(), 1)
+            self.assertEqual(await checklists.send_checklist_reports(), 1)
         send.assert_not_awaited()
         notify.assert_awaited_once()
 
@@ -863,36 +866,36 @@ class ChecklistDispatchTests(unittest.IsolatedAsyncioTestCase):
         db.add_checklist_item(self.checklist, 'Батареи')
 
         with self.control_at(FrozenDateTime) as (send, notify):
-            self.assertEqual(await bot.send_checklist_reports(), 1)
-            self.assertEqual(await bot.send_checklist_reports(), 0)
+            self.assertEqual(await checklists.send_checklist_reports(), 1)
+            self.assertEqual(await checklists.send_checklist_reports(), 0)
         send.assert_not_awaited()
         notify.assert_awaited_once()
 
     async def test_summary_not_repeated_for_new_recipient(self):
         self.prepare_control()
         with self.control_at(FrozenAfterReport) as (send, notify):
-            self.assertEqual(await bot.send_checklist_reports(), 1)
+            self.assertEqual(await checklists.send_checklist_reports(), 1)
             second = db.add_person_by_tg_id(self.team, 43)
             db.put_assignment(self.schedule, self.role, 1, second, 'confirmed')
             db.mark_checklist_sent(
                 self.checklist, self.schedule, 43,
                 when=f'{date_cls.today().isoformat()}T08:00:00',
             )
-            self.assertEqual(await bot.send_checklist_reports(), 0)
+            self.assertEqual(await checklists.send_checklist_reports(), 0)
         send.assert_not_awaited()
         notify.assert_awaited_once()
 
     async def test_reminder_attempts_are_capped(self):
         self.prepare_control()
         failing = AsyncMock(side_effect=RuntimeError('blocked'))
-        with patch('bot.sending_allowed', return_value=True), \
-                patch('bot.datetime', FrozenDateTime), \
-                patch.object(bot.bot, 'send_message', new=failing), \
-                patch.object(bot, 'notify_team', new=AsyncMock()):
-            for _ in range(bot.MAX_CHECKLIST_ATTEMPTS):
-                await bot.send_checklist_controls()
-            self.assertEqual(await bot.send_checklist_controls(), 0)
-        self.assertEqual(failing.await_count, bot.MAX_CHECKLIST_ATTEMPTS)
+        with patch('checklists.sending_allowed', return_value=True), \
+                patch('checklists.datetime', FrozenDateTime), \
+                patch.object(app.bot, 'send_message', new=failing), \
+                patch.object(checklists, 'notify_team', new=AsyncMock()):
+            for _ in range(checklists.MAX_CHECKLIST_ATTEMPTS):
+                await checklists.send_checklist_controls()
+            self.assertEqual(await checklists.send_checklist_controls(), 0)
+        self.assertEqual(failing.await_count, checklists.MAX_CHECKLIST_ATTEMPTS)
 
 
 if __name__ == '__main__':

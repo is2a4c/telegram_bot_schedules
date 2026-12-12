@@ -6,6 +6,7 @@ services:
     env_file: .env
     environment:
       DB_PATH: /data/media_bot.db
+      HEARTBEAT_FILE: /data/heartbeat
       TZ: Europe/Moscow
     volumes:
       - ./data:/data

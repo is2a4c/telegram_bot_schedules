@@ -79,7 +79,7 @@ def main():
             db.drop_skill(pid, role)
     for name, (nick, role) in {**PEOPLE, **BY_NICK_ONLY}.items():
         if nick in by_nick:
-            db.set_skill(by_nick[nick], role, True)
+            db.set_skill(by_nick[nick], role, "responsible")
 
     # история: расписания уже состоялись, все подтверждены
     for iso, roles in HISTORY.items():

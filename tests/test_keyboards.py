@@ -34,16 +34,16 @@ class KeyboardTests(unittest.TestCase):
             self.team, '🎧', 'Звук', 2, plural='Звуки', key='sound'
         )
         self.text_role = db.add_role(
-            self.team, '🎸', 'Группа', 1, key='band', text_input=True
+            self.team, '🎸', 'Группа', 1, key='band'
         )
-        self.a = db.add_person(self.team, 'Аня', 'anya', [('sound', True)])
-        self.b = db.add_person(self.team, 'Борис', None, [('sound', False)])
+        self.a = db.add_person(self.team, 'Аня', 'anya', [('sound', 'responsible')])
+        self.b = db.add_person(self.team, 'Борис', None, [('sound', 'responsible')])
         db.set_active(self.b, False)
         self.iso = '2026-12-06'
         self.sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(self.sid, 'sound', 0, self.a, 'confirmed')
         db.put_assignment(self.sid, 'sound', 1, None, 'vacant')
-        db.put_assignment(self.sid, 'band', 0, None, 'vacant', text_value='Илья')
+        db.put_assignment(self.sid, 'band', 0, None, 'vacant')
 
     def tearDown(self):
         self.path_patch.stop()
@@ -102,6 +102,21 @@ class KeyboardTests(unittest.TestCase):
                     len(data.encode()), 64, f'callback_data слишком длинный: {data}'
                 )
 
+    def test_long_role_key_callbacks_fit_telegram_limit(self):
+        long_key = 'a' * 24
+        db.add_role(self.team, '📹', 'Длинная роль', 12, key=long_key)
+        candidate = {'id': 9999999999, 'name': 'Кандидат', 'username': None}
+        markups = [
+            keyboards.schedule_card(self.team, self.iso),
+            keyboards.slots_menu(self.team, self.iso),
+            keyboards.candidates_menu(self.iso, long_key, 'responsible', 11, [candidate], 999999),
+            keyboards.trainee_candidates_menu(self.iso, long_key, [candidate], 999999),
+            keyboards.reservation_candidates(self.team, self.iso, long_key, 11, [candidate]),
+        ]
+        for markup in markups:
+            for data in callbacks(markup):
+                self.assertLessEqual(len(data.encode()), 64, data)
+
     def test_roster_marks_inactive_and_hides_team_actions(self):
         markup = keyboards.roster(self.team)
         texts = button_texts(markup)
@@ -112,13 +127,14 @@ class KeyboardTests(unittest.TestCase):
         curator_view = keyboards.roster(self.team, full=False)
         self.assertNotIn('🔄 Подтянуть имена', button_texts(curator_view))
 
-    def test_person_marks_primary_and_secondary_skills(self):
+    def test_person_marks_responsible_and_trainee_skills(self):
         texts = button_texts(keyboards.person(self.a, self.team))
-        self.assertTrue(any('Звук: ✅ основное' in t for t in texts))
-        self.assertFalse(any('Группа' in t for t in texts))
+        self.assertTrue(any('Звук: ✅ ответственный' in t for t in texts))
+        self.assertTrue(any('Группа: —' in t for t in texts))
 
+        db.set_skill(self.b, 'sound', 'trainee')
         texts_b = button_texts(keyboards.person(self.b, self.team))
-        self.assertTrue(any('Звук: ➕ подмена' in t for t in texts_b))
+        self.assertTrue(any('Звук: 🌱 стажёр' in t for t in texts_b))
         self.assertTrue(any('✅ Включить' in t for t in texts_b))
 
     def test_person_limited_to_role_curator_scope(self):
@@ -145,11 +161,12 @@ class KeyboardTests(unittest.TestCase):
         texts = button_texts(keyboards.schedule_card(self.team, '2026-12-13'))
         self.assertEqual(texts.count('🎲 Собрать расписание'), 1)
 
-    def test_slots_menu_uses_text_value_for_text_role(self):
+    def test_slots_menu_shows_people_and_trainee_action(self):
         texts = button_texts(keyboards.slots_menu(self.team, self.iso))
-        self.assertTrue(any('Группа: Илья' in t for t in texts))
+        self.assertTrue(any('Группа: — пусто —' in t for t in texts))
         self.assertTrue(any('Звук: Аня' in t for t in texts))
         self.assertTrue(any('Звук: — пусто —' in t for t in texts))
+        self.assertIn('➕ Стажёр', texts)
 
     def test_service_days_menu_marks_selected_days(self):
         texts = button_texts(keyboards.days_menu(self.team))
