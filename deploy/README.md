@@ -93,7 +93,21 @@ docker compose up -d --build
 pct set 201 --features nesting=1,keyctl=1
 ```
 
-Либо, что надёжнее, поднять отдельную ВМ под Docker.
+Либо, что надёжнее, поднять отдельную ВМ под Docker. В `docker-compose.yml` задан
+`HEARTBEAT_FILE=/data/heartbeat`, чтобы heartbeat писался в примонтированный volume.
+
+### Тайминги напоминаний и автопилота
+
+Полный список переменных — в `.env.example`. Ключевые для фоновых задач:
+
+- `REMIND_CHECK_MINUTES` (30) — период фоновой проверки напоминаний, эскалаций
+  и автопилота;
+- `REMIND_AFTER_HOURS` (24) и `REMIND_MAX` (1) — через сколько часов молчания
+  напомнить назначенному и сколько раз;
+- `ASSIGNMENT_SILENCE_HOURS` (3) — через сколько часов молчания напомнить ещё раз
+  и отправить кураторам карточку с кандидатами на замену;
+- `NOTIFICATION_TIMEZONE` (`Europe/Moscow`), `NOTIFICATION_START_HOUR` (9) и
+  `NOTIFICATION_END_HOUR` (21) — дневное окно отправок и отсчёт времени до служения.
 
 ## Блокировка Telegram провайдером
 

@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY *.py ./
+COPY handlers/ ./handlers/
 
 # база живёт в volume, а не в образе
 ENV DB_PATH=/data/media_bot.db

@@ -39,6 +39,7 @@ MAX_WEBHOOK_PATH = MAX_WEBHOOK_PATH.rstrip("/") or "/max/webhook"
 TG_POST_CHAT_ID = os.getenv("TG_POST_CHAT_ID", "")
 
 DB_PATH = os.getenv("DB_PATH", "media_bot.db")
+HEARTBEAT_FILE = os.getenv("HEARTBEAT_FILE", "/opt/media_bot/heartbeat")
 
 # Опциональный прокси для запросов к Telegram API (http://, https:// или socks5://
 # host:port) — на случай, если сеть до api.telegram.org у хостинга нестабильна.
@@ -57,6 +58,7 @@ NOTIFICATION_END_HOUR = int(os.getenv("NOTIFICATION_END_HOUR", "21"))
 
 # Как часто бот проверяет, кому пора напомнить (минуты)
 REMIND_CHECK_MINUTES = float(os.getenv("REMIND_CHECK_MINUTES", "30"))
+ASSIGNMENT_SILENCE_HOURS = float(os.getenv("ASSIGNMENT_SILENCE_HOURS", "3"))
 
 # За сколько минут до служения напомнить ответственному о незакрытом чек-листе
 CHECKLIST_REMIND_MINUTES = int(os.getenv("CHECKLIST_REMIND_MINUTES", "60"))
@@ -90,27 +92,14 @@ LEARN_WEIGHTS = {
 # 0 — учёбы нет, 1 — одно выученное предпочтение весит как одно служение.
 LEARN_INFLUENCE = float(os.getenv("LEARN_INFLUENCE", "0.7"))
 
-# Баллы: одно служение — один балл. Считаются за календарный месяц;
-# чем больше баллов, тем ниже приоритет в этом месяце (мягкий приоритет).
-
 
 @dataclass(frozen=True)
 class Role:
-    key: str        # внутренний ключ
-    emoji: str      # эмодзи в расписании
-    title: str      # как называется в расписании
-    slots: int      # сколько человек нужно
-    plural: str     # заголовок для нескольких человек
-    # False (обычная роль) — кандидаты ищутся среди СВОБОДНЫХ в этот день.
-    # True — наоборот, среди тех, кто и так уже занят другим служением в этот
-    # день (например «уборка»: нет смысла звать того, кто в этот день и не
-    # придёт на служение вовсе).
-    pick_from_serving: bool = False
-    # True — роль не заполняется из ростера/кандидатов вообще: куратор сам
-    # вписывает свободный текст (например, имя лидера группы прославления,
-    # которое меняется каждую неделю и не обязано быть в команде как человек
-    # с логином в Telegram). Бот такую роль не спрашивает и не подтверждает.
-    text_input: bool = False
+    key: str
+    emoji: str
+    title: str
+    slots: int
+    plural: str
 
 
 # Типовой набор ролей медиа-служения — используется только чтобы (а) засеять
@@ -122,8 +111,7 @@ DEFAULT_ROLES = [
     Role("camera",    "📹", "Оператор",   2, "Операторы"),
     Role("sound",     "🎧", "Звук",       1, "Звук"),
     Role("stream",    "🖥️", "Трансляция", 1, "Трансляция"),
-    Role("worship",   "🎤", "Группа прославления", 1, "Группа прославления",
-         text_input=True),
+    Role("worship",   "🎤", "Группа прославления", 1, "Группа прославления"),
     Role("words",     "🔠", "Слова",      1, "Слова"),
 ]
 

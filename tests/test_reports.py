@@ -10,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
 
 import auto
-import bot
 import db
 
 
@@ -36,7 +35,7 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_sends_previous_month_digest_once(self):
-        with patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+        with patch.object(auto, 'notify_team', new=AsyncMock()) as notify:
             self.assertEqual(await auto.monthly_reports(date_cls(2026, 11, 1)), [self.team])
             text = notify.await_args.args[1]
             self.assertIn('Тест', text)
@@ -55,7 +54,7 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
         db.set_checklist_mark(item, schedule['id'], 'issue', 42)
         db.mark_checklist_sent(checklist, schedule['id'], 42)
 
-        with patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+        with patch.object(auto, 'notify_team', new=AsyncMock()) as notify:
             await auto.monthly_reports(date_cls(2026, 11, 1))
 
         text = notify.await_args.args[1]
@@ -65,12 +64,12 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('с проблемами 1', text)
 
     async def test_catches_up_on_the_second_day(self):
-        with patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+        with patch.object(auto, 'notify_team', new=AsyncMock()) as notify:
             self.assertEqual(await auto.monthly_reports(date_cls(2026, 11, 2)), [self.team])
         notify.assert_awaited_once()
 
     async def test_does_nothing_after_the_third_day(self):
-        with patch.object(bot, 'notify_team', new=AsyncMock()) as notify:
+        with patch.object(auto, 'notify_team', new=AsyncMock()) as notify:
             self.assertEqual(await auto.monthly_reports(date_cls(2026, 11, 4)), [])
         notify.assert_not_awaited()
 
