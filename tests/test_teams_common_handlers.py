@@ -13,7 +13,6 @@ os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import CommandObject
 
-import access
 import app
 import config
 import db
@@ -230,12 +229,6 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
         ))
         linked = db.add_person_by_tg_id(self.team, 700)
         self.assertIn('tg://user?id=700', notifier._person_display(linked))
-
-        past = (date.today() - timedelta(days=1)).isoformat()
-        sid = db.create_schedule(self.team, past)
-        db.put_assignment(sid, self.sound, 0, linked, 'confirmed')
-        self.assertFalse(access.can_mark_on_date(self.team, self.sound, sid, 700, past))
-        self.assertTrue(access.can_mark_on_date(self.team, self.sound, sid, 900, past))
 
 
 if __name__ == '__main__':

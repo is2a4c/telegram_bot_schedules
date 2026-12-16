@@ -17,7 +17,7 @@ Telegram update / MAX update
         ↓
 app.py: единственные Bot и Dispatcher
         ↓
-handlers/* или assignments.py / checklists.py: aiogram-роутер
+handlers/* или assignments.py: aiogram-роутер
         ├─ access.py: проверка прав и team_id
         ├─ scheduler.py / auto.py / mirror.py / max_post.py
         ├─ db.py → SQLite (WAL)
@@ -38,8 +38,7 @@ handlers/* или assignments.py / checklists.py: aiogram-роутер
 | `access.py` | права (`can_*`, `role_scope`), HTML-экранирование, `require_team` и `require_schedule_team` |
 | `notifier.py` | отправка сообщений кураторам и участникам без бизнес-правил |
 | `assignments.py` | личные вопросы, предложения куратора (`polls`), ответы, замены, напоминания, `publish_schedule()` и `sync_published_schedule()` |
-| `checklists.py` | правила, представления и фоновые отправки/контроль чек-листов |
-| `handlers/` | aiogram-роутеры экранов: `schedules`, `people`, `teams`, `checklists`, `autopilot`, `common`, `maxpost` |
+| `handlers/` | aiogram-роутеры экранов: `schedules`, `people`, `teams`, `autopilot`, `common`, `maxpost` |
 | `config.py` | чтение env, таймауты, параметры обучения, `DEFAULT_ROLES` только для старта и миграций |
 | `db.py` | схема SQLite, идемпотентные миграции, SQL-запросы и транзакции |
 | `scheduler.py` | min-cost max-flow распределение слотов, ранжирование кандидатов, текст расписания |
@@ -56,7 +55,7 @@ handlers/* или assignments.py / checklists.py: aiogram-роутер
 
 Команда — корневая граница данных. Ростер, роли, навыки, расписания, назначения,
 сигналы обучения и настройки относятся к конкретной команде. Некоторые связи идут
-через `role_id`, `schedule_id` или `checklist_id`, поэтому наличие `team_id` в
+через `role_id` или `schedule_id`, поэтому наличие `team_id` в
 конкретной таблице не является обязательным.
 
 Права проверяются в `bot.py`:
@@ -84,7 +83,6 @@ handlers/* или assignments.py / checklists.py: aiogram-роутер
 - `schedules`, `assignments`, `declines` — расписание, ответственные и стажёры ролей;
 - `polls`, `deferred_questions` — дополнительные предложения кандидатам и отложенные сообщения;
 - `signals` — ручные правки, подтверждения и отказы для обучения;
-- `checklists`, `checklist_items`, `checklist_marks`, `checklist_sends` — чек-листы и их история;
 - `settings`, `app_settings` — настройки команды и приложения;
 - `mirror_map`, `editors` — защита зеркала от повторов и глобальные редакторы.
 
@@ -141,8 +139,6 @@ handlers/* или assignments.py / checklists.py: aiogram-роутер
 
 - `background_loop()` — раз в `REMIND_CHECK_MINUTES` отправляет отложенные
   вопросы и напоминания, эскалирует молчащие назначения и вызывает `auto.tick()`;
-- `checklist_loop()` — каждые 30 секунд отправляет чек-листы, напоминания,
-  эскалации, итоги и уведомления о сбоях;
 - `heartbeat_loop()` — раз в минуту проверяет связь с Telegram и обновляет
   heartbeat-файл для внешнего watchdog;
 - `mirror.poll_max()` или `mirror.start_webhook()` — приём MAX-обновлений, если
@@ -151,7 +147,7 @@ handlers/* или assignments.py / checklists.py: aiogram-роутер
 Все автоматические исходящие сообщения ограничены окном `notifications.py`.
 Ручные ответы на команды и кнопки доступны круглосуточно. Повторная отправка
 ограничивается состоянием в SQLite; `_answer_lock`, `_poll_lock` и
-`_checklist_lock` защищают конкурентные переходы внутри процесса.
+защищают конкурентные переходы внутри процесса.
 
 ## Где вносить изменения
 
@@ -165,7 +161,7 @@ handlers/* или assignments.py / checklists.py: aiogram-роутер
 | Напоминания | `notifications.py`, `assignments.py` | `tests/test_notifications.py` |
 | MAX и зеркало | `max_post.py`, `mirror.py`, `handlers/maxpost.py` | `tests/test_max_post.py`, `tests/test_mirror.py` |
 | Права редакторов | `access.py`, `handlers/maxpost.py`, `db.py` | `tests/test_editors.py` |
-| Чек-листы, приоритет людей | `checklists.py`, `handlers/checklists.py`, `handlers/teams.py`, `db.py` | `tests/test_checklists.py`, `tests/test_priority.py` |
+| Приоритет людей | `handlers/teams.py`, `db.py` | `tests/test_priority.py` |
 
 При добавлении env-настройки обнови `config.py` и `.env.example`; значения по
 умолчанию не дублируй в других документах. При изменении поведения обнови

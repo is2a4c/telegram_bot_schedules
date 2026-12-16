@@ -1,6 +1,5 @@
 """Права доступа, HTML-экранирование и проверка команды из FSM или callback."""
 import html
-from datetime import date as date_cls
 from typing import Optional, Union
 
 from aiogram.types import CallbackQuery, Message
@@ -58,48 +57,6 @@ def can_view(team_id: int, user_id: int) -> bool:
 def can_manage_role(team_id: int, role_key: str, user_id: int) -> bool:
     scope = role_scope(team_id, user_id)
     return scope is None or role_key in scope
-
-
-def can_edit_checklist(team_id: int, role: Optional[str], user_id: int) -> bool:
-    """Создавать/менять чек-лист: куратор команды — любой, куратор роли — свой."""
-    if role is None:
-        return can_manage(team_id, user_id)
-    return can_manage_role(team_id, role, user_id)
-
-
-def can_see_checklist(team_id: int, role: Optional[str], user_id: int) -> bool:
-    scope = role_scope(team_id, user_id)
-    if scope is None:
-        return True
-    return bool(role and role in scope)
-
-
-def can_mark_checklist(
-    team_id: int, role: Optional[str], schedule_id: Optional[int], user_id: int
-) -> bool:
-    """Отмечать пункты: куратор (команды/роли) и тот, кто стоит на роли в этот день."""
-    if can_edit_checklist(team_id, role, user_id):
-        return True
-    if schedule_id is None:
-        return False
-    return any(
-        a["tg_id"] == user_id
-        and a["status"] in ("pending", "confirmed")
-        and (role is None or a["role"] == role)
-        for a in db.assignments_of(schedule_id)
-    )
-
-
-def can_mark_on_date(
-    team_id: int, role: Optional[str], schedule_id: Optional[int],
-    user_id: int, iso: Optional[str],
-) -> bool:
-    """Отметки на прошлую дату — только у куратора: история не переписывается."""
-    if not can_mark_checklist(team_id, role, schedule_id, user_id):
-        return False
-    if iso and iso < date_cls.today().isoformat():
-        return can_edit_checklist(team_id, role, user_id)
-    return True
 
 
 def has_console_access(user_id: int) -> bool:

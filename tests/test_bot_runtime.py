@@ -93,7 +93,6 @@ class BotRuntimeTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot, 'ADMINS', (900,)),
             patch.object(app.bot, 'get_me', new=AsyncMock(side_effect=RuntimeError('offline'))),
             patch.object(bot, 'background_loop', return_value=None),
-            patch.object(bot, 'checklist_loop', return_value=None),
             patch.object(bot, 'heartbeat_loop', return_value=None),
             patch.object(bot.mirror, 'webhook_url', return_value='https://example.test/hook'),
             patch.object(bot.mirror, 'webhook_problem', return_value='bad host'),
@@ -115,7 +114,6 @@ class BotRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return_value=SimpleNamespace(username='media_test_bot')
             )),
             patch.object(bot, 'background_loop', return_value=None),
-            patch.object(bot, 'checklist_loop', return_value=None),
             patch.object(bot, 'heartbeat_loop', return_value=None),
             patch.object(bot.mirror, 'webhook_url', return_value=''),
             patch.object(bot.mirror, 'webhook_mode', return_value=False),

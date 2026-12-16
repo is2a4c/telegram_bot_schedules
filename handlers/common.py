@@ -19,7 +19,6 @@ from access import (
     is_superadmin, require_team, show_teams_screen,
 )
 from app import bot
-from checklists import person_checklist_buttons
 from config import ASSIGNMENT_SILENCE_HOURS, LEARN_HALF_LIFE_DAYS
 from notifications import local_now
 
@@ -68,12 +67,6 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject 
         db.add_editor(u.id, u.first_name, u.username)  # имя могло измениться
     if has_console_access(u.id):
         await show_teams_screen(message, u.id)
-        with_checklists = person_checklist_buttons(u.id)
-        if with_checklists:
-            await message.answer(
-                "📋 Твои чек-листы на служения:",
-                reply_markup=kb.person_checklists(with_checklists),
-            )
         return
     if row:
         row = db.get_person(row["id"])
@@ -82,13 +75,11 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject 
                 db.role_by_key(row["team_id"], s["role"]) for s in db.skills_of(row["id"])
             ) if role
         )
-        with_checklists = person_checklist_buttons(u.id)
         await message.answer(
             f"Привет, {esc(row['name'])}! Я тебя записал.\n"
             f"Твои служения: {names or 'пока не назначены'}.\n"
             f"{personal_priority_text(row['team_id'], row['id'])}\n\n"
             "Когда будет расписание — напишу и спрошу, сможешь ли ты.",
-            reply_markup=kb.person_checklists(with_checklists) if with_checklists else None,
         )
     else:
         await message.answer(
