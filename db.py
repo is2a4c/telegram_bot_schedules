@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS roles (
     slots      INTEGER NOT NULL DEFAULT 1,
     plural     TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    combine    INTEGER NOT NULL DEFAULT 0,
     UNIQUE (team_id, key)
 );
 CREATE INDEX IF NOT EXISTS idx_roles_team ON roles(team_id);
@@ -241,6 +242,9 @@ def init():
             )
         if "assignment_id" not in poll_cols:
             c.execute("ALTER TABLE polls ADD COLUMN assignment_id INTEGER")
+        role_cols = {r["name"] for r in c.execute("PRAGMA table_info(roles)")}
+        if "combine" not in role_cols:
+            c.execute("ALTER TABLE roles ADD COLUMN combine INTEGER NOT NULL DEFAULT 0")
     _migrate_to_teams()
     # Новые колонки добавляем после _migrate_to_teams(): иначе _rebuild_schedules
     # пересоздаёт старую таблицу без team_id и теряет эти колонки до перезапуска.
@@ -681,7 +685,7 @@ def roles_for_team(team_id: int) -> list[Role]:
             "SELECT * FROM roles WHERE team_id = ? ORDER BY sort_order, id", (team_id,)
         ).fetchall()
     return [
-        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"])
+        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["combine"]))
         for r in rows
     ]
 
@@ -692,7 +696,7 @@ def role_by_key(team_id: int, key: str) -> Optional[Role]:
             "SELECT * FROM roles WHERE team_id = ? AND key = ?", (team_id, key)
         ).fetchone()
     return (
-        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"])
+        Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["combine"]))
         if r else None
     )
 
@@ -747,14 +751,20 @@ def update_role(
         )
 
 
-def delete_role(team_id: int, key: str):
-    """Убрать роль из настроек команды.
+def toggle_role_combine(team_id: int, key: str) -> Optional[bool]:
+    role = role_by_key(team_id, key)
+    if not role:
+        return None
+    new_value = not role.combine
+    with conn() as c:
+        c.execute(
+            "UPDATE roles SET combine = ? WHERE team_id = ? AND key = ?",
+            (1 if new_value else 0, team_id, key),
+        )
+    return new_value
 
-    Прошлые назначения и навыки с этим ключом не трогаем (та же логика, что
-    и при удалении человека) — просто роль больше не предлагается и не
-    попадает в новые расписания. Кураторы этой роли снимаются — курировать
-    больше нечего.
-    """
+
+def delete_role(team_id: int, key: str):
     with conn() as c:
         c.execute("DELETE FROM roles WHERE team_id = ? AND key = ?", (team_id, key))
         c.execute("DELETE FROM role_curators WHERE team_id = ? AND role = ?", (team_id, key))

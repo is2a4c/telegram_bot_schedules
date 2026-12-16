@@ -249,11 +249,16 @@ async def offer_candidate(
         )
         if not target or target["status"] not in {"pending", "vacant"}:
             return False
-        if any(
-            a["person_id"] == person_id and a["id"] != target["id"]
-            and (a["status"] == "confirmed" or a["reserved"])
-            for a in rows
-        ):
+        role = db.role_by_key(sched["team_id"], role_key)
+        for a in rows:
+            if not (a["person_id"] == person_id and a["id"] != target["id"]
+                    and (a["status"] == "confirmed" or a["reserved"])):
+                continue
+            if a["role"] == role_key:
+                return False
+            other_role = db.role_by_key(sched["team_id"], a["role"])
+            if role and role.combine or other_role and other_role.combine:
+                continue
             return False
         existing = db.poll_for(schedule_id, role_key, person_id, kind)
         if existing and existing["status"] == "pending":
@@ -340,6 +345,9 @@ def _clear_provisional(sched, person_id: int, keep_assignment_id: int) -> list:
     for a in db.assignments_of(sched["id"]):
         if (a["id"] != keep_assignment_id and a["person_id"] == person_id
                 and a["status"] == "pending" and not a["reserved"]):
+            role = db.role_by_key(sched["team_id"], a["role"])
+            if role and role.combine:
+                continue
             db.put_assignment(
                 sched["id"], a["role"], a["slot"], None, "vacant", kind=a["kind"],
             )
@@ -349,9 +357,17 @@ def _clear_provisional(sched, person_id: int, keep_assignment_id: int) -> list:
 
 def busy_conflict(sched, role_key: str, person_id: int,
                    except_id: Optional[int] = None) -> Optional[str]:
+    target_role = db.role_by_key(sched["team_id"], role_key)
     for a in db.assignments_of(sched["id"]):
         if (a["person_id"] != person_id or a["id"] == except_id
                 or (a["status"] != "confirmed" and not a["reserved"])):
+            continue
+        if a["role"] == role_key:
+            return "Ты уже занят(а) другим служением в этот день."
+        if target_role and target_role.combine:
+            continue
+        other_role = db.role_by_key(sched["team_id"], a["role"])
+        if other_role and other_role.combine:
             continue
         return "Ты уже занят(а) другим служением в этот день."
     return None

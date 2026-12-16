@@ -91,6 +91,7 @@ class Role:
     title: str
     slots: int
     plural: str
+    combine: bool = False
 
 
 # Типовой набор ролей медиа-служения — используется только чтобы (а) засеять

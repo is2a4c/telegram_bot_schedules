@@ -487,8 +487,10 @@ def team_delete_confirm(team_id: int) -> InlineKeyboardMarkup:
 def roles_menu(team_id: int) -> InlineKeyboardMarkup:
     rows = []
     for r in db.roles_for_team(team_id):
+        combine = "🤝 Совмещать" if r.combine else "🚫 Не совмещать"
         rows.append([
             btn(f"{r.emoji} {r.title} ({r.slots})", f"tm:{team_id}:role_edit:{r.key}"),
+            btn(combine, f"tm:{team_id}:role_combine:{r.key}"),
             btn("🗑", f"tm:{team_id}:role_del:{r.key}"),
         ])
     rows.append([btn("➕ Добавить роль", f"tm:{team_id}:role_add")])

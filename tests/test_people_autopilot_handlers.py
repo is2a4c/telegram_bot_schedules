@@ -90,7 +90,7 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         db.add_role_curator(self.team, self.words, 555)
         cb = FakeCallback(555, f'sk:{self.lead}:{self.sound}')
         await people_handler.cb_skill(cb)
-        self.assertEqual(cb.answers, [])
+        self.assertEqual(cb.answers, [('Это не твоя роль', True)])
         self.assertEqual(db.skill_level(self.lead, self.sound), 'responsible')
 
     async def test_toggle_active_and_sync_identities(self):

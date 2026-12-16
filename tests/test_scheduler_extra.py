@@ -43,6 +43,29 @@ class SchedulerExtraTests(unittest.TestCase):
         self.path_patch.stop()
         self.tmp.cleanup()
 
+    def test_combine_role_assigns_person_already_serving(self):
+        db.drop_skill(self.b, self.sound)
+        db.drop_skill(self.c, self.sound)
+        db.drop_skill(self.d, self.clean)
+        db.set_skill(self.a, self.clean, 'responsible')
+
+        sid = scheduler.build_draft(self.team, self.iso)
+        rows = db.assignments_of(sid)
+        clean_row = next(r for r in rows if r['role'] == self.clean)
+        self.assertEqual(clean_row['status'], 'vacant')
+        self.assertIsNone(clean_row['person_id'])
+
+        db.toggle_role_combine(self.team, self.clean)
+        sid = scheduler.build_draft(self.team, self.iso)
+        rows = db.assignments_of(sid)
+        clean_row = next(r for r in rows if r['role'] == self.clean)
+        sound_people = {
+            r['person_id'] for r in rows
+            if r['role'] == self.sound and r['person_id']
+        }
+        self.assertIsNotNone(clean_row['person_id'])
+        self.assertIn(clean_row['person_id'], sound_people)
+
     def test_parse_date_accepts_three_formats(self):
         self.assertEqual(scheduler.parse_date('2026-12-06'), '2026-12-06')
         self.assertEqual(scheduler.parse_date('06.12.2026'), '2026-12-06')
