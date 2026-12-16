@@ -63,7 +63,7 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         await people_handler.cb_list(cb, FakeState({'team_id': self.team}))
         self.assertEqual(cb.message.edit_text.await_args.args[0], people_handler.ROSTER_TEXT)
 
-    async def test_person_card_skill_cycle_and_single_trainee_limit(self):
+    async def test_person_card_skill_cycle_and_trainee_switch(self):
         cb = FakeCallback(900, f'pp:{self.lead}')
         await people_handler.cb_person(cb, FakeState())
         self.assertIn('Аня', cb.message.edit_text.await_args.args[0])
@@ -78,10 +78,12 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         await people_handler.cb_skill(FakeCallback(900, f'sk:{self.lead}:{self.sound}'))
 
         limited = db.add_person(self.team, 'Лена', None, [('words', 'trainee')])
-        err_cb = FakeCallback(900, f'sk:{limited}:{self.sound}')
-        await people_handler.cb_skill(err_cb)
-        await people_handler.cb_skill(err_cb)
-        self.assertTrue(err_cb.answers[-1][1])
+        switch_cb = FakeCallback(900, f'sk:{limited}:{self.sound}')
+        await people_handler.cb_skill(switch_cb)
+        await people_handler.cb_skill(switch_cb)
+        self.assertFalse(switch_cb.answers[-1][1])
+        self.assertEqual(db.skill_level(limited, self.sound), 'trainee')
+        self.assertIsNone(db.skill_level(limited, self.words))
 
     async def test_skill_cycle_denied_for_foreign_role_curator(self):
         db.add_person_by_tg_id(self.team, 555)

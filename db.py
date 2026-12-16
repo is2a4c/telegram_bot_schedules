@@ -1186,12 +1186,12 @@ def set_skill(person_id: int, role: str, mastery: str):
         raise ValueError("Неизвестный уровень навыка")
     with conn() as c:
         if mastery == "trainee":
-            current = c.execute(
-                "SELECT role FROM skills WHERE person_id = ? AND mastery = 'trainee'",
-                (person_id,),
-            ).fetchone()
-            if current and current["role"] != role:
-                raise ValueError("Человек уже обучается в другой роли")
+            # Обучение возможно только в одной роли: перевод в стажёры другой
+            # роли снимает прежнюю, а не блокирует переключение.
+            c.execute(
+                "DELETE FROM skills WHERE person_id = ? AND mastery = 'trainee' AND role != ?",
+                (person_id, role),
+            )
         c.execute(
             """INSERT INTO skills (person_id, role, mastery)
                VALUES (?, ?, ?)
