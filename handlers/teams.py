@@ -148,6 +148,7 @@ def service_time_view(team_id: int) -> tuple:
 @router.callback_query(F.data == "team_add")
 async def cb_team_add(cb: CallbackQuery, state: FSMContext):
     if not is_superadmin(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(TeamForm.waiting_name)
     await cb.message.edit_text(
@@ -204,6 +205,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     if action is None:
         uid = cb.from_user.id
         if not can_view(team_id, uid):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         team = db.get_team(team_id)
         if not team:
@@ -227,6 +229,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     if action == "cat":
         uid = cb.from_user.id
         if not can_view(team_id, uid):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         full = role_scope(team_id, uid) is None
         if arg == "work":
@@ -250,6 +253,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action in ("priority", "points"):
         if not can_view(team_id, cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         await cb.message.edit_text(
             priority_text(team_id),
@@ -262,6 +266,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action in ("rcur", "rcur_role", "rcur_add", "rcur_del"):
         if not can_manage(team_id, cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         if action == "rcur":
             await cb.message.edit_text(
@@ -297,6 +302,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "roles":
         if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         await cb.message.edit_text(
             "<b>Роли команды</b>\nЖми на роль, чтобы поменять эмодзи/название/кол-во "
@@ -309,6 +315,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "role_add":
         if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         await state.set_state(RoleForm.waiting)
         await state.update_data(team_id=team_id, role_key=None)
@@ -318,6 +325,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "role_edit":
         if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         role = db.role_by_key(team_id, arg)
         if not role:
@@ -335,6 +343,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "role_del":
         if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         role = db.role_by_key(team_id, arg)
         if not role:
@@ -356,6 +365,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "curator":
         if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         await state.set_state(CuratorForm.waiting)
         await state.update_data(team_id=team_id)
@@ -365,6 +375,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "service_time":
         if not can_manage(team_id, cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         if len(parts) > 3 and parts[3].isdigit() and 0 <= int(parts[3]) <= 6:
             weekday = int(parts[3])
@@ -387,6 +398,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "service_time_clear":
         if not can_manage(team_id, cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         if not (len(parts) > 3 and parts[3] == "yes"):
             await cb.message.edit_text(
@@ -405,6 +417,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "group":
         if not can_manage(team_id, cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         username = await ensure_bot_username()
         if not username:
@@ -442,6 +455,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "del":
         if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
             return
         team = db.get_team(team_id)
         if not team:
@@ -459,6 +473,8 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         )
         await cb.answer()
         return
+
+    await cb.answer()
 
 
 @router.message(RoleForm.waiting)

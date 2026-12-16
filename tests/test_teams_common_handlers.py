@@ -196,14 +196,18 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
         await common_handler.cmd_start(admin_msg, FakeState())
         self.assertIn('Медиа-расписание', admin_msg.answers[-1][0])
 
-        for exc in (
-            TelegramBadRequest(method=SimpleNamespace(), message='query is too old'),
-            TelegramBadRequest(method=SimpleNamespace(), message='message is not modified'),
-            TelegramNetworkError(method=SimpleNamespace(), message='timeout'),
+        stale = FakeCallback(900, 'menu')
+        not_modified = FakeCallback(900, 'menu')
+        network = FakeCallback(900, 'menu')
+        for exc, cb in (
+            (TelegramBadRequest(method=SimpleNamespace(), message='query is too old'), stale),
+            (TelegramBadRequest(method=SimpleNamespace(), message='message is not modified'), not_modified),
+            (TelegramNetworkError(method=SimpleNamespace(), message='timeout'), network),
         ):
-            cb = FakeCallback(900, 'menu')
             event = SimpleNamespace(exception=exc, update=SimpleNamespace(callback_query=cb))
             self.assertTrue(await common_handler.on_error(event))
+        self.assertEqual(not_modified.answers, [(None, False)])
+        self.assertTrue(network.answers)
 
     async def test_notifier_and_access_helpers(self):
         sent = []

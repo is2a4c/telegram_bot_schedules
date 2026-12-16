@@ -176,3 +176,5 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         )
         await cb.answer()
         return
+
+    await cb.answer()
