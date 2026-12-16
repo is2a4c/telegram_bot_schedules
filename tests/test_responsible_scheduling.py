@@ -39,14 +39,15 @@ class ResponsibleSchedulingTests(unittest.TestCase):
         db.set_schedule_status(sid, 'published')
         return sid
 
-    def test_skills_require_explicit_mastery_and_trainee_is_unique(self):
+    def test_skills_require_explicit_mastery_and_trainee_moves_between_roles(self):
         person = db.add_person(self.team, 'Аня', None, [('sound', 'responsible')])
         self.assertEqual(db.skill_level(person, self.sound), 'responsible')
 
         db.set_skill(person, self.sound, 'trainee')
         self.assertEqual(db.skill_level(person, self.sound), 'trainee')
-        with self.assertRaises(ValueError):
-            db.set_skill(person, self.words, 'trainee')
+        db.set_skill(person, self.words, 'trainee')
+        self.assertEqual(db.skill_level(person, self.words), 'trainee')
+        self.assertIsNone(db.skill_level(person, self.sound))
         with self.assertRaises(ValueError):
             db.set_skill(person, self.sound, True)
 
