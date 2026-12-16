@@ -1,6 +1,7 @@
 """Создание и настройка команд, ролей, кураторов и времени начала служения."""
 import logging
-from datetime import date as date_cls, timedelta
+import re
+from typing import Optional
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -12,7 +13,6 @@ import keyboards as kb
 import scheduler
 from access import can_manage, can_view, esc, is_superadmin, role_scope, show_teams_screen
 from app import bot
-from checklists import checklist_rule_ok, parse_clock
 from config import DEFAULT_ROLES
 from handlers.common import PENDING_GROUP_LINK, ensure_bot_username, group_link_url
 from handlers.people import WHO_HELP, resolve_tg_id
@@ -20,6 +20,21 @@ from notifications import local_now
 
 log = logging.getLogger("media_bot")
 router = Router()
+
+
+def parse_clock(text: str) -> Optional[str]:
+    """«9:30», «09.30», «930» -> «09:30»."""
+    raw = (text or "").strip()
+    match = re.fullmatch(r"(\d{1,2})[:.](\d{2})", raw)
+    if not match and re.fullmatch(r"\d{3,4}", raw):
+        raw = raw[:-2] + ":" + raw[-2:]
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if not match:
+        return None
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if hours > 23 or minutes > 59:
+        return None
+    return f"{hours:02d}:{minutes:02d}"
 
 CURATOR_HELP = "<b>Назначить куратора</b>\n\n" + WHO_HELP
 
@@ -125,8 +140,7 @@ def service_time_view(team_id: int) -> tuple:
         lines.append(f"{kb.WEEKDAYS[weekday]}: {value}{marker}")
     lines += [
         "",
-        "• — дни служений из автопилота. От этого времени автопилот считает "
-        "публикацию, а чек-листы — правило «за N минут».",
+        "• — дни служений из автопилота. От этого времени автопилот считает публикацию.",
     ]
     return "\n".join(lines), kb.service_time_menu(team_id, times, days)
 
@@ -216,7 +230,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             return
         full = role_scope(team_id, uid) is None
         if arg == "work":
-            text = "<b>📅 Служения</b>\n\nРасписания, чек-листы и приоритет людей."
+            text = "<b>📅 Служения</b>\n\nРасписания и приоритет людей."
             markup = kb.team_work_menu(team_id)
         elif arg == "team":
             text = "<b>👥 Команда</b>\n\nЛюди, роли и кураторы."
@@ -361,7 +375,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
                 f"<b>Начало служения · {kb.WEEKDAYS[weekday]}</b>\n"
                 f"Сейчас: {current or 'не задано'}.\n\n"
                 "Пришли время как ЧЧ:ММ, например 10:00. От него автопилот считает "
-                "публикацию, а чек-листы — «за N минут». «выкл» — убрать этот день.",
+                "публикацию. «выкл» — убрать этот день.",
                 reply_markup=kb.cancel_to(f"tm:{team_id}:service_time"),
             )
             await cb.answer()
@@ -375,18 +389,10 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         if not can_manage(team_id, cb.from_user.id):
             return
         if not (len(parts) > 3 and parts[3] == "yes"):
-            broken = [
-                c["title"] for c in db.checklists_for_team(team_id)
-                if c["send_before"] is not None
-            ]
-            text = "Убрать время начала служения для всех дней?"
-            if broken:
-                text += (
-                    "\n\n⚠️ Чек-листы «за N минут» перестанут отправляться: "
-                    + ", ".join(esc(title) for title in broken[:5])
-                    + ("…" if len(broken) > 5 else "")
-                )
-            await cb.message.edit_text(text, reply_markup=kb.service_time_clear_confirm(team_id))
+            await cb.message.edit_text(
+                "Убрать время начала служения для всех дней?",
+                reply_markup=kb.service_time_clear_confirm(team_id),
+            )
             await cb.answer()
             return
         db.set_setting(team_id, "service_start_time", "")
@@ -528,20 +534,6 @@ async def on_service_time(message: Message, state: FSMContext):
             return
         db.set_service_start(team_id, weekday, hhmm)
         note = f"{kb.WEEKDAYS[weekday]}: начало в {hhmm}."
-    if weekday in db.service_days(team_id):
-        today = date_cls.today()
-        probe = (today + timedelta(days=(weekday - today.weekday()) % 7)).isoformat()
-        start = db.service_start_for(team_id, probe)
-        broken = [
-            c["title"] for c in db.checklists_for_team(team_id)
-            if c["send_before"] is not None and not checklist_rule_ok(c, start)
-        ]
-        if broken:
-            note += (
-                "\n\n⚠️ У чек-листов «за N минут» время не попадает в окно "
-                "отправки: " + ", ".join(esc(title) for title in broken[:5])
-                + ("…" if len(broken) > 5 else "") + ". Открой их и поправь правило."
-            )
     await state.clear()
     await state.update_data(team_id=team_id)
     text, markup = service_time_view(team_id)

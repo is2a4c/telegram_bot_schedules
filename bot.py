@@ -9,7 +9,6 @@ import db
 import mirror
 from app import HEARTBEAT, bot, dp
 from assignments import escalate_silent_assignments, flush_deferred_questions, run_reminders
-from checklists import checklist_loop
 from config import (
     ADMINS, BOT_TOKEN, POLLING_TIMEOUT, REMIND_AFTER_HOURS, REMIND_CHECK_MINUTES, REMIND_MAX,
 )
@@ -81,7 +80,6 @@ async def main():
         REMIND_AFTER_HOURS, REMIND_MAX, REMIND_CHECK_MINUTES,
     )
     asyncio.create_task(background_loop())
-    asyncio.create_task(checklist_loop())
     asyncio.create_task(heartbeat_loop())
     webhook_runner = webhook_worker = None
     if mirror.webhook_url() and mirror.webhook_problem():

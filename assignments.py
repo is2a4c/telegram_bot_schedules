@@ -114,7 +114,7 @@ async def _ask_person(assignment_id: int) -> bool:
     try:
         msg = await bot.send_message(
             a["tg_id"], text,
-            reply_markup=kb.ask_keyboard(assignment_id, db.has_checklists(a["team_id"], a["role"])),
+            reply_markup=kb.ask_keyboard(assignment_id),
         )
     except Exception as e:
         log.warning("не отправил %s: %s", a["name"], e)
@@ -289,7 +289,7 @@ async def escalate_silent_assignments(
                 a["tg_id"],
                 f"Напоминаю: ты назначен на {scheduler.human_date(a['date'])}. "
                 "Подтверди участие, если сможешь.",
-                reply_markup=kb.ask_keyboard(a["id"], db.has_checklists(a["team_id"], a["role"])),
+                reply_markup=kb.ask_keyboard(a["id"]),
             )
         except Exception as e:
             log.warning("не отправил эскалацию %s: %s", a["id"], e)
@@ -526,15 +526,9 @@ async def _confirm_assignment(a, cb: CallbackQuery, winner_poll_id: Optional[int
         sched, a["role"], a["person_id"],
         winner_poll_id=winner_poll_id, target_assignment_id=a["id"],
     )
-    markup = (
-        kb.assignment_checklists(a["id"])
-        if db.has_checklists(a["team_id"], a["role"]) else None
-    )
-    kwargs = {"reply_markup": markup} if markup else {}
     try:
         await cb.message.edit_text(
             f"{cb.message.html_text}\n\n✅ Записал: ты служишь <b>{title}</b> {human}. Спасибо!",
-            **kwargs,
         )
     except TelegramBadRequest:
         pass
@@ -690,7 +684,7 @@ async def _handle_answer(cb: CallbackQuery):
     await ask_next_replacement(a["schedule_id"], a["role"], a["slot"], a["kind"])
 
 
-async def _send_reminder_batch(rows, callback_prefix: str, with_checklists: bool = False):
+async def _send_reminder_batch(rows, callback_prefix: str):
     lines = [f"{esc(rows[0]['name'])}, напоминаю про служение 🙏", ""]
     buttons = []
     for row in rows:
@@ -702,10 +696,6 @@ async def _send_reminder_batch(rows, callback_prefix: str, with_checklists: bool
             InlineKeyboardButton(text=f"✅ {label}", callback_data=f"{callback_prefix}:{row['id']}:yes"),
             InlineKeyboardButton(text=f"❌ {title}", callback_data=f"{callback_prefix}:{row['id']}:no"),
         ])
-        if with_checklists and db.has_checklists(row["team_id"], row["role"]):
-            buttons.append([InlineKeyboardButton(
-                text=f"📋 Чек-лист · {label}", callback_data=f"clr:{row['id']}"
-            )])
     lines.extend(["", "Ответь, пожалуйста — если не сможешь, я успею найти замену."])
     try:
         msg = await bot.send_message(
@@ -729,7 +719,7 @@ async def _send_reminder_batch(rows, callback_prefix: str, with_checklists: bool
 async def send_reminder(rows) -> bool:
     if not sending_allowed():
         return False
-    if await _send_reminder_batch(rows, "ans", with_checklists=True) is None:
+    if await _send_reminder_batch(rows, "ans") is None:
         return False
     now = local_now().isoformat(timespec="seconds")
     for a in rows:
@@ -967,11 +957,6 @@ async def notify_auto_assigned(schedule_id: int, unconfirmed: set[int]):
                 f"{scheduler.role_display(a['team_id'], a['role'])} на {scheduler.human_date(a['date'])}, "
                 "так как не успел ответить.",
             )
-            if db.has_checklists(a["team_id"], a["role"]):
-                await _notify_person(
-                    a["person_id"], "Чек-лист к служению:",
-                    reply_markup=kb.assignment_checklists(a["id"]),
-                )
 
 
 async def sync_published_schedule(schedule_id: int) -> bool:
