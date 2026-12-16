@@ -313,7 +313,9 @@ async def escalate_silent_assignments(
         await notify_team(
             a["team_id"],
             f"⚠️ {esc(a['name'])} молчит более {ASSIGNMENT_SILENCE_HOURS:g} ч. "
-            f"на {scheduler.human_date(a['date'])}. Можно предложить роль другим:",
+            f"на {scheduler.human_date(a['date'])} — роль "
+            f"«{esc(scheduler.role_display(a['team_id'], a['role']))}». "
+            "Можно предложить роль другим:",
             markup=kb.offer_candidates(
                 a["id"], a["role"], a["kind"], candidates, a["date"], a["team_id"]
             ),
@@ -723,9 +725,11 @@ async def _send_reminder_batch(rows, callback_prefix: str):
         return None
     for row in rows:
         if row["remind_count"] + 1 >= REMIND_MAX:
+            role = db.role_by_key(row["team_id"], row["role"])
+            role_text = f"{role.emoji} {role.title}" if role else row["role"]
             await notify_team(
                 row["team_id"],
-                f"🔔 {esc(row['name'])} молчит про «{esc(row['role'])}» на "
+                f"🔔 {esc(row['name'])} молчит про «{esc(role_text)}» на "
                 f"{scheduler.human_date(row['date'])}. Дальше не тревожу — стоит спросить лично.",
                 role=row["role"],
             )

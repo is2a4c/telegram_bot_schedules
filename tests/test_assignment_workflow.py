@@ -149,6 +149,7 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, 1)
         curator_messages = [x for x in self.sent if x[0] == 900]
         self.assertTrue(curator_messages)
+        self.assertIn('Звук', curator_messages[-1][1])
         markup = curator_messages[-1][2]['reply_markup']
         offer_data = next(
             b.callback_data for row in markup.inline_keyboard for b in row
