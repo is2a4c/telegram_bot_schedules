@@ -133,6 +133,13 @@ class KeyboardTests(unittest.TestCase):
         self.assertTrue(any('Звук: — пусто —' in t for t in texts))
         self.assertIn('➕ Стажёр', texts)
 
+    def test_slots_menu_back_returns_to_schedule_card(self):
+        markup = keyboards.slots_menu(self.team, self.iso)
+        self.assertEqual(
+            markup.inline_keyboard[-1][0].callback_data,
+            f'sc:{self.iso}:{self.team}',
+        )
+
     def test_service_days_menu_marks_selected_days(self):
         texts = button_texts(keyboards.days_menu(self.team))
         self.assertIn('✅ Ср', texts)

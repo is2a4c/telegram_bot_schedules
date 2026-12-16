@@ -231,7 +231,7 @@ def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKey
             seen_roles.add(a["role"])
             row.append(btn("➕ Стажёр", f"ta:{iso}:{a['role']}:{team_id}"))
         rows.append(row)
-    rows.append([back(f"ch:{iso}:{team_id}")])
+    rows.append([back(f"sc:{iso}:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

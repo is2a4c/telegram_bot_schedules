@@ -96,6 +96,7 @@ async def cb_person(cb: CallbackQuery, state: FSMContext):
     pid = int(cb.data.split(":")[1])
     p = db.get_person(pid)
     if not p or not can_view(p["team_id"], cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
         return
     # цель отмены RenamePerson — сбросить, иначе зависшее ожидание текста
     # перехватит следующее не связанное с формой сообщение
@@ -112,6 +113,7 @@ async def cb_skill(cb: CallbackQuery):
     pid = int(pid)
     p = db.get_person(pid)
     if not p or not can_manage_role(p["team_id"], role_key, cb.from_user.id):
+        await cb.answer("Это не твоя роль", show_alert=True)
         return
     st = kb.skill_state(pid, role_key)
     try:
@@ -137,6 +139,7 @@ async def cb_toggle_active(cb: CallbackQuery):
     pid = int(cb.data.split(":")[1])
     person = db.get_person(pid)
     if not person or not can_manage(person["team_id"], cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
         return
     db.set_active(pid, not person["active"])
     await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid, person["team_id"]))
@@ -290,6 +293,7 @@ async def cb_delete_person(cb: CallbackQuery):
     pid = int(parts[1])
     p = db.get_person(pid)
     if not p or not can_manage(p["team_id"], cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
         return
     if len(parts) > 2 and parts[2] == "yes":
         db.delete_person(pid)
@@ -314,6 +318,7 @@ async def cb_rename_start(cb: CallbackQuery, state: FSMContext):
     pid = int(cb.data.split(":")[1])
     p = db.get_person(pid)
     if not p or not can_manage(p["team_id"], cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(RenamePerson.waiting)
     await state.update_data(person_id=pid)

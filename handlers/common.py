@@ -91,6 +91,7 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject 
 @router.callback_query(F.data == "menu")
 async def cb_menu(cb: CallbackQuery, state: FSMContext):
     if not has_console_access(cb.from_user.id):
+        await cb.answer()
         return
     await state.set_state(None)  # цель отмены TeamForm — не оставлять висящее ожидание текста
     await show_teams_screen(cb, cb.from_user.id)
@@ -113,6 +114,7 @@ async def cb_publications(cb: CallbackQuery):
 @router.callback_query(F.data == "howto")
 async def cb_howto(cb: CallbackQuery):
     if not has_console_access(cb.from_user.id):
+        await cb.answer()
         return
     await cb.message.edit_text(
         HOWTO,
@@ -414,6 +416,12 @@ async def on_error(event: ErrorEvent):
             log.info("нажатие устарело — бот в тот момент не работал")
             return True
         if "message is not modified" in text:
+            cb = getattr(event.update, "callback_query", None)
+            if cb is not None:
+                try:
+                    await cb.answer()
+                except Exception:
+                    pass
             return True
     if isinstance(exc, TelegramNetworkError):
         # известная особенность этого хоста (см. deploy/README.md): сеть до
