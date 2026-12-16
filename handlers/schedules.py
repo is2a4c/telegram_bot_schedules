@@ -384,9 +384,8 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
         return
     if was != pid:
         db.add_signal("manual_add", pid, role_key, iso)
-    # ручной выбор куратора фиксируем как бронь, иначе его перебьёт первый ответивший
     db.put_assignment(
-        s["id"], role_key, slot, pid, "pending", reserved=True, kind=kind,
+        s["id"], role_key, slot, pid, "pending", kind=kind,
     )
     if current_assignment:
         assignment_id = current_assignment["id"]

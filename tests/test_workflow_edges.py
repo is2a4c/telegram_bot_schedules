@@ -590,6 +590,30 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cb.answers[-1][1])
         self.assertIn('уже занят', cb.answers[-1][0])
 
+    async def test_change_person_does_not_create_reservation(self):
+        sid = self.build()
+        build_rows = db.assignments_of(sid)
+        sound_row = next(
+            a for a in build_rows
+            if a['role'] == self.sound and a['kind'] == 'responsible'
+        )
+        replacement = next(
+            a for a in build_rows
+            if a['role'] == self.words and a['kind'] == 'responsible'
+        )
+        new_person = replacement['person_id'] if replacement['person_id'] != sound_row['person_id'] else self.lead
+        db.delete_role(self.team, self.words)
+        cb = FakeCallback(900, f'cp:{self.iso}:{self.sound}:responsible:0:{new_person}')
+        await schedules_handler.apply_change_person(cb, FakeState({'team_id': self.team}))
+
+        updated = next(
+            a for a in db.assignments_of(sid)
+            if a['role'] == self.sound and a['kind'] == 'responsible'
+        )
+        self.assertEqual(updated['person_id'], new_person)
+        self.assertEqual(updated['reserved'], 0)
+        self.assertEqual(updated['status'], 'pending')
+
 
 if __name__ == '__main__':
     unittest.main()
