@@ -441,6 +441,7 @@ async def ask_next_replacement(
             await sync_published_schedule(schedule_id)
             return True
         if any(q["assignment_id"] == a["id"] for q in db.deferred_questions()):
+            await sync_published_schedule(schedule_id)
             return False
         db.put_assignment(schedule_id, role_key, slot, None, "vacant", kind=kind)
     db.put_assignment(schedule_id, role_key, slot, None, "vacant", kind=kind)
@@ -597,7 +598,10 @@ async def _apply_poll_no(poll, cb: CallbackQuery):
         db.add_signal("decline", poll["person_id"], poll["role"], poll["date"])
     await cb.message.edit_text(f"❌ Понял, {human} тебя не ставим.")
     await cb.answer()
-    if not sched or db.pending_polls_for_role(sched["id"], poll["role"], poll["kind"]):
+    if not sched:
+        return
+    if db.pending_polls_for_role(sched["id"], poll["role"], poll["kind"]):
+        await sync_published_schedule(sched["id"])
         return
     for a in db.assignments_of(sched["id"]):
         if (a["role"] == poll["role"] and a["kind"] == poll["kind"]
@@ -992,21 +996,24 @@ async def _sync_published_schedule(schedule_id: int) -> bool:
                 text, chat_id=chat, message_id=message_id, parse_mode=None
             )
         except TelegramBadRequest as e:
-            if "message is not modified" in str(e).lower():
+            error = str(e).lower()
+            if "message is not modified" in error:
                 pass
-            else:
-                # Например, пост удалили в канале: отправляем заново и обновляем message_id.
+            elif "not found" in error or "message_id_invalid" in error:
+                # Пост удалили в канале: отправляем заново и обновляем message_id.
                 log.warning("пост расписания %s недоступен для правки (%s), отправляю новый", schedule_id, e)
                 msg = await bot.send_message(
                     chat, text, parse_mode=None, **publish_kwargs(sched["team_id"])
                 )
                 message_id = msg.message_id
+            else:
+                log.warning("не смог отредактировать расписание %s: %s", schedule_id, e)
+                return False
         except Exception as e:
+            # Не плодим новые посты в чате из-за временного сбоя: следующий
+            # ответ или изменение повторит правку существующего сообщения.
             log.warning("не смог отредактировать расписание %s: %s", schedule_id, e)
-            msg = await bot.send_message(
-                chat, text, parse_mode=None, **publish_kwargs(sched["team_id"])
-            )
-            message_id = msg.message_id
+            return False
     elif chat:
         msg = await bot.send_message(
             chat, text, parse_mode=None, **publish_kwargs(sched["team_id"])
@@ -1054,6 +1061,8 @@ async def _handle_cant_serve(message: Message):
                 if (a["role"] == poll["role"] and a["kind"] == poll["kind"]
                         and a["status"] == "vacant"):
                     await ask_next_replacement(sched["id"], poll["role"], a["slot"], poll["kind"])
+        elif sched:
+            await sync_published_schedule(sched["id"])
         return
 
     pending = [
