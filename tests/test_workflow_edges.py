@@ -179,17 +179,55 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         notified = {chat_id for chat_id, text, _ in self.sent if 'включён в расписание' in text}
         self.assertEqual(notified, participants)
 
-    async def test_sync_falls_back_to_new_message_when_edit_fails(self):
+    async def test_sync_falls_back_to_new_message_when_post_deleted(self):
+        from aiogram.exceptions import TelegramBadRequest
+
         db.set_setting(self.team, 'publish_chat', '-1001')
         sid = self.build()
         await assignments.publish_schedule(sid)
         old_message_id = db.get_schedule_by_id(sid)['published_message_id']
-        with patch.object(app.bot, 'edit_message_text', new=AsyncMock(side_effect=RuntimeError('no'))):
+        error = TelegramBadRequest(
+            method=SimpleNamespace(), message='Bad Request: message to edit not found'
+        )
+        with patch.object(app.bot, 'edit_message_text', new=AsyncMock(side_effect=error)):
             db.put_assignment(sid, self.sound, 0, self.other, 'confirmed')
             await assignments.sync_published_schedule(sid)
 
         new_message_id = db.get_schedule_by_id(sid)['published_message_id']
         self.assertNotEqual(old_message_id, new_message_id)
+
+    async def test_sync_does_not_send_duplicate_on_transient_edit_error(self):
+        db.set_setting(self.team, 'publish_chat', '-1001')
+        sid = self.build()
+        await assignments.publish_schedule(sid)
+        old_message_id = db.get_schedule_by_id(sid)['published_message_id']
+        self.sent.clear()
+        with patch.object(app.bot, 'edit_message_text', new=AsyncMock(side_effect=RuntimeError('no'))):
+            db.put_assignment(sid, self.sound, 0, self.other, 'confirmed')
+            self.assertFalse(await assignments.sync_published_schedule(sid))
+
+        self.assertFalse(any(chat_id == '-1001' for chat_id, _, _ in self.sent))
+        self.assertEqual(db.get_schedule_by_id(sid)['published_message_id'], old_message_id)
+
+    async def test_late_answer_edits_published_post_instead_of_sending_new(self):
+        db.set_setting(self.team, 'publish_chat', '-1001')
+        sid = self.build()
+        await assignments.publish_schedule(sid)
+        message_id = db.get_schedule_by_id(sid)['published_message_id']
+        trainee_row = next(
+            a for a in db.assignments_of(sid)
+            if a['role'] == self.sound and a['kind'] == 'trainee'
+        )
+        self.sent.clear()
+        self.edits.clear()
+
+        await assignments.on_answer(FakeCallback(203, f"ans:{trainee_row['id']}:no"))
+
+        self.assertTrue(any(
+            chat_id == '-1001' and mid == message_id
+            for chat_id, mid, _, _ in self.edits
+        ))
+        self.assertFalse(any(chat_id == '-1001' for chat_id, _, _ in self.sent))
 
     async def test_description_change_notifies_participants(self):
         db.set_setting(self.team, 'publish_chat', '-1001')
