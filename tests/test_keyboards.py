@@ -140,6 +140,14 @@ class KeyboardTests(unittest.TestCase):
             f'sc:{self.iso}:{self.team}',
         )
 
+    def test_roles_menu_toggles_combine(self):
+        markup = keyboards.roles_menu(self.team)
+        texts = button_texts(markup)
+        self.assertIn('🚫 Не совмещать', texts)
+        self.assertTrue(any(f'role_combine:{self.sound}' in (d or '') for d in callbacks(markup)))
+        db.toggle_role_combine(self.team, self.sound)
+        self.assertIn('🤝 Совмещать', button_texts(keyboards.roles_menu(self.team)))
+
     def test_service_days_menu_marks_selected_days(self):
         texts = button_texts(keyboards.days_menu(self.team))
         self.assertIn('✅ Ср', texts)

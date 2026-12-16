@@ -81,9 +81,11 @@ def _ranked_candidates(
 ) -> list[tuple]:
     gaps = db.service_gaps(team_id, iso_date)
     learned = learned_scores(team_id, role, iso_date)
+    role_obj = db.role_by_key(team_id, role)
+    allow_busy = bool(role_obj and role_obj.combine)
     candidates = []
     for p in db.people_for_role(team_id, role, mastery):
-        if p["id"] in busy or p["id"] in declined:
+        if p["id"] in declined or (p["id"] in busy and not allow_busy):
             continue
         cost = _soft_cost(gaps.get(p["id"], 0), learned.get(p["id"], 0))
         candidates.append((p, cost))
@@ -205,10 +207,11 @@ def _match_slots(
 
 
 def _responsible_slots(assignments: list, roles: list, keep_confirmed: bool) -> tuple[list, set]:
+    role_keys = {role.key for role in roles}
     fixed = {
         (a["role"], a["slot"]): a["person_id"]
         for a in assignments
-        if a["kind"] == "responsible" and a["person_id"]
+        if a["role"] in role_keys and a["kind"] == "responsible" and a["person_id"]
         and (a["reserved"] or (keep_confirmed and a["status"] == "confirmed"))
     }
     slots = [
@@ -225,18 +228,60 @@ def _responsible_slots(assignments: list, roles: list, keep_confirmed: bool) -> 
     return slots, busy
 
 
+def _fill_combine_slots(
+    schedule_id: int, team_id: int, iso_date: str, combine_roles: list,
+    declined: set, keep_confirmed: bool, confirm: bool,
+) -> list[str]:
+    """Заполнить роли с совмещением: их можно ставить и уже занятым в этот день."""
+    assignments = db.assignments_of(schedule_id)
+    missing = []
+    for role in combine_roles:
+        fixed = {
+            a["slot"]: a["person_id"] for a in assignments
+            if a["role"] == role.key and a["kind"] == "responsible" and a["person_id"]
+            and 0 <= a["slot"] < role.slots
+            and (a["reserved"] or (keep_confirmed and a["status"] == "confirmed"))
+        }
+        used = set(fixed.values())
+        for slot in range(role.slots):
+            if slot in fixed:
+                continue
+            candidates = rank_candidates(
+                team_id, role.key, iso_date, set(), declined | used, mastery="responsible",
+            )
+            person_id = candidates[0]["id"] if candidates else None
+            if person_id:
+                used.add(person_id)
+                db.put_assignment(
+                    schedule_id, role.key, slot, person_id,
+                    "confirmed" if confirm else "pending",
+                )
+            else:
+                db.put_assignment(schedule_id, role.key, slot, None, "vacant")
+                if role.key not in missing:
+                    missing.append(role.key)
+    return missing
+
+
 def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> int:
     """Собрать черновик с глобальным распределением ответственных и стажёров."""
     schedule_id = db.create_schedule(team_id, iso_date)
     roles = db.roles_for_team(team_id)
     db.prune_responsible_slots(schedule_id, roles)
     assignments = db.assignments_of(schedule_id)
-    slots, busy = _responsible_slots(assignments, roles, keep_confirmed)
+    normal_roles = [r for r in roles if not r.combine]
+    combine_roles = [r for r in roles if r.combine]
+    slots, busy = _responsible_slots(assignments, normal_roles, keep_confirmed)
     declined = db.declined_people(schedule_id)
     assigned = _match_slots(team_id, slots, iso_date, busy, declined, "responsible")
     for (role_key, slot), _ in slots:
         person_id = assigned.get((role_key, slot))
         db.put_assignment(schedule_id, role_key, slot, person_id, "pending" if person_id else "vacant")
+    if combine_roles:
+        _fill_combine_slots(
+            schedule_id, team_id, iso_date, combine_roles,
+            declined, keep_confirmed, confirm=False,
+        )
 
     db.prune_trainees(schedule_id, keep_confirmed)
     assignments = db.assignments_of(schedule_id)
@@ -279,10 +324,12 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
     if not sched:
         return []
     roles = db.roles_for_team(sched["team_id"])
-    slots, busy = _responsible_slots(db.assignments_of(schedule_id), roles, True)
+    normal_roles = [r for r in roles if not r.combine]
+    combine_roles = [r for r in roles if r.combine]
+    slots, busy = _responsible_slots(db.assignments_of(schedule_id), normal_roles, True)
+    declined = db.declined_people(schedule_id)
     assigned = _match_slots(
-        sched["team_id"], slots, sched["date"], busy,
-        db.declined_people(schedule_id), "responsible",
+        sched["team_id"], slots, sched["date"], busy, declined, "responsible",
     )
     missing = []
     for (role_key, slot), _ in slots:
@@ -291,6 +338,13 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
             db.put_assignment(schedule_id, role_key, slot, person_id, "confirmed")
         else:
             db.put_assignment(schedule_id, role_key, slot, None, "vacant")
+            if role_key not in missing:
+                missing.append(role_key)
+    if combine_roles:
+        for role_key in _fill_combine_slots(
+            schedule_id, sched["team_id"], sched["date"], combine_roles,
+            declined, keep_confirmed=True, confirm=True,
+        ):
             if role_key not in missing:
                 missing.append(role_key)
     for a in db.assignments_of(schedule_id):

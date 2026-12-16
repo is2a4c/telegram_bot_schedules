@@ -322,7 +322,7 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
         skilled = [p for p in db.people_for_role(team_id, role_key, kind)
                    if p["id"] not in same_role_others]
         busy_skilled = [p for p in skilled if p["id"] in busy]
-        if busy_skilled:
+        if busy_skilled and not (role and role.combine):
             names = ", ".join(esc(p["name"]) for p in busy_skilled)
             body = (
                 f"Умеют «{title}», но в этот день уже заняты другим служением: {names}.\n"

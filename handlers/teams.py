@@ -307,10 +307,28 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(
             "<b>Роли команды</b>\nЖми на роль, чтобы поменять эмодзи/название/кол-во "
             "слотов, 🗑 — чтобы убрать.\n\n"
+            "🤝/🚫 переключает совмещение: 🤝 — на этой роли можно служить вместе "
+            "с другой ролью в тот же день; 🚫 — только одна роль за служение.\n\n"
             "На каждый слот назначается один ответственный и до одного стажёра автоматически.",
             reply_markup=kb.roles_menu(team_id),
         )
         await cb.answer()
+        return
+
+    if action == "role_combine":
+        if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
+            return
+        new_value = db.toggle_role_combine(team_id, arg)
+        if new_value is None:
+            await cb.answer("Роли уже нет", show_alert=True)
+            await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
+            return
+        await cb.message.edit_reply_markup(reply_markup=kb.roles_menu(team_id))
+        await cb.answer(
+            "Роль можно совмещать с другими" if new_value
+            else "Роль нельзя совмещать с другими"
+        )
         return
 
     if action == "role_add":

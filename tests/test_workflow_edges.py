@@ -590,6 +590,16 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cb.answers[-1][1])
         self.assertIn('уже занят', cb.answers[-1][0])
 
+    async def test_combine_role_allows_person_busy_on_other_role(self):
+        sid = db.create_schedule(self.team, self.iso)
+        db.put_assignment(sid, self.sound, 0, self.lead, 'confirmed')
+        db.set_skill(self.lead, self.words, 'responsible')
+        sched = db.get_schedule_by_id(sid)
+
+        self.assertIsNotNone(assignments.busy_conflict(sched, self.words, self.lead))
+        db.toggle_role_combine(self.team, self.words)
+        self.assertIsNone(assignments.busy_conflict(sched, self.words, self.lead))
+
     async def test_change_person_does_not_create_reservation(self):
         sid = self.build()
         build_rows = db.assignments_of(sid)
