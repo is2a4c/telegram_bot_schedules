@@ -229,5 +229,21 @@ class SchedulerExtraTests(unittest.TestCase):
         self.assertGreater(rows[0][1], 0)
 
 
+class MinCostFlowTests(unittest.TestCase):
+    def test_equal_cost_float_cycle_does_not_hang(self):
+        # -1.1 + 1000.0 - 1000.0 в float уменьшает расстояние на 1e-14:
+        # прежний SPFA оставлял цикл в previous и вешал сборку расписания.
+        graph = scheduler._MinCostFlow(7)
+        graph.add(0, 1, 1, 0)
+        graph.add(0, 2, 1, 0)
+        graph.add(1, 3, 1, -1000.0)
+        graph.add(1, 4, 1, -1000.0)
+        graph.add(2, 5, 1, -1.1)
+        for person in (3, 4, 5):
+            graph.add(person, 6, 1, 0)
+
+        self.assertEqual(graph.run(0, 6, 2), 2)
+
+
 if __name__ == '__main__':
     unittest.main()
