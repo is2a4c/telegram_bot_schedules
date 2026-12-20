@@ -1,6 +1,6 @@
 """Алгоритм составления расписания и его текстовое оформление. Всё per-команда."""
+import heapq
 import random
-from collections import deque
 from datetime import date as date_cls, datetime
 from typing import Optional
 
@@ -128,27 +128,52 @@ class _MinCostFlow:
         self.graph[v].append(backward)
         return forward
 
+    def _initial_potentials(self, source: int) -> list:
+        n = len(self.graph)
+        dist = [float("inf")] * n
+        dist[source] = 0
+        for _ in range(n - 1):
+            changed = False
+            for u in range(n):
+                if dist[u] == float("inf"):
+                    continue
+                for edge in self.graph[u]:
+                    if edge[2] and dist[edge[0]] > dist[u] + edge[3]:
+                        dist[edge[0]] = dist[u] + edge[3]
+                        changed = True
+            if not changed:
+                break
+        return [0 if d == float("inf") else d for d in dist]
+
     def run(self, source: int, sink: int, limit: int) -> int:
+        # Дейкстра по потенциалам: SPFA по остаточной сети на равных
+        # стоимостях мог оставлять цикл в previous и зависать на разборе пути.
+        potential = self._initial_potentials(source)
         flow = 0
         while flow < limit:
             dist = [float("inf")] * len(self.graph)
             previous = [None] * len(self.graph)
-            queued = [False] * len(self.graph)
+            settled = [False] * len(self.graph)
             dist[source] = 0
-            queue = deque([source])
-            queued[source] = True
-            while queue:
-                u = queue.popleft()
-                queued[u] = False
+            heap = [(0.0, source)]
+            while heap:
+                d, u = heapq.heappop(heap)
+                if settled[u] or d > dist[u]:
+                    continue
+                settled[u] = True
                 for i, edge in enumerate(self.graph[u]):
-                    if edge[2] and dist[edge[0]] > dist[u] + edge[3]:
-                        dist[edge[0]] = dist[u] + edge[3]
+                    if not edge[2] or settled[edge[0]]:
+                        continue
+                    nd = d + edge[3] + potential[u] - potential[edge[0]]
+                    if nd < dist[edge[0]]:
+                        dist[edge[0]] = nd
                         previous[edge[0]] = (u, i)
-                        if not queued[edge[0]]:
-                            queue.append(edge[0])
-                            queued[edge[0]] = True
+                        heapq.heappush(heap, (nd, edge[0]))
             if dist[sink] == float("inf"):
                 break
+            for v, d in enumerate(dist):
+                if d != float("inf"):
+                    potential[v] += d
             step = limit - flow
             v = sink
             while v != source:
