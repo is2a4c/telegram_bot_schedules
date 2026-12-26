@@ -352,10 +352,12 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Роли уже нет", show_alert=True)
             await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
             return
+        for sid in db.published_schedule_ids_for_role(team_id, arg):
+            await sync_published_schedule(sid)
         await cb.message.edit_reply_markup(reply_markup=kb.roles_menu(team_id))
         await cb.answer(
-            "Роль можно совмещать с другими" if new_value
-            else "Роль нельзя совмещать с другими"
+            "Тип: 🤝 совмещаемая (дополнительная роль)" if new_value
+            else "Тип: обычная роль"
         )
         return
 

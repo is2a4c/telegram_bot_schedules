@@ -322,6 +322,7 @@ def init():
     if "UNIQUE(schedule_id,role,person_id,kind)" not in poll_sql:
         _rebuild_polls()
     _seed_special_roles_once()
+    _normalize_legacy_kinds()
     with conn() as c:
         c.execute("CREATE INDEX IF NOT EXISTS idx_people_team ON people(team_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_team_date ON schedules(team_id, date)")
@@ -391,6 +392,74 @@ def _recover_interrupted_rebuilds():
 
 
 
+
+
+
+def _convert_kind_rows(c, team_id: Optional[int], role_key: Optional[str], from_kind: str, to_kind: str):
+    """Переводит строки kind from_kind -> to_kind без потери людей и конфликтов UNIQUE (slot сдвигается при занятости)."""
+    cond_a = ["a.kind = ?"]
+    params_a = [from_kind]
+    cond_p = ["p.kind = ?"]
+    params_p = [from_kind]
+    if team_id is not None:
+        cond_a.append("s.team_id = ?")
+        params_a.append(team_id)
+        cond_p.append("s.team_id = ?")
+        params_p.append(team_id)
+    if role_key is not None:
+        cond_a.append("a.role = ?")
+        params_a.append(role_key)
+        cond_p.append("p.role = ?")
+        params_p.append(role_key)
+    rows = c.execute(
+        f"""SELECT a.id, a.schedule_id, a.role, a.slot FROM assignments a
+            JOIN schedules s ON s.id = a.schedule_id
+            WHERE {' AND '.join(cond_a)} ORDER BY a.reserved DESC, a.id""",
+        tuple(params_a),
+    ).fetchall()
+    for r in rows:
+        slot = r["slot"]
+        while c.execute(
+            "SELECT 1 FROM assignments WHERE schedule_id = ? AND role = ? AND kind = ? AND slot = ? AND id != ?",
+            (r["schedule_id"], r["role"], to_kind, slot, r["id"]),
+        ).fetchone():
+            slot += 1
+        c.execute("UPDATE assignments SET kind = ?, slot = ? WHERE id = ?", (to_kind, slot, r["id"]))
+    poll_rows = c.execute(
+        f"""SELECT p.id FROM polls p JOIN schedules s ON s.id = p.schedule_id
+            WHERE {' AND '.join(cond_p)}""",
+        tuple(params_p),
+    ).fetchall()
+    for pr in poll_rows:
+        c.execute("UPDATE OR IGNORE polls SET kind = ? WHERE id = ?", (to_kind, pr["id"]))
+        c.execute("DELETE FROM polls WHERE id = ? AND kind = ?", (pr["id"], from_kind))
+    c.execute(
+        """UPDATE polls SET assignment_id = (
+               SELECT a.id FROM assignments a
+               WHERE a.schedule_id = polls.schedule_id AND a.role = polls.role
+                 AND a.kind = ? AND a.person_id = polls.person_id
+               ORDER BY a.slot LIMIT 1
+           ) WHERE id IN (SELECT p2.id FROM polls p2 JOIN schedules s2 ON s2.id = p2.schedule_id
+                          WHERE p2.kind = ?""" + (" AND s2.team_id = ?" if team_id is not None else "")
+        + (" AND p2.role = ?" if role_key is not None else "") + ")",
+        tuple([to_kind, to_kind] + ([team_id] if team_id is not None else []) + ([role_key] if role_key is not None else [])),
+    )
+
+
+def _normalize_legacy_kinds():
+    with conn() as c:
+        _convert_kind_rows(c, None, None, "clean", "responsible")
+
+
+def published_schedule_ids_for_role(team_id: int, role_key: str) -> list[int]:
+    with conn() as c:
+        rows = c.execute(
+            """SELECT DISTINCT a.schedule_id AS sid FROM assignments a
+               JOIN schedules s ON s.id = a.schedule_id
+               WHERE s.team_id = ? AND s.status = 'published' AND a.role = ?""",
+            (team_id, role_key),
+        ).fetchall()
+        return [r["sid"] for r in rows]
 
 
 
@@ -847,10 +916,13 @@ def toggle_role_combine(team_id: int, key: str) -> Optional[bool]:
         return None
     new_value = not role.combine
     with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
         c.execute(
             "UPDATE roles SET combine = ? WHERE team_id = ? AND key = ?",
             (1 if new_value else 0, team_id, key),
         )
+        if new_value:
+            _convert_kind_rows(c, team_id, key, "trainee", "responsible")
     return new_value
 
 
