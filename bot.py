@@ -1,5 +1,6 @@
 """Точка входа бота: инициализация БД, роутеры, фоновые задачи и polling."""
 import asyncio
+import contextlib
 import logging
 import time
 
@@ -19,39 +20,47 @@ log = logging.getLogger("media_bot")
 
 
 async def heartbeat_loop():
-    """Раз в минуту проверяет связь с Telegram и обновляет heartbeat для watchdog."""
+    """Раз в минуту проверяет связь с Telegram и обновляет heartbeat для watchdog/деплоя."""
     while True:
         try:
             me = await bot.get_me()
             if not app.BOT_USERNAME:
                 app.BOT_USERNAME = me.username
             HEARTBEAT.write_text(str(int(time.time())))
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             log.warning("сердцебиение не прошло: %s", e)
         await asyncio.sleep(60)
 
 
 async def background_loop():
-    """Напоминания (по всем командам разом), эскалация молчания и автопилот."""
+    """Напоминания, эскалация молчания и автопилот/синхронизация ближайшего служения."""
     while True:
-        await asyncio.sleep(REMIND_CHECK_MINUTES * 60)
         try:
             await flush_deferred_questions()
             sent = await run_reminders()
             if sent:
                 log.info("отправлено напоминаний: %s", sent)
-        except Exception as e:
-            log.exception("сбой в напоминаниях: %s", e)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("сбой в напоминаниях")
         try:
             escalated = await escalate_silent_assignments()
             if escalated:
                 log.info("эскалировано молчащих назначений: %s", escalated)
-        except Exception as e:
-            log.exception("сбой в эскалации назначений: %s", e)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("сбой в эскалации назначений")
         try:
             await auto.tick()
-        except Exception as e:
-            log.exception("сбой в автопилоте: %s", e)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("сбой в автопилоте")
+        await asyncio.sleep(max(0, REMIND_CHECK_MINUTES * 60))
 
 
 async def main():
@@ -79,12 +88,14 @@ async def main():
         "бот запущен; напоминание через %g ч. (до %s раз), фоновая проверка каждые %g мин.",
         REMIND_AFTER_HOURS, REMIND_MAX, REMIND_CHECK_MINUTES,
     )
-    asyncio.create_task(background_loop())
-    asyncio.create_task(heartbeat_loop())
+    bg_tasks = [
+        asyncio.create_task(background_loop(), name="media-bot-background"),
+        asyncio.create_task(heartbeat_loop(), name="media-bot-heartbeat"),
+    ]
     webhook_runner = webhook_worker = None
     if mirror.webhook_url() and mirror.webhook_problem():
         log.error(
-            "MAX_WEBHOOK_URL невалиден: %s; используется long polling",
+            "MAX_WEBHOOK_URL невалиден или нет секрета: %s; используется long polling",
             mirror.webhook_problem(),
         )
     if mirror.webhook_mode():
@@ -95,16 +106,23 @@ async def main():
             log.exception("MAX: приёмник вебхука не поднялся; перехожу на long polling")
             webhook_runner = webhook_worker = None
     if webhook_runner is None:
-        asyncio.create_task(mirror.poll_max(bot))
+        bg_tasks.append(asyncio.create_task(mirror.poll_max(bot), name="media-bot-max-poll"))
     try:
         await dp.start_polling(bot, polling_timeout=POLLING_TIMEOUT)
     finally:
+        for task in bg_tasks:
+            if task and not task.done():
+                task.cancel()
         if webhook_worker:
             webhook_worker.cancel()
-            try:
+        with contextlib.suppress(Exception):
+            await mirror.shutdown()
+        for task in bg_tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if webhook_worker:
+            with contextlib.suppress(asyncio.CancelledError):
                 await webhook_worker
-            except asyncio.CancelledError:
-                pass
         if webhook_runner:
             await webhook_runner.cleanup()
 

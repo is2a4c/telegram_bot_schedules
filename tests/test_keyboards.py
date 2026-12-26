@@ -158,7 +158,7 @@ class KeyboardTests(unittest.TestCase):
         db.set_setting(self.team, 'auto_enabled', '1')
         db.set_setting(self.team, 'publish_chat_title', 'Канал')
         texts = button_texts(keyboards.auto_menu(self.team))
-        self.assertIn('🤖 Автопилот: ВКЛ ✅', texts)
+        self.assertFalse(any('Автопилот:' in t for t in texts))
         self.assertTrue(any('Ср, Вс' in t for t in texts))
         self.assertTrue(any('📢 Чат: Канал' in t for t in texts))
 

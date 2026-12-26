@@ -37,7 +37,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             c.execute('UPDATE people SET tg_id = 123 WHERE id = ?', (self.person,))
         self.schedule = db.create_schedule(self.team, (datetime.now() + timedelta(days=3)).date().isoformat())
         self.ids = []
-        for role in ['sound', 'clean']:
+        for role in ['sound', 'camera']:
             db.put_assignment(self.schedule, role, 0, self.person, 'pending')
         self.ids = [a['id'] for a in db.assignments_of(self.schedule)]
         self.sender = AsyncMock()

@@ -29,6 +29,7 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
         db.put_assignment(schedule, self.role, 0, self.alice, 'confirmed')
         db.put_assignment(schedule, self.role, 1, None, 'vacant')
         db.add_decline(schedule, self.bob, self.role)
+        db.set_schedule_status(schedule, 'published')
 
     async def asyncTearDown(self):
         self.path_patch.stop()

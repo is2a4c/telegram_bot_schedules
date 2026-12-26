@@ -195,24 +195,24 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await people_handler.resolve_tg_id(known, self.team))
 
     async def test_autopilot_screen_and_settings(self):
-        self.assertIn('выключен', autopilot_handler.auto_text(self.team))
+        self.assertIn('всегда включены', autopilot_handler.auto_text(self.team))
         cb = FakeCallback(900, 'auto')
         await autopilot_handler.cb_auto(cb, FakeState({'team_id': self.team}))
-        self.assertIn('Автопилот', cb.message.edit_text.await_args.args[0])
+        self.assertIn('Настройки служения', cb.message.edit_text.await_args.args[0])
 
-        db.set_setting(self.team, 'service_days', '')
         toggle = FakeCallback(900, 'a:toggle')
         await autopilot_handler.cb_auto_set(toggle, FakeState({'team_id': self.team}))
-        self.assertIn('Сначала выбери дни', toggle.answers[-1][0])
+        self.assertIn('всегда включены', toggle.answers[-1][0])
+        self.assertTrue(db.get_flag(self.team, 'auto_enabled'))
 
         day = FakeCallback(900, 'a:day:5')
         await autopilot_handler.cb_auto_set(day, FakeState({'team_id': self.team}))
         self.assertEqual(db.service_days(self.team), [5])
 
-        toggle_on = FakeCallback(900, 'a:toggle')
-        await autopilot_handler.cb_auto_set(toggle_on, FakeState({'team_id': self.team}))
-        self.assertTrue(db.get_flag(self.team, 'auto_enabled'))
-        autopilot_handler.auto.create_due_schedules.assert_awaited_once_with(self.team)
+        pub = FakeCallback(900, 'a:pub')
+        await autopilot_handler.cb_auto_set(pub, FakeState({'team_id': self.team}))
+        self.assertIn('всегда включены', pub.answers[-1][0])
+        self.assertTrue(db.get_flag(self.team, 'auto_publish'))
 
         lead_menu = FakeCallback(900, 'a:lead')
         await autopilot_handler.cb_auto_set(lead_menu, FakeState({'team_id': self.team}))
@@ -226,14 +226,14 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         await autopilot_handler.cb_auto_set(hours_set, FakeState({'team_id': self.team}))
         self.assertEqual(db.get_int(self.team, 'publish_hours'), 12)
 
-        db.set_setting(self.team, 'auto_publish', '0')
-        pub = FakeCallback(900, 'a:pub')
-        await autopilot_handler.cb_auto_set(pub, FakeState({'team_id': self.team}))
-        self.assertTrue(pub.answers[-1][1])
+        clean_set = FakeCallback(900, 'a:clean_slots:8')
+        await autopilot_handler.cb_auto_set(clean_set, FakeState({'team_id': self.team}))
+        self.assertEqual(db.role_by_key(self.team, db.CLEAN_ROLE_KEY).slots, 8)
 
         clear = FakeCallback(900, 'a:chat:clear')
         await autopilot_handler.cb_auto_set(clear, FakeState({'team_id': self.team}))
-        self.assertEqual(clear.answers[-1][0], 'Буду показывать расписание в личке')
+        self.assertIn('Чат публикации очищен', clear.answers[-1][0])
+        self.assertFalse(db.get_setting(self.team, 'publish_chat'))
 
     async def test_autopilot_chat_link_requires_username(self):
         with patch.object(autopilot_handler, 'ensure_bot_username', new=AsyncMock(return_value=None)):

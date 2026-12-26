@@ -1,35 +1,34 @@
 """Права доступа, HTML-экранирование и проверка команды из FSM или callback."""
 import html
+import logging
 from typing import Optional, Union
 
 from aiogram.types import CallbackQuery, Message
 from aiogram.fsm.context import FSMContext
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramServerError
 
 import config
 import db
 import keyboards as kb
+from app import bot
+
+log = logging.getLogger("media_bot")
 
 TEAMS_INTRO = (
     "<b>Медиа-расписание</b>\n\n"
-    "Выбери команду — внутри карточки всё разбито по разделам: «📅 Служения», "
-    "«👥 Команда», «🤖 Автопилот» и «⚙️ Настройки»."
+    "Выбери команду. Внутри — расписание ближайшего служения, люди и настройки."
 )
 
 
 def esc(text) -> str:
-    """Экранировать имя/ник: у людей в Telegram встречаются < > &."""
     return html.escape(str(text or ""), quote=False)
 
 
 def is_superadmin(user_id: int) -> bool:
-    # Никакого «ADMINS пуст — значит, админы все»: это наследие одиночного
-    # режима, в мультикомандном оно делало любого куратора суперадмином и
-    # открывало ему чужие команды. Без ADMINS суперадминов просто нет.
     return user_id in config.ADMINS
 
 
 def can_publish(user_id: int) -> bool:
-    """Посты в каналы: суперадмин или назначенный редактор."""
     return is_superadmin(user_id) or db.is_editor(user_id)
 
 
@@ -41,16 +40,12 @@ def can_manage(team_id: int, user_id: int) -> bool:
 
 
 def role_scope(team_id: int, user_id: int) -> Optional[set]:
-    """Чем в команде может управлять пользователь: None — всей командой
-    (суперадмин/куратор команды), иначе — ключи ролей, которые он курирует
-    (пустое множество — ничем)."""
     if can_manage(team_id, user_id):
         return None
     return db.curated_roles(team_id, user_id)
 
 
 def can_view(team_id: int, user_id: int) -> bool:
-    """Открыть команду: целиком или хотя бы как куратор одной из её ролей."""
     return role_scope(team_id, user_id) != set()
 
 
@@ -68,17 +63,44 @@ def has_console_access(user_id: int) -> bool:
 
 
 def accessible_teams(user_id: int) -> list:
-    """Команды, которые этот пользователь может открыть (целиком или как куратор роли)."""
     if is_superadmin(user_id):
         return db.all_teams()
     by_role = db.teams_with_curated_roles(user_id)
     return [t for t in db.all_teams() if t["curator_tg_id"] == user_id or t["id"] in by_role]
 
 
+async def safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> bool:
+    """Безопасно перерисовать экран под кнопкой: без падений на удалённых/старых сообщениях."""
+    msg = getattr(cb, "message", None)
+    if msg is None or not hasattr(msg, "edit_text"):
+        try:
+            await bot.send_message(cb.from_user.id, text, reply_markup=reply_markup)
+            return True
+        except Exception as e:
+            log.warning("не смог отправить экран %s: %s", cb.from_user.id, e)
+            return False
+    try:
+        await msg.edit_text(text, reply_markup=reply_markup)
+        return True
+    except TelegramBadRequest as e:
+        low = str(e).lower()
+        if "not modified" in low:
+            return True
+        if any(part in low for part in ("not found", "can't be edited", "message to edit")):
+            try:
+                await bot.send_message(cb.from_user.id, text, reply_markup=reply_markup)
+                return True
+            except Exception as send_err:
+                log.warning("не смог отправить новый экран %s: %s", cb.from_user.id, send_err)
+                return False
+        log.warning("не смог отредактировать экран: %s", e)
+        return False
+    except (TelegramNetworkError, TelegramServerError) as e:
+        log.warning("сбой сети при отрисовке экрана: %s", e)
+        return False
+
+
 async def show_teams_screen(event: Union[CallbackQuery, Message], user_id: int):
-    """Список команд — точка входа. Дальше всё (расписание/люди/автопилот)
-    открывается только через карточку конкретной команды, никакого
-    неявного «текущего» выбора."""
     teams = accessible_teams(user_id)
     su = is_superadmin(user_id)
     publish = can_publish(user_id)
@@ -94,26 +116,26 @@ async def show_teams_screen(event: Union[CallbackQuery, Message], user_id: int):
         text = TEAMS_INTRO
     markup = kb.teams_menu(teams, su, publish)
     if isinstance(event, CallbackQuery):
-        await event.message.edit_text(text, reply_markup=markup)
+        await safe_edit(event, text, markup)
     else:
         await event.answer(text, reply_markup=markup)
+
+
+async def _reset_to_team(state: FSMContext, team_id: int):
+    await state.clear()
+    await state.update_data(team_id=team_id)
 
 
 async def require_team(
     event: Union[CallbackQuery, Message], state: FSMContext, role_curator_ok: bool = False
 ) -> Optional[int]:
-    """Команда должна быть выбрана заранее — тапом по ней в списке команд
-    (это записывается в FSM-контекст при открытии карточки команды, см. cb_team).
-    Если контекст потерян или доступ к этой команде пропал — просто
-    возвращаем к списку команд.
-
-    role_curator_ok — экран доступен и куратору роли (он видит команду, но
-    менять может только своё — это проверяет уже сам обработчик)."""
     data = await state.get_data()
     team_id = data.get("team_id")
     uid = event.from_user.id
     allowed = can_view if role_curator_ok else can_manage
     if team_id is not None and allowed(team_id, uid):
+        if isinstance(event, CallbackQuery):
+            await _reset_to_team(state, team_id)
         return team_id
     await show_teams_screen(event, uid)
     if isinstance(event, CallbackQuery):
@@ -124,12 +146,9 @@ async def require_team(
 async def require_team_id(
     cb: CallbackQuery, state: FSMContext, team_id: int, role_curator_ok: bool = False
 ) -> Optional[int]:
-    """Проверить доступ к team_id из кнопки и сбросить чужую открытую форму в FSM."""
     allowed = can_view if role_curator_ok else can_manage
     if db.get_team(team_id) and allowed(team_id, cb.from_user.id):
-        if (await state.get_data()).get("team_id") != team_id:
-            await state.set_state(None)
-            await state.update_data(team_id=team_id)
+        await _reset_to_team(state, team_id)
         return team_id
     await cb.answer("Эта команда тебе больше недоступна", show_alert=True)
     return None
@@ -138,14 +157,23 @@ async def require_team_id(
 async def require_schedule_team(
     cb: CallbackQuery, state: FSMContext, role_curator_ok: bool = False
 ) -> tuple:
-    """(team_id, дата) из кнопки «xx:<дата>[:<team_id>]».
-
-    Кнопки уведомлений несут team_id сами: к нажатию в FSM может быть выбрана
-    другая команда (или никакой — после перезапуска), и без него дата
-    открылась бы или опубликовалась у чужой команды."""
     parts = cb.data.split(":")
+    if len(parts) < 2:
+        await cb.answer("Некорректные данные кнопки", show_alert=True)
+        return None, ""
     iso = parts[1]
+    try:
+        from datetime import date as date_cls
+        date_cls.fromisoformat(iso)
+    except ValueError:
+        await cb.answer("Некорректная дата", show_alert=True)
+        return None, iso
     if len(parts) < 3:
         return await require_team(cb, state, role_curator_ok), iso
-    team_id = await require_team_id(cb, state, int(parts[2]), role_curator_ok)
+    try:
+        team_id_raw = int(parts[2])
+    except ValueError:
+        await cb.answer("Некорректный id команды", show_alert=True)
+        return None, iso
+    team_id = await require_team_id(cb, state, team_id_raw, role_curator_ok)
     return team_id, iso
