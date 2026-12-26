@@ -718,9 +718,13 @@ def _confirm_sync_db(a: dict) -> tuple[list, list, Optional[dict]]:
     return cleared, retire, own_poll_dict
 
 
-def _is_combine_row(a) -> bool:
-    role = db.role_by_key(a["team_id"], a["role"])
+def _is_combine_role(team_id: int, role_key: str) -> bool:
+    role = db.role_by_key(team_id, role_key)
     return bool(role and role.combine)
+
+
+def _is_combine_row(a) -> bool:
+    return _is_combine_role(a["team_id"], a["role"])
 
 
 async def _run_confirm_tasks(assignment_id: int, cleared: list, retire_polls: list,
@@ -1003,20 +1007,21 @@ async def on_poll_answer(cb: CallbackQuery):
             if sched:
                 await sync_published_schedule(sched["id"])
                 await sync_service_sheet(sched["id"])
-                if affected:
-                    await notify_team(
-                        sched["team_id"],
-                        f"🔄 {esc(poll_d['name'])} не может «{esc(_role_title(poll_d['team_id'], poll_d['role']))}» "
-                        f"на {scheduler.human_date(poll_d['date'])}.",
-                        role=poll_d["role"],
-                    )
-                    if poll_d["kind"] == "responsible":
-                        await ask_next_replacement(sched["id"], poll_d["role"], affected["slot"], poll_d["kind"])
-                elif not db.pending_polls_for_role(sched["id"], poll_d["role"], poll_d["kind"]):
-                    for a in db.assignments_of(sched["id"]):
-                        if a["role"] == poll_d["role"] and a["kind"] == poll_d["kind"] and a["status"] == "vacant" :
-                            await ask_next_replacement(sched["id"], poll_d["role"], a["slot"], poll_d["kind"])
-                            break
+                if not _is_combine_role(sched["team_id"], poll_d["role"]):
+                    if affected:
+                        await notify_team(
+                            sched["team_id"],
+                            f"🔄 {esc(poll_d['name'])} не может «{esc(_role_title(poll_d['team_id'], poll_d['role']))}» "
+                            f"на {scheduler.human_date(poll_d['date'])}.",
+                            role=poll_d["role"],
+                        )
+                        if poll_d["kind"] == "responsible":
+                            await ask_next_replacement(sched["id"], poll_d["role"], affected["slot"], poll_d["kind"])
+                    elif not db.pending_polls_for_role(sched["id"], poll_d["role"], poll_d["kind"]):
+                        for a in db.assignments_of(sched["id"]):
+                            if a["role"] == poll_d["role"] and a["kind"] == poll_d["kind"] and a["status"] == "vacant":
+                                await ask_next_replacement(sched["id"], poll_d["role"], a["slot"], poll_d["kind"])
+                                break
     except Exception:
         log.exception("ошибка в побочных действиях ответа на опрос %s", poll_id)
 
@@ -1125,7 +1130,7 @@ def _volunteer_db(
 
 
 def _combine_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
-    """Поддержка старых кнопок pub:clean: ставит или подтверждает человека на свободную combine-роль."""
+    """Поддержка старых кнопок pub:clean: ставит или подтверждает человека на combine-роль без дублей."""
     team_id, schedule_id = sched["team_id"], sched["id"]
     combine_roles = [r for r in db.roles_for_team(team_id) if r.combine]
     if not combine_roles:
@@ -1141,23 +1146,23 @@ def _combine_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dic
         return f"Ты уже записан(а) на «{esc(_role_title(team_id, already_row['role']))}» ✅", {
             "schedule_id": schedule_id, "already": True,
         }
+
+    pending_row = next((a for a in mine if a["status"] == "pending"), None)
     target_role = None
     slot_int = None
-    for role in combine_roles:
-        free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-        if free:
-            target_role, slot_int = role, free[0]
-            break
-    if target_role is None and mine:
-        pending_row = mine[0]
+    if pending_row is not None:
         target_role = next(r for r in combine_roles if r.key == pending_row["role"])
         slot_int = pending_row["slot"]
-    if target_role is None:
+    else:
         for role in combine_roles:
-            used_slots = [a["slot"] for a in rows if a["role"] == role.key and a["kind"] == "responsible"]
-            target_role = role
+            free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
+            if free:
+                target_role, slot_int = role, free[0]
+                break
+        if target_role is None:
+            target_role = combine_roles[0]
+            used_slots = [a["slot"] for a in rows if a["role"] == target_role.key and a["kind"] == "responsible"]
             slot_int = max(used_slots, default=-1) + 1
-            break
 
     placed = db.place_person(
         schedule_id, target_role.key, slot_int, person["id"], "confirmed",
@@ -1177,6 +1182,7 @@ def _combine_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dic
         "curator_role": None,
     }
     return f"✅ Записал тебя: {target_role.title} на {human}! Уже добавил в пост.", plan
+
 
 
 
@@ -1209,6 +1215,11 @@ def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]
     else:
         picked = _pick_volunteer_slot(team_id, schedule_id, iso, pid, rows)
         if not picked:
+            any_confirmed = next((a for a in rows if a["person_id"] == pid and a["status"] == "confirmed"), None)
+            if any_confirmed:
+                return f"Ты уже записан(а): {_role_title(team_id, any_confirmed['role'])} на {human} ✅", {
+                    "schedule_id": schedule_id, "already": True,
+                }
             return (
                 f"Сейчас все места в расписании на {human} уже заняты. Спасибо за отклик! "
                 "Если кто-то отменит — можно нажать кнопку ещё раз."
@@ -1321,20 +1332,24 @@ def _pick_volunteer_slot(team_id: int, schedule_id: int, iso: str, person_id: in
         if role.combine:
             continue
         free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-        if free and person_id not in busy_main:
+        if free and person_id not in busy_main and person_id not in declined:
             slot = free[0]
             cur = next((a for a in rows if a["role"] == role.key and a["kind"] == "responsible" and a["slot"] == slot), None)
             return role.key, "responsible", slot, bool(cur["reserved"]) if cur else False
 
-    # 4) Свободное место на совмещаемой роли — всегда доступно дополнительно
+    # 4) Совмещаемая роль — дополнительно, не дублируя человека в той же роли; при полных слотах добавляем место сверх нормы
     for role in roles:
-        if not role.combine:
+        if not role.combine or person_id in declined:
+            continue
+        if any(a["role"] == role.key and a["person_id"] == person_id for a in rows):
             continue
         free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-        if free and person_id not in declined:
-            slot = free[0]
-            return role.key, "responsible", slot, False
+        if free:
+            return role.key, "responsible", free[0], False
+        used_slots = [a["slot"] for a in rows if a["role"] == role.key and a["kind"] == "responsible"]
+        return role.key, "responsible", max(used_slots, default=-1) + 1, False
     return None
+
 
 
 
@@ -1963,7 +1978,6 @@ async def _cancel_item_by_id(item_kind: str, item_id: int, tg_id: int) -> Option
 
 
 @router.callback_query(F.data.startswith("cans:"))
-@router.callback_query(F.data.startswith("cans:"))
 async def on_cant_pick(cb: CallbackQuery):
     parts = cb.data.split(":")
     if len(parts) < 3 or parts[1] not in {"a", "p"} or not parts[2].isdigit():
@@ -1990,13 +2004,14 @@ async def on_cant_pick(cb: CallbackQuery):
         await _retire_poll_messages(poll)
     await sync_published_schedule(sched_id)
     await sync_service_sheet(sched_id)
-    await _notify_team_safe(
-        row["team_id"],
-        f"🔄 {esc(row['name'])} отменил(а) участие на «{title}» {human}. Слот свободен.",
-        role=role_key if kind == "responsible" else None,
-    )
-    if kind in ("responsible", "trainee") and "slot" in row.keys():
-        await ask_next_replacement(sched_id, role_key, row["slot"], kind)
+    if not _is_combine_role(row["team_id"], role_key):
+        await _notify_team_safe(
+            row["team_id"],
+            f"🔄 {esc(row['name'])} отменил(а) участие на «{title}» {human}. Слот свободен.",
+            role=role_key if kind == "responsible" else None,
+        )
+        if kind in ("responsible", "trainee") and "slot" in row.keys():
+            await ask_next_replacement(sched_id, role_key, row["slot"], kind)
 
 
 
@@ -2039,13 +2054,14 @@ async def _handle_cant_serve(message: Message):
         title = _role_title(row["team_id"], role_key)
         human = scheduler.human_date(row["date"])
         await message.answer(f"Понял, {human} тебя не ставим на «{title}». Пост расписания обновил.")
-        await _notify_team_safe(
-            row["team_id"],
-            f"🔄 {esc(row['name'])} не может на «{esc(title)}» {human}. Слот освобождён.",
-            role=role_key if kind == "responsible" else None,
-        )
-        if kind in ("responsible", "trainee") and "slot" in row.keys():
-            await ask_next_replacement(row["schedule_id"], role_key, row["slot"], kind)
+        if not _is_combine_role(row["team_id"], role_key):
+            await _notify_team_safe(
+                row["team_id"],
+                f"🔄 {esc(row['name'])} не может на «{esc(title)}» {human}. Слот освобождён.",
+                role=role_key if kind == "responsible" else None,
+            )
+            if kind in ("responsible", "trainee") and "slot" in row.keys():
+                await ask_next_replacement(row["schedule_id"], role_key, row["slot"], kind)
         return
 
     rows_kb = [

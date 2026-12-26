@@ -96,7 +96,7 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
         combine = FakeCallback(42, f'tm:{self.team}:role_combine:video')
         await teams_handler.cb_team(combine, FakeState())
         self.assertTrue(db.role_by_key(self.team, 'video').combine)
-        self.assertIn('совмещать', combine.answers[-1][0])
+        self.assertIn('совмещаемая', combine.answers[-1][0])
         await teams_handler.cb_team(FakeCallback(42, f'tm:{self.team}:role_combine:video'), FakeState())
         self.assertFalse(db.role_by_key(self.team, 'video').combine)
 

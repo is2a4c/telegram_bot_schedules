@@ -1,0 +1,182 @@
+"""Регрессионные тесты: миграция kind='clean', совмещаемые роли при отказе и отклике."""
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
+
+import app
+import assignments
+import db
+import keyboards as kb
+import scheduler
+from fakes import FakeCallback, FakeMessage
+from notifications import local_now
+
+
+class LegacyKindMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.p = patch.object(db, 'DB_PATH', str(Path(self.tmp.name) / 'test.db'))
+        self.p.start()
+        db.init()
+        self.team = db.create_team('Команда')
+        self.sound = db.add_role(self.team, '🎧', 'Звук', 1, key='sound')
+        self.clean = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
+        db.toggle_role_combine(self.team, self.clean)
+        self.iso = (local_now().date() + timedelta(days=5)).isoformat()
+        self.pid = db.add_person(self.team, 'Пётр', 'petr', [(self.sound, 'responsible')])
+
+    def tearDown(self):
+        self.p.stop()
+        self.tmp.cleanup()
+
+    def test_legacy_clean_kind_rows_survive_init_rebuild_and_slots_menu(self):
+        sid = db.create_schedule(self.team, self.iso)
+        db.put_assignment(sid, self.clean, 0, self.pid, 'confirmed', kind='responsible')
+        db.create_poll(sid, self.clean, self.pid, kind='clean')
+        with db.conn() as c:
+            c.execute("UPDATE assignments SET kind = 'clean' WHERE schedule_id = ? AND role = ?", (sid, self.clean))
+
+        db.init()
+        db.init()
+        row = next(a for a in db.assignments_of(sid) if a['role'] == self.clean)
+        self.assertEqual(row['kind'], 'responsible')
+        self.assertEqual(row['person_id'], self.pid)
+        self.assertEqual(row['status'], 'confirmed')
+        self.assertIn('Пётр', scheduler.render(sid, draft=True))
+        self.assertTrue(all(p['kind'] == 'responsible' for p in db.polls_of_schedule(sid)))
+
+        markup = kb.slots_menu(self.team, self.iso)
+        self.assertTrue(any('cs:' in (b.callback_data or '') for row_k in markup.inline_keyboard for b in row_k))
+
+        row_id = row['id']
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
+        kept = next(a for a in db.assignments_of(sid) if a['role'] == self.clean and a['status'] == 'confirmed')
+        self.assertEqual(kept['id'], row_id)
+        self.assertEqual(kept['person_id'], self.pid)
+
+    def test_toggle_combine_converts_existing_trainee_rows(self):
+        extra = db.add_role(self.team, '🎸', 'Гитара', 1, key='guitar')
+        pid2 = db.add_person(self.team, 'Стас', 'stas', [(extra, 'trainee')])
+        sid = db.create_schedule(self.team, self.iso)
+        db.put_assignment(sid, extra, 0, pid2, 'confirmed', kind='trainee')
+        aid_before = next(a for a in db.assignments_of(sid) if a['role'] == extra)['id']
+
+        self.assertTrue(db.toggle_role_combine(self.team, extra))
+        row = next(a for a in db.assignments_of(sid) if a['role'] == extra)
+        self.assertEqual(row['kind'], 'responsible')
+        self.assertEqual(row['id'], aid_before)
+        self.assertEqual(row['person_id'], pid2)
+
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
+        kept = next(a for a in db.assignments_of(sid) if a['role'] == extra and a['status'] == 'confirmed')
+        self.assertEqual(kept['id'], aid_before)
+        self.assertIn('Стас', scheduler.render(sid, draft=True))
+
+
+class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.p = patch.object(db, 'DB_PATH', str(Path(self.tmp.name) / 'test.db'))
+        self.p.start()
+        db.init()
+        self.team = db.create_team('Команда')
+        self.sound = db.add_role(self.team, '🎧', 'Звук', 1, key='sound')
+        self.clean = db.add_role(self.team, '🧹', 'Уборка', 1, key='clean')
+        db.toggle_role_combine(self.team, self.clean)
+        self.iso = (local_now().date() + timedelta(days=5)).isoformat()
+        self.sid = db.create_schedule(self.team, self.iso)
+        self.a = db.add_person(self.team, 'Аня', 'anya', [(self.sound, 'responsible')])
+        self.b = db.add_person(self.team, 'Боря', 'borya', [])
+        self.c = db.add_person(self.team, 'Витя', 'vitya', [])
+        with db.conn() as c:
+            c.execute('UPDATE people SET tg_id = 701 WHERE id = ?', (self.a,))
+            c.execute('UPDATE people SET tg_id = 702 WHERE id = ?', (self.b,))
+            c.execute('UPDATE people SET tg_id = 703 WHERE id = ?', (self.c,))
+        self.sent = []
+
+        async def send(chat_id, text, **kw):
+            self.sent.append((chat_id, text, kw))
+            return SimpleNamespace(message_id=900 + len(self.sent))
+
+        self.patches = [
+            patch.object(app.bot, 'send_message', side_effect=send),
+            patch.object(app.bot, 'edit_message_text', new=AsyncMock()),
+            patch('assignments.sending_allowed', return_value=True),
+        ]
+        for pt in self.patches:
+            pt.start()
+        for name in ('answer_lock', '_question_lock', '_poll_lock', '_reminder_lock', '_send_poll_lock', '_publish_lock'):
+            setattr(assignments, name, asyncio.Lock())
+
+    async def asyncTearDown(self):
+        for pt in self.patches:
+            pt.stop()
+        self.p.stop()
+        self.tmp.cleanup()
+
+    async def test_combine_decline_via_cans_and_cant_serve_and_poll_no_no_replacement(self):
+        db.put_assignment(self.sid, self.clean, 0, self.a, 'confirmed')
+        row_a = next(a['id'] for a in db.assignments_of(self.sid) if a['role'] == self.clean and a['person_id'] == self.a)
+        with patch.object(assignments, 'ask_next_replacement', new=AsyncMock()) as repl:
+            cb = FakeCallback(701, f'cans:a:{row_a}')
+            cb.message = FakeMessage(701, message_id=55)
+            await assignments.on_cant_pick(cb)
+            repl.assert_not_awaited()
+
+        db.put_assignment(self.sid, self.clean, 1, self.b, 'confirmed')
+        row_b = next(a['id'] for a in db.assignments_of(self.sid) if a['role'] == self.clean and a['person_id'] == self.b)
+        msg = FakeMessage(702, text='Не смогу')
+        with patch.object(assignments, 'ask_next_replacement', new=AsyncMock()) as repl:
+            await assignments._handle_cant_serve(msg)
+            repl.assert_not_awaited()
+        self.assertEqual(db.get_assignment(row_b)['status'], 'vacant')
+
+        db.put_assignment(self.sid, self.clean, 2, self.a, 'pending')
+        poll_id = db.create_poll(self.sid, self.clean, self.a, kind='responsible')
+        poll = db.get_poll(poll_id)
+        with patch.object(assignments, 'ask_next_replacement', new=AsyncMock()) as repl:
+            cb = FakeCallback(701, f"bq:{poll['id']}:no")
+            cb.message = FakeMessage(701, message_id=77)
+            await assignments.on_poll_answer(cb)
+            repl.assert_not_awaited()
+
+    async def test_pub_join_adds_extra_combine_slot_and_never_duplicates_role(self):
+        # Основная роль и стартовый слот совмещаемой уже заняты
+        db.put_assignment(self.sid, self.sound, 0, self.a, 'confirmed')
+        db.put_assignment(self.sid, self.clean, 0, self.a, 'confirmed')
+
+        reply = await assignments.handle_schedule_callback('join', self.sid, platform='tg', tg_id=703, username='vitya')
+        self.assertIn('✅', reply)
+        c_rows = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.c and r['role'] == self.clean]
+        self.assertEqual(len(c_rows), 1)
+        self.assertEqual(c_rows[0]['status'], 'confirmed')
+        self.assertGreaterEqual(c_rows[0]['slot'], 1)
+
+        reply2 = await assignments.handle_schedule_callback('join', self.sid, platform='tg', tg_id=703, username='vitya')
+        self.assertIn('уже записан', reply2)
+        c_rows2 = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.c and r['role'] == self.clean]
+        self.assertEqual(len(c_rows2), 1, 'повторный отклик не создаёт вторую строку в той же совмещаемой роли')
+
+        # Старый отклик pub:clean при открытом pending-строке подтверждает её, а не создаёт новую в соседнем слоте
+        db.put_assignment(self.sid, self.clean, 5, self.b, 'pending', kind='responsible')
+        pending_id = next(a for a in db.assignments_of(self.sid) if a['role'] == self.clean and a['person_id'] == self.b)['id']
+        r3 = await assignments.handle_schedule_callback('clean', self.sid, platform='max', username='borya', full_name='Боря')
+        self.assertIn('✅', r3)
+        b_rows = [r for r in db.assignments_of(self.sid) if r['role'] == self.clean and r['person_id'] == self.b]
+        self.assertEqual(len(b_rows), 1)
+        self.assertEqual(b_rows[0]['id'], pending_id)
+        self.assertEqual(b_rows[0]['status'], 'confirmed')
+
+
+if __name__ == '__main__':
+    unittest.main()

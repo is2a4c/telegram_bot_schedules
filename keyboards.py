@@ -261,7 +261,7 @@ def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKey
         emoji = role.emoji if role else "•"
         who = a["name"] if a["person_id"] else "— пусто —"
         kind = " · стажёр" if a["kind"] == "trainee" else ""
-        code = KIND_CODES[a["kind"]]
+        code = KIND_CODES.get(a["kind"], "r")
         row = [btn(f"{emoji} {title}{kind}: {who}", f"cs:{iso}:{a['role']}:{code}:{a['slot']}:{team_id}")]
         if a["kind"] == "responsible" and not (role and role.combine) and a["role"] not in seen_roles:
             seen_roles.add(a["role"])
