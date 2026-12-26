@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
@@ -288,50 +288,75 @@ class PartsTests(unittest.TestCase):
 
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
-    async def test_accepts_single_update(self):
-        queue = asyncio.Queue()
-        app = mirror.make_webhook_app(queue, secret='')
-        async with TestClient(TestServer(app)) as client:
-            response = await client.post(
-                '/max/webhook', json={'update_type': 'message_created'})
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path_patch = patch.object(
+            db, 'DB_PATH', str(Path(self.tmp.name) / 'test.db')
+        )
+        self.path_patch.start()
+        db.init()
+
+    def tearDown(self):
+        self.path_patch.stop()
+        self.tmp.cleanup()
+
+    async def test_accepts_single_update_after_sync_processing(self):
+        bot = object()
+        with patch.object(mirror, 'handle_max_update', new=AsyncMock()) as handler:
+            app = mirror.make_webhook_app(bot, secret='')
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post(
+                    '/max/webhook', json={'update_type': 'message_created'})
+                body = await response.json()
         self.assertEqual(response.status, 200)
-        self.assertEqual(queue.qsize(), 1)
+        self.assertEqual(body, {'success': True})
+        handler.assert_awaited_once_with(bot, {'update_type': 'message_created'})
+
+    async def test_returns_500_when_processing_fails(self):
+        with patch.object(mirror, 'handle_max_update', new=AsyncMock(side_effect=RuntimeError('db down'))):
+            app = mirror.make_webhook_app(object(), secret='')
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post(
+                    '/max/webhook', json={'update_type': 'message_created'})
+                body = await response.json()
+        self.assertEqual(response.status, 500)
+        self.assertFalse(body['success'])
 
     async def test_rejects_wrong_secret(self):
-        queue = asyncio.Queue()
-        app = mirror.make_webhook_app(queue, secret='s3cret')
-        async with TestClient(TestServer(app)) as client:
-            bad = await client.post(
-                '/max/webhook', json={'update_type': 'message_created'},
-                headers={'X-Max-Bot-Api-Secret': 'wrong'})
-            non_ascii = await client.post(
-                '/max/webhook', json={'update_type': 'message_created'},
-                headers={'X-Max-Bot-Api-Secret': 'sécrét'})
-            good = await client.post(
-                '/max/webhook', json={'update_type': 'message_created'},
-                headers={'X-Max-Bot-Api-Secret': 's3cret'})
+        with patch.object(mirror, 'handle_max_update', new=AsyncMock()) as handler:
+            app = mirror.make_webhook_app(object(), secret='s3cret')
+            async with TestClient(TestServer(app)) as client:
+                bad = await client.post(
+                    '/max/webhook', json={'update_type': 'message_created'},
+                    headers={'X-Max-Bot-Api-Secret': 'wrong'})
+                non_ascii = await client.post(
+                    '/max/webhook', json={'update_type': 'message_created'},
+                    headers={'X-Max-Bot-Api-Secret': 'sécrét'})
+                good = await client.post(
+                    '/max/webhook', json={'update_type': 'message_created'},
+                    headers={'X-Max-Bot-Api-Secret': 's3cret'})
         self.assertEqual(bad.status, 403)
         self.assertEqual(non_ascii.status, 403)
         self.assertEqual(good.status, 200)
-        self.assertEqual(queue.qsize(), 1)
+        self.assertEqual(handler.await_count, 1)
 
     async def test_custom_path_is_routed(self):
-        queue = asyncio.Queue()
-        with patch.object(mirror, 'WEBHOOK_PATH', '/mro_bot_webhook'):
-            app = mirror.make_webhook_app(queue, secret='')
-        async with TestClient(TestServer(app)) as client:
-            response = await client.post(
-                '/mro_bot_webhook', json={'update_type': 'message_created'})
+        with patch.object(mirror, 'WEBHOOK_PATH', '/mro_bot_webhook'), \
+                patch.object(mirror, 'handle_max_update', new=AsyncMock()) as handler:
+            app = mirror.make_webhook_app(object(), secret='')
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post(
+                    '/mro_bot_webhook', json={'update_type': 'message_created'})
         self.assertEqual(response.status, 200)
-        self.assertEqual(queue.qsize(), 1)
+        self.assertEqual(handler.await_count, 1)
 
     async def test_bad_json_is_rejected(self):
-        queue = asyncio.Queue()
-        app = mirror.make_webhook_app(queue, secret='')
-        async with TestClient(TestServer(app)) as client:
-            response = await client.post('/max/webhook', data=b'not json')
+        with patch.object(mirror, 'handle_max_update', new=AsyncMock()) as handler:
+            app = mirror.make_webhook_app(object(), secret='')
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post('/max/webhook', data=b'not json')
         self.assertEqual(response.status, 400)
-        self.assertEqual(queue.qsize(), 0)
+        handler.assert_not_awaited()
 
 
 class SubscriptionClientTests(unittest.IsolatedAsyncioTestCase):
@@ -373,8 +398,9 @@ class SubscriptionClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebhookConfigTests(unittest.TestCase):
-    def check(self, url):
-        with patch.object(mirror, 'MAX_WEBHOOK_URL', url):
+    def check(self, url, secret='s3cret'):
+        with patch.object(mirror, 'MAX_WEBHOOK_URL', url), \
+                patch.object(mirror, 'MAX_WEBHOOK_SECRET', secret):
             return mirror.webhook_problem()
 
     def test_valid_url(self):
@@ -391,8 +417,18 @@ class WebhookConfigTests(unittest.TestCase):
     def test_requires_known_path(self):
         self.assertIn('/max/webhook', self.check('https://bot.example.com/hook'))
 
+    def test_requires_secret(self):
+        problem = self.check('https://bot.example.com/max/webhook', secret='')
+        self.assertIn('MAX_WEBHOOK_SECRET', problem)
+        with patch.object(mirror, 'MAX_WEBHOOK_URL', 'https://bot.example.com/max/webhook'), \
+                patch.object(mirror, 'MAX_WEBHOOK_SECRET', ''), \
+                patch.object(mirror, 'MAX_BOT_TOKEN', 'token'):
+            self.assertFalse(mirror.webhook_mode())
+            self.assertFalse(mirror.webhook_running())
+
     def test_custom_path(self):
-        with patch.object(mirror, 'WEBHOOK_PATH', '/mro_bot_webhook'):
+        with patch.object(mirror, 'WEBHOOK_PATH', '/mro_bot_webhook'), \
+                patch.object(mirror, 'MAX_WEBHOOK_SECRET', 's3cret'):
             with patch.object(mirror, 'MAX_WEBHOOK_URL',
                               'https://bot.example.com/mro_bot_webhook'):
                 self.assertEqual(mirror.webhook_problem(), '')
