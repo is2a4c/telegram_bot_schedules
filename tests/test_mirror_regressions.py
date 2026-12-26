@@ -45,7 +45,7 @@ class MirrorBase(unittest.IsolatedAsyncioTestCase):
         mirror._recent.clear()
         mirror._inflight.clear()
         mirror._channel_waiters.clear()
-        mirror._last_cleanup = time.monotonic()
+        mirror._last_cleanup = time.time()
         mirror._poll_running = False
         mirror._poll_task = None
 

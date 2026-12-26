@@ -17,11 +17,12 @@ RUN groupadd --gid 10001 mediabot \
     && mkdir -p /data \
     && chown -R 10001:10001 /app /data
 
-# база живёт в volume, а не в образе
+# база живёт в volume, а не в образе; entrypoint правит владельца volume и сбрасывает uid до 10001
 VOLUME /data
-USER 10001
+USER root
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=90s --retries=3 \
   CMD python -c "import os,sys,time; p=os.environ.get('HEARTBEAT_FILE','/data/heartbeat'); sys.exit(0 if not os.path.exists(p) or time.time()-os.path.getmtime(p) < 300 else 1)"
 
-CMD ["python", "bot.py"]
+ENTRYPOINT ["python", "/app/docker_entrypoint.py"]
+CMD ["bot.py"]

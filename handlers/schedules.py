@@ -58,12 +58,12 @@ async def cb_sheet_nearest(cb: CallbackQuery, state: FSMContext):
     await open_sheet(cb, team_id, iso)
 
 
-async def _notify_cb_user(cb: CallbackQuery, text: str):
+async def _notify_cb_user(cb: CallbackQuery, text: str, **kwargs):
     msg_answer = getattr(cb.message, "answer", None)
     if callable(msg_answer):
-        await msg_answer(text)
+        await msg_answer(text, **kwargs)
     else:
-        await bot.send_message(cb.from_user.id, text)
+        await bot.send_message(cb.from_user.id, text, **kwargs)
 
 
 def card_text(team_id: int, iso: str, full: bool = True) -> str:

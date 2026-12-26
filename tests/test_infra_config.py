@@ -596,17 +596,38 @@ class SystemdDockerAndScriptTests(unittest.TestCase):
     def test_docker_non_root_and_compose_consistent(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("USER 10001", dockerfile)
+        self.assertIn("USER root", dockerfile)
+        self.assertIn('ENTRYPOINT ["python", "/app/docker_entrypoint.py"]', dockerfile)
+        self.assertIn("docker_entrypoint.py", dockerfile + "")
         self.assertIn("--uid 10001", dockerfile)
         self.assertIn("HEARTBEAT_FILE=/data/heartbeat", dockerfile)
         self.assertIn("DB_PATH=/data/media_bot.db", dockerfile)
         self.assertIn("HEALTHCHECK", dockerfile)
         health_line = [line for line in dockerfile.splitlines() if "CMD python -c" in line]
         self.assertTrue(health_line and "curl" not in health_line[0])
-        self.assertIn('user: "10001:10001"', compose)
+        self.assertIn('user: "0:0"', compose)
         self.assertIn("HEARTBEAT_FILE: /data/heartbeat", compose)
         self.assertIn("DB_PATH: /data/media_bot.db", compose)
         self.assertIn("TZ: Europe/Moscow", compose)
+
+    def test_docker_entrypoint_chowns_data_and_drops_privileges(self):
+        import docker_entrypoint
+        chowned = []
+        calls = []
+        with (
+            patch("os.geteuid", return_value=0),
+            patch("os.path.isdir", return_value=True),
+            patch("os.walk", return_value=[("/tmp/fake_data", [], ["media_bot.db"])]),
+            patch("os.chown", side_effect=lambda p, u, g: chowned.append((p, u, g))),
+            patch("os.setgid", side_effect=lambda g: calls.append(("setgid", g))),
+            patch("os.setuid", side_effect=lambda u: calls.append(("setuid", u))),
+            patch("os.execvp", side_effect=lambda exe, argv: calls.append(("exec", argv))),
+            patch("sys.argv", ["python", "bot.py"]),
+        ):
+            docker_entrypoint.prepare_and_exec("/tmp/fake_data")
+        self.assertIn(("/tmp/fake_data/media_bot.db", 10001, 10001), chowned)
+        self.assertIn(("setuid", 10001), calls)
+        self.assertIn(("exec", [docker_entrypoint.sys.executable, "bot.py"]), calls)
 
     def test_install_xray_integrity_check_kept(self):
         text = (ROOT / "deploy/xray/install_xray.sh").read_text(encoding="utf-8")

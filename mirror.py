@@ -164,9 +164,10 @@ async def shutdown() -> None:
 
 
 def _maybe_cleanup() -> None:
+    """Очистка mirror_map раз в сутки по wall-clock: monotonic зависит от аптайма ОС и на новом хосте мал."""
     global _last_cleanup
-    now = time.monotonic()
-    if now - _last_cleanup < 86400:
+    now = time.time()
+    if _last_cleanup and now - _last_cleanup < 86400:
         return
     _last_cleanup = now
     try:

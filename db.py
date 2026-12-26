@@ -357,8 +357,14 @@ def init():
 
 
 def _recover_interrupted_rebuilds():
-    """Восстановить строки из *_old, если старая версия миграции прервалась посередине."""
+    """Восстановить строки из *_old, если старая версия миграции прервалась посередине.
+
+    insert_cols и select_cols формируются в одном порядке строго парами (никакого
+    смещения индексов), team_id проставляется явно — строки NOT NULL не пропадают
+    через OR IGNORE. Таблица *_old удаляется только после успешного переноса.
+    """
     tables = ("schedules", "assignments", "polls", "settings", "declines")
+    recovered = False
     with _rebuild_conn() as c:
         existing = {
             r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -369,20 +375,21 @@ def _recover_interrupted_rebuilds():
                 continue
             old_cols = [r["name"] for r in c.execute(f"PRAGMA table_info({old_name})")]
             new_cols = [r["name"] for r in c.execute(f"PRAGMA table_info({name})")]
-            cols = [col for col in old_cols if col in new_cols]
-            if "team_id" in new_cols and "team_id" not in cols and "id" in cols:
+            insert_cols = [col for col in old_cols if col in new_cols]
+            select_exprs = list(insert_cols)
+            if "team_id" in new_cols and "team_id" not in insert_cols:
                 team_id = _ensure_default_team(c)
-                select_cols = [f"{team_id} AS team_id" if col == "id" else col for col in cols]
-                insert_cols = ["team_id", *cols]
-            else:
-                insert_cols = cols
-                select_cols = cols
+                insert_cols.insert(0, "team_id")
+                select_exprs.insert(0, str(team_id))
             if insert_cols:
                 c.execute(
                     f"INSERT OR IGNORE INTO {name} ({', '.join(insert_cols)}) "
-                    f"SELECT {', '.join(select_cols)} FROM {old_name}"
+                    f"SELECT {', '.join(select_exprs)} FROM {old_name}"
                 )
             c.execute(f"DROP TABLE {old_name}")
+            recovered = True
+    if recovered:
+        _check_foreign_keys()
 
 
 def ensure_clean_role(team_id: int):

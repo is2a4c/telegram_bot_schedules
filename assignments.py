@@ -862,6 +862,37 @@ async def on_answer(cb: CallbackQuery):
         log.exception("ошибка в побочных действиях ответа на назначение %s", aid)
 
 
+def _apply_poll_yes_db(poll: dict) -> tuple[Optional[int], list, list, Optional[str]]:
+    """Синхронно применить «да» по открытому опросу под answer_lock (без сети)."""
+    target = _pick_poll_target(poll)
+    if not target:
+        db.set_poll_status(poll["id"], "closed")
+        return None, [], [], "Место уже заняли — опрос закрыт"
+    sched = db.get_schedule_by_id(poll["schedule_id"])
+    conflict = busy_conflict(sched, poll["role"], poll["person_id"], except_id=target["id"]) if sched else None
+    if conflict:
+        db.set_poll_status(poll["id"], "closed")
+        return None, [], [], conflict
+    placed = db.place_person(
+        poll["schedule_id"], poll["role"], target["slot"], poll["person_id"],
+        "confirmed", kind=poll["kind"],
+        reserved=bool(target["reserved"]), source=target["source"] or "auto",
+    )
+    db.set_poll_status(poll["id"], "yes")
+    db.add_signal("confirm", poll["person_id"], poll["role"], poll["date"])
+    a_now = db.get_assignment(placed["id"])
+    cleared = _clear_provisional(sched, poll["person_id"], a_now["id"]) if a_now and sched else []
+    db.forget_deferred_question(placed["id"])
+    retire = []
+    for p in db.polls_of_schedule(poll["schedule_id"]):
+        if p["id"] != poll["id"] and p["status"] == "pending" and (
+            (target["id"] and p["assignment_id"] == target["id"]) or p["person_id"] == poll["person_id"]
+        ):
+            db.set_poll_status(p["id"], "closed")
+            retire.append(dict(p))
+    return placed["id"], cleared, retire, None
+
+
 @router.callback_query(F.data.startswith("bq:"))
 async def on_poll_answer(cb: CallbackQuery):
     parts = cb.data.split(":")
@@ -905,41 +936,17 @@ async def on_poll_answer(cb: CallbackQuery):
                 alert_text = "Ты сейчас не отмечен(а) как активный(ая) в команде — уточни у куратора"
                 edit_text_value = "⚠️ Ты не отмечен как активный участник команды — уточни у куратора."
             elif verdict == "yes":
-                target = _pick_poll_target(poll)
-                if not target:
-                    db.set_poll_status(poll_id, "closed")
-                    alert_text = "Место уже заняли — опрос закрыт"
-                    edit_text_value = "⚠️ Место уже занято — спасибо за отклик!"
+                aid_new, cleared_y, retire_y, err_y = _apply_poll_yes_db(dict(poll))
+                retire_polls = retire_y
+                if aid_new is None:
+                    alert_text = err_y
+                    edit_text_value = f"⚠️ {err_y}" if err_y and not err_y.startswith("Место уже заняли") else "⚠️ Место уже занято — спасибо за отклик!"
                 else:
-                    sched = db.get_schedule_by_id(poll["schedule_id"])
-                    conflict = busy_conflict(sched, poll["role"], poll["person_id"], except_id=target["id"]) if sched else None
-                    if conflict:
-                        db.set_poll_status(poll_id, "closed")
-                        alert_text = conflict
-                        edit_text_value = f"⚠️ {conflict}"
-                    else:
-                        placed = db.place_person(
-                            poll["schedule_id"], poll["role"], target["slot"], poll["person_id"],
-                            "confirmed", kind=poll["kind"],
-                            reserved=bool(target["reserved"]), source=target["source"] or "auto",
-                        )
-                        db.set_poll_status(poll_id, "yes")
-                        db.add_signal("confirm", poll["person_id"], poll["role"], poll["date"])
-                        a_now = db.get_assignment(placed["id"])
-                        cleared = _clear_provisional(sched, poll["person_id"], a_now["id"]) if a_now and sched else []
-                        db.forget_deferred_question(placed["id"])
-                        for p in db.polls_of_schedule(poll["schedule_id"]):
-                            if p["id"] != poll_id and p["status"] == "pending" and (
-                                (target["id"] and p["assignment_id"] == target["id"])
-                                or p["person_id"] == poll["person_id"]
-                            ):
-                                db.set_poll_status(p["id"], "closed")
-                                retire_polls.append(dict(p))
-                        edit_text_value = _confirm_text(a_now) if a_now else "✅ Записал! Спасибо!"
-                        markup_value = _cancel_only_markup(placed["id"]) if a_now else None
-                        alert_text = "Записал ✅"
-                        own_poll_d = dict(poll)
-                        followup = ("confirm", placed["id"], cleared, own_poll_d)
+                    a_now = db.get_assignment(aid_new)
+                    edit_text_value = _confirm_text(a_now) if a_now else "✅ Записал! Спасибо!"
+                    markup_value = _cancel_only_markup(aid_new)
+                    alert_text = "Записал ✅"
+                    followup = ("confirm", aid_new, cleared_y, dict(poll))
             else:
                 db.set_poll_status(poll_id, "no")
                 sched = db.get_schedule_by_id(poll["schedule_id"])
@@ -1003,7 +1010,7 @@ def _pick_poll_target(poll):
         if (t and t["role"] == poll["role"] and t["kind"] == poll["kind"]
                 and t["status"] in {"pending", "vacant"}
                 and (not t["reserved"] or t["person_id"] in (None, poll["person_id"]))):
-            return t
+            return dict(t)
     free = [
         a for a in rows
         if a["role"] == poll["role"] and a["kind"] == poll["kind"]
@@ -2026,34 +2033,64 @@ async def try_text_confirmation(message: Message) -> bool:
     person = db.get_person_by_tg_id(message.from_user.id)
     if not person:
         return False
+    today = today_iso()
     pending = [
-        a for a in (db.get_assignment(x["id"]) for x in db.upcoming_assignments_for_tg(message.from_user.id, today_iso()))
+        a for a in (db.get_assignment(x["id"]) for x in db.upcoming_assignments_for_tg(message.from_user.id, today))
         if a is not None and a["status"] == "pending"
     ]
-    if raw not in _POSITIVE_WORDS and not (raw == "подтверждаю" and pending):
+    pending_polls = [p for p in db.upcoming_polls_for_person(person["id"], today) if p["status"] == "pending"]
+    items: list[tuple[str, object]] = [("a", a) for a in pending]
+    own_row_ids = {a["id"] for a in pending}
+    for p in pending_polls:
+        if p["assignment_id"] not in own_row_ids:
+            items.append(("p", p))
+
+    if raw not in _POSITIVE_WORDS and not (raw == "подтверждаю" and items):
         return False
-    if not pending:
+    if not items:
         if raw in _POSITIVE_WORDS:
-            await message.answer(
-                "Сейчас нет вопросов, которые ждут твоего ответа. Когда понадобишься — напишу."
-            )
+            await message.answer("Сейчас нет вопросов, которые ждут твоего ответа. Когда понадобишься — напишу.")
             return True
         return False
-    if len(pending) > 1 and raw in _POSITIVE_WORDS:
-        buttons = [
-            [InlineKeyboardButton(
-                text=f"✅ {scheduler.human_date(a['date'])} · {_question_title(a)}",
-                callback_data=f"ans:{a['id']}:yes",
-            )]
-            for a in pending[:10]
-        ]
+    if len(items) > 1:
+        buttons = []
+        for code, obj in items[:10]:
+            title = _question_title(obj) if code == "a" else _role_title(obj["team_id"], obj["role"])
+            prefix = "ans" if code == "a" else "bq"
+            buttons.append([InlineKeyboardButton(
+                text=f"✅ {scheduler.human_date(obj['date'])} · {title}"[:64],
+                callback_data=f"{prefix}:{obj['id']}:yes",
+            )])
         await message.answer(
             "У тебя несколько открытых вопросов — выбери, на какое служение отвечаешь «да»:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
         return True
 
-    a = pending[0]
+    item_code, obj = items[0]
+    if item_code == "p":
+        async with answer_lock:
+            fresh_poll = db.get_poll(obj["id"])
+            if not fresh_poll or fresh_poll["status"] != "pending":
+                closed_early = True
+            else:
+                aid_new, cleared_p, retire_p, err_p = _apply_poll_yes_db(dict(fresh_poll))
+                own_poll_d = dict(fresh_poll)
+                closed_early = False
+        if closed_early:
+            await message.answer("Этот вопрос уже закрыт.")
+            return True
+        if aid_new is None:
+            await message.answer(f"⚠️ {err_p or 'Место уже занято'}.")
+            return True
+        fresh_a = db.get_assignment(aid_new)
+        human_p = scheduler.human_date(fresh_a["date"]) if fresh_a else ""
+        title_p = _question_title(fresh_a) if fresh_a else _role_title(obj["team_id"], obj["role"])
+        await _run_confirm_tasks(aid_new, cleared_p, retire_p, own_poll_d, skip_message_id=None)
+        await message.answer(f"✅ Записал тебя на {human_p}: {title_p}. Пост расписания обновлён.")
+        return True
+
+    a = obj
     async with answer_lock:
         fresh = db.get_assignment(a["id"])
         if not fresh or fresh["status"] != "pending":
