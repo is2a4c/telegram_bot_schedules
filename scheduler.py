@@ -195,7 +195,20 @@ def manual_candidates(
     Возвращает (person_row, значок). Любого свободного человека можно поставить
     вручную, стажёра — повысить в ответственные. Отказ не скрывает кандидата
     (помечается «отказ» и снимается явным решением куратора).
+    Для уборки порядок строго по правилам уборки (`clean_candidates`).
     """
+    if role == CLEAN_KEY:
+        rows_all = db.assignments_of(schedule_id)
+        exclude_ids = {a["person_id"] for a in rows_all if a["kind"] == "clean" and a["slot"] != slot and a["person_id"]}
+        pool = clean_candidates(team_id, schedule_id, iso_date, exclude=exclude_ids)
+        out_clean = [(p, "") for p in pool]
+        present = {p["id"] for p in pool}
+        declined_clean = db.declined_people(schedule_id, CLEAN_KEY)
+        for p in db.all_people(team_id):
+            if p["active"] and p["id"] in declined_clean and p["id"] not in present and p["id"] not in exclude_ids:
+                out_clean.append((p, " · отказ"))
+        return out_clean[:limit]
+
     rows = db.assignments_of(schedule_id)
     role_obj = db.role_by_key(team_id, role)
     combine = bool(role_obj and role_obj.combine) or role == CLEAN_KEY

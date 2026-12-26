@@ -202,6 +202,10 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     action = parts[2] if len(parts) > 2 else None
     if action != "group":
         clear_pending_for_user(cb.from_user.id)
+    # Любой переход по экранам настроек сбрасывает висящую форму ввода;
+    # ветки, открывающие форму, выставляют своё state ниже по коду.
+    await state.clear()
+    await state.update_data(team_id=team_id)
     arg = parts[3] if len(parts) > 3 else None
     # "yes" сидит в разных местах в зависимости от формы callback_data:
     # у role_del есть свой аргумент (key) перед подтверждением — "...:role_del:{key}:yes",

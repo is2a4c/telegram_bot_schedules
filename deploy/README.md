@@ -96,20 +96,12 @@ pct exec 201 -- journalctl -u media-bot -n 20 --no-pager
 пользователем с фиксированным UID/GID `10001` (`USER 10001` в образе и
 `user: "10001:10001"` в compose).
 
-Перед первым запуском создай каталог и отдай его этому UID — иначе bind mount
-останется root-овским и SQLite не сможет создать файл базы или WAL:
-
-```bash
-mkdir -p ./data
-chown -R 10001:10001 ./data
-docker compose up -d --build
-```
-
-Если `./data` раньше писал root, однократно выполни `chown -R 10001:10001 ./data`
-при остановленном контейнере. Не запускай одновременно Docker-бота и
-systemd-бота на одной базе (и одинаковом токене Telegram). Если потом переключаешься
-обратно на systemd под `mediabot` — верни владельца файлов БД командой
-`chown mediabot:mediabot media_bot.db*`.
+Перед запуском достаточно штатной команды `docker compose up -d --build` (ручной `chown` не нужен):
+контейнер стартует через `docker_entrypoint.py`, который исправляет владельца файлов в `/data`
+на `10001:10001` (включая старый root-owned bind mount `./data`) и сам сбрасывает права до uid `10001`
+до запуска `bot.py`. Не запускай одновременно Docker-бота и systemd-бота на одной базе (и одинаковом
+токене Telegram). Если потом переключаешься обратно на systemd под `mediabot` — верни владельца
+файлов БД командой `chown mediabot:mediabot media_bot.db*`.
 
 `HEALTHCHECK` образа проверяет через `python -c` (без curl) свежесть heartbeat:
 после стартового периода 90 с файл heartbeat старше 5 минут помечает контейнер
