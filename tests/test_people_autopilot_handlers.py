@@ -93,22 +93,23 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cb.answers, [('Это не твоя роль', True)])
         self.assertEqual(db.skill_level(self.lead, self.sound), 'responsible')
 
-    async def test_toggle_active_and_sync_identities(self):
+    async def test_toggle_active_and_legacy_sync_is_safe_without_fetch(self):
         cb = FakeCallback(900, f'tg:{self.lead}')
         await people_handler.cb_toggle_active(cb)
         self.assertEqual(db.get_person(self.lead)['active'], 0)
         self.assertIn('Убрал из расписания', cb.answers[-1][0])
 
         linked = db.add_person_by_tg_id(self.team, 700)
-        app.bot.get_chat.side_effect = [
-            SimpleNamespace(first_name='Анна', username='anna', title=None),
-            RuntimeError('no'),
-        ]
+        app.bot.get_chat.reset_mock()
         sync_cb = FakeCallback(900, 'sync')
         await people_handler.cb_sync(sync_cb, FakeState({'team_id': self.team}))
-        self.assertEqual(db.get_person(linked)['name'], 'Анна')
-        self.assertEqual(db.get_person(linked)['username'], 'anna')
-        self.assertIn('Обновил: 1 чел.', sync_cb.message.edit_text.await_args.args[0])
+        app.bot.get_chat.assert_not_awaited()
+        self.assertIsNone(db.get_person(linked)['username'])
+        self.assertTrue(sync_cb.answers)
+
+        foreign_cb = FakeCallback(901, 'sync')
+        await people_handler.cb_sync(foreign_cb, FakeState({'team_id': self.team}))
+        app.bot.get_chat.assert_not_awaited()
 
     async def test_add_person_via_forward_username_and_duplicate(self):
         state = FakeState({'team_id': self.team})
@@ -219,18 +220,28 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         lead_set = FakeCallback(900, 'a:lead:5')
         await autopilot_handler.cb_auto_set(lead_set, FakeState({'team_id': self.team}))
         self.assertEqual(db.get_int(self.team, 'lead_days'), 5)
+        autopilot_handler.auto.create_due_schedules.assert_awaited()
+        autopilot_handler.auto.publish_due.assert_not_awaited()
 
+        old_hours = db.get_int(self.team, 'publish_hours')
         hours_menu = FakeCallback(900, 'a:hours')
         await autopilot_handler.cb_auto_set(hours_menu, FakeState({'team_id': self.team}))
         hours_set = FakeCallback(900, 'a:hours:12')
         await autopilot_handler.cb_auto_set(hours_set, FakeState({'team_id': self.team}))
-        self.assertEqual(db.get_int(self.team, 'publish_hours'), 12)
+        self.assertEqual(db.get_int(self.team, 'publish_hours'), old_hours)
+        self.assertTrue(hours_set.answers)
+        self.assertFalse(any(
+            b.callback_data and 'hours' in b.callback_data
+            for row in autopilot_handler.kb.team_settings_menu(self.team, True).inline_keyboard
+            for b in row
+        ))
 
-
+        db.set_team_group(self.team, -100123, 'Группа')
         clear = FakeCallback(900, 'a:chat:clear')
         await autopilot_handler.cb_auto_set(clear, FakeState({'team_id': self.team}))
         self.assertIn('Чат публикации очищен', clear.answers[-1][0])
         self.assertFalse(db.get_setting(self.team, 'publish_chat'))
+        self.assertIsNone(db.get_team(self.team)['group_chat_id'])
 
     async def test_autopilot_chat_link_requires_username(self):
         with patch.object(autopilot_handler, 'ensure_bot_username', new=AsyncMock(return_value=None)):
@@ -241,7 +252,11 @@ class PeopleAndAutopilotHandlerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(autopilot_handler, 'ensure_bot_username', new=AsyncMock(return_value='my_bot')):
             cb = FakeCallback(900, 'a:chat')
             await autopilot_handler.cb_auto_set(cb, FakeState({'team_id': self.team}))
-            self.assertEqual(PENDING_GROUP_LINK[900], ('pub', self.team))
+            self.assertEqual(PENDING_GROUP_LINK[900], ('link', self.team))
+            self.assertEqual(
+                cb.message.edit_text.await_args.kwargs['reply_markup'].inline_keyboard[-1][0].callback_data,
+                f'tm:{self.team}:cat:settings',
+            )
 
 
 if __name__ == '__main__':

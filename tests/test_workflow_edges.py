@@ -117,7 +117,7 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second, [])
         self.assertEqual(db.get_schedule_by_id(sid)['status'], 'published')
 
-    async def test_manual_publish_after_auto_preview_notifies_auto_assigned(self):
+    async def test_manual_publish_after_auto_preview_keeps_assignment_pending(self):
         db.set_setting(self.team, 'auto_publish', '0')
         db.set_setting(self.team, 'publish_hours', '24')
         db.set_setting(self.team, 'publish_chat', '-1001')
@@ -129,9 +129,10 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await auto.publish_due(self.team), [self.iso])
 
         sound_row = next(a for a in db.assignments_of(sid) if a['role'] == self.sound and a['kind'] == 'responsible')
-        self.assertEqual(sound_row['status'], 'confirmed')
+        self.assertEqual(sound_row['status'], 'pending')
         self.assertEqual(db.get_schedule_by_id(sid)['status'], 'published')
-        self.assertTrue(any('автоматически назначен' in t for _, t, _ in self.sent))
+        self.assertTrue(any('Ты назначен ответственным' in t for _, t, _ in self.sent))
+        self.assertFalse(any('автоматически назначен' in t for _, t, _ in self.sent))
         with patch.object(auto, '_hours_left', return_value=0):
             self.assertEqual(await auto.publish_due(self.team), [])
 
@@ -146,11 +147,11 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first, [self.iso])
         self.assertEqual(db.get_schedule_by_id(sid)['status'], 'published')
-        notified = {chat_id for chat_id, text, _ in self.sent if 'включён в расписание' in text}
-        expected = {a['tg_id'] for a in db.assignments_of(sid) if a['person_id']}
+        notified = {chat_id for chat_id, text, _ in self.sent if 'Ты назначен' in text}
+        expected = {a['tg_id'] for a in db.assignments_of(sid) if a['person_id'] and a['status'] == 'pending'}
         self.assertEqual(notified, expected)
 
-    async def test_auto_publish_missing_roles_notifies_once(self):
+    async def test_auto_publish_missing_roles_publishes_vacancy_without_auto_confirm(self):
         db.set_setting(self.team, 'publish_chat', '-1001')
         db.set_setting(self.team, 'auto_publish', '1')
         db.set_setting(self.team, 'publish_hours', '24')
@@ -162,9 +163,10 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
             await auto.publish_due(self.team)
             await auto.publish_due(self.team)
 
-        self.assertEqual(notify.await_count, 1)
-        self.assertEqual(db.get_schedule_by_id(sid)['publish_notice_sent'], 1)
-        self.assertIn('📹 Оператор', notify.await_args.args[1])
+        notify.assert_not_awaited()
+        self.assertEqual(db.get_schedule_by_id(sid)['publish_notice_sent'], 0)
+        self.assertEqual(db.get_schedule_by_id(sid)['status'], 'published')
+        self.assertTrue(any('📹 Оператор' in text and 'Нужен ответственный' in text for _, text, _ in self.sent))
 
     async def test_publish_without_chat_saves_snapshot_and_notifies(self):
         sid = self.build()
@@ -174,9 +176,9 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         schedule = db.get_schedule_by_id(sid)
         self.assertIsNone(schedule['published_message_id'])
         self.assertIsNotNone(schedule['published_snapshot'])
-        participants = {a['tg_id'] for a in db.assignments_of(sid) if a['person_id']}
-        notified = {chat_id for chat_id, text, _ in self.sent if 'включён в расписание' in text}
-        self.assertEqual(notified, participants)
+        expected = {a['tg_id'] for a in db.assignments_of(sid) if a['person_id'] and a['status'] == 'pending'}
+        notified = {chat_id for chat_id, text, _ in self.sent if 'Ты назначен' in text}
+        self.assertEqual(notified, expected)
 
     async def test_sync_falls_back_to_new_message_when_post_deleted(self):
         from aiogram.exceptions import TelegramBadRequest
@@ -251,9 +253,9 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         db.put_assignment(sid, self.sound, 0, self.lead, 'pending', reserved=True)
         db.put_assignment(sid, camera, 0, None, 'vacant')
 
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
 
-        self.assertEqual(missing, [camera])
+        self.assertTrue(any(row['role'] == camera and row['status'] == 'vacant' for row in db.assignments_of(sid)))
         sound_row = next(a for a in db.assignments_of(sid) if a['role'] == self.sound)
         self.assertEqual(sound_row['person_id'], self.lead)
 
@@ -375,7 +377,9 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         db.put_assignment(sid, camera, 0, None, 'vacant')
         db.put_assignment(sid, camera, 1, None, 'vacant')
 
-        self.assertEqual(scheduler.auto_assign_responsible(sid), [camera])
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
+        vacant_roles = {row['role'] for row in db.assignments_of(sid) if row['status'] == 'vacant'}
+        self.assertEqual(vacant_roles, {camera})
 
     async def test_change_person_preserves_trainee_kind(self):
         sid = self.build()
@@ -425,8 +429,10 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         edited_channel_posts = [e for e in self.edits if e[0] == '-1001']
         self.assertTrue(edited_channel_posts)
         self.assertFalse(any(chat_id == '-1001' for chat_id, _, _ in self.sent))
-        curator_messages = [t for cid, t, _ in self.sent if cid == 900]
-        self.assertTrue(any('Оператор' in t for t in curator_messages))
+        self.assertTrue(cb.message.edit_text.await_args_list)
+        card_text = cb.message.edit_text.await_args_list[-1].args[0]
+        self.assertIn('Оператор', card_text)
+        self.assertEqual(cb.message.answers if hasattr(cb.message, 'answers') else [], [])
         self.assertIsNotNone(db.get_schedule_by_id(sid)['published_snapshot'])
 
 

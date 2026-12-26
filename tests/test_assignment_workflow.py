@@ -95,7 +95,7 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Последние ', recent_text)
         self.assertNotIn('Прошлое событие', recent_text)
 
-    async def test_publish_assigns_missing_roles_and_notifies_participants(self):
+    async def test_publish_keeps_vacancy_and_notifies_actual_participants(self):
         sid = scheduler.build_draft(self.team, self.iso)
         db.put_assignment(sid, self.sound, 0, None, 'vacant')
         self.sent.clear()
@@ -106,13 +106,14 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schedule['status'], 'published')
         self.assertIsNotNone(schedule['published_message_id'])
         published = db.assignments_of(sid)
-        self.assertTrue(all(a['status'] == 'confirmed' for a in published if a['kind'] == 'responsible'))
-        participants = {a['tg_id'] for a in published if a['person_id']}
-        notified = {chat_id for chat_id, text, _ in self.sent if 'включён в расписание' in text}
-        self.assertEqual(notified, participants)
+        self.assertFalse(any(a['status'] == 'confirmed' and a['source'] == 'auto' for a in published))
+        self.assertTrue(any(a['status'] == 'vacant' for a in published if a['kind'] == 'responsible'))
+        notified = {chat_id for chat_id, text, _ in self.sent if 'Ты назначен' in text}
+        expected = {a['tg_id'] for a in published if a['person_id'] and a['status'] == 'pending'}
+        self.assertEqual(notified, expected)
         self.assertTrue(any(chat_id == '-100500' for chat_id, _, _ in self.sent))
 
-    async def test_auto_assigned_lead_gets_explicit_notice_and_asks_trainee(self):
+    async def test_auto_assigned_lead_stays_pending_and_trainee_is_asked(self):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, self.sound, 0, self.other, 'pending', reserved=True)
         lead_row = db.assignments_of(sid)[0]
@@ -122,7 +123,9 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await assignments.publish_schedule(sid))
 
         texts = [t for chat_id, t, _ in self.sent if chat_id == 102]
-        self.assertTrue(any('автоматически назначен' in t for t in texts), texts)
+        self.assertTrue(any('Ты назначен ответственным' in t for t in texts), texts)
+        self.assertFalse(any('автоматически назначен' in t for t in texts), texts)
+        self.assertEqual(db.get_assignment(lead_row['id'])['status'], 'pending')
         trainee_texts = [t for chat_id, t, _ in self.sent if chat_id == 103]
         self.assertTrue(any('Ты назначен стажёром' in t for t in trainee_texts), trainee_texts)
         self.assertIsNotNone(db.get_assignment(lead_row['id'])['person_id'])

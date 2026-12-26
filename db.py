@@ -8,11 +8,15 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import date as _date
+from datetime import date as _date, datetime as _datetime, time as _time
 from typing import Iterable, Optional
 
 from config import DB_PATH, DEFAULT_ROLES, Role
 from notifications import local_now
+
+CLEANING_ROLE = "cleaning"
+CLEANING_SLOTS = 2
+SERVICE_KINDS = ("main", "cleaning")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS deferred_questions (
@@ -77,6 +81,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     date    TEXT NOT NULL,
+    kind    TEXT NOT NULL DEFAULT 'main',     -- main | cleaning
     status  TEXT NOT NULL DEFAULT 'draft',    -- reserved | draft | polling | ready | published
     description TEXT,
     published_chat_id TEXT,
@@ -84,7 +89,7 @@ CREATE TABLE IF NOT EXISTS schedules (
     published_version INTEGER NOT NULL DEFAULT 0,
     published_snapshot TEXT,
     publish_notice_sent INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (team_id, date)
+    UNIQUE (team_id, date, kind)
 );
 -- индекс idx_schedules_team_date создаётся отдельно (см. _rebuild_schedules)
 
@@ -199,8 +204,6 @@ def conn():
     c = sqlite3.connect(DB_PATH, timeout=15)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
-    c.execute("PRAGMA journal_mode = WAL")
-    c.execute("PRAGMA busy_timeout = 15000")
     try:
         yield c
         c.commit()
@@ -236,6 +239,7 @@ def _rebuild_conn():
 
 def init():
     with conn() as c:
+        c.execute("PRAGMA journal_mode = WAL")
         c.executescript(SCHEMA)
         cols = {r["name"] for r in c.execute("PRAGMA table_info(assignments)")}
         if "reminded_at" not in cols:
@@ -294,6 +298,7 @@ def init():
     with conn() as c:
         schedule_cols = {r["name"] for r in c.execute("PRAGMA table_info(schedules)")}
         for column, definition in (
+            ("kind", "TEXT NOT NULL DEFAULT 'main'"),
             ("description", "TEXT"),
             ("published_chat_id", "TEXT"),
             ("published_message_id", "INTEGER"),
@@ -305,6 +310,13 @@ def init():
         ):
             if column not in schedule_cols:
                 c.execute(f"ALTER TABLE schedules ADD COLUMN {column} {definition}")
+    with conn() as c:
+        row = c.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schedules'"
+        ).fetchone()
+        schedule_sql = "".join((row["sql"] or "").split()) if row else ""
+    if "UNIQUE(team_id,date,kind)" not in schedule_sql:
+        _rebuild_schedules()
     _recover_interrupted_rebuilds()
     _fix_dangling_schedule_fk()
     with conn() as c:
@@ -323,9 +335,28 @@ def init():
         _rebuild_polls()
     _seed_special_roles_once()
     _normalize_legacy_kinds()
+    _migrate_combine_roles_to_cleaning()
+    _migrate_group_publish_settings()
     with conn() as c:
         c.execute("CREATE INDEX IF NOT EXISTS idx_people_team ON people(team_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_team_date ON schedules(team_id, date)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assignments_pending_reminders "
+            "ON assignments(remind_count, asked_at) WHERE status = 'pending' AND asked_at IS NOT NULL"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assignments_pending_escalations "
+            "ON assignments(asked_at, schedule_id) "
+            "WHERE status = 'pending' AND escalated_at IS NULL"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_polls_pending "
+            "ON polls(schedule_id, role, remind_count) WHERE status = 'pending'"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_polls_pending_reminders "
+            "ON polls(created_at) WHERE status = 'pending'"
+        )
         c.execute(
             "DELETE FROM mirror_map WHERE rowid NOT IN "
             "(SELECT MIN(rowid) FROM mirror_map GROUP BY target, target_id)"
@@ -591,8 +622,8 @@ def _check_foreign_keys():
         raise RuntimeError(f"Миграция оставила битые внешние ключи: {len(bad)} строк")
 
 
-def _rebuild_schedules(team_id: int):
-    """Пересоздать schedules с UNIQUE(team_id, date) вместо UNIQUE(date) атомарно."""
+def _rebuild_schedules(team_id: Optional[int] = None):
+    """Пересоздать schedules с UNIQUE(team_id, date, kind) и колонкой kind, сохраняя id и дочерние FK."""
     with _rebuild_conn() as c:
         old_cols = {r["name"] for r in c.execute("PRAGMA table_info(schedules)")}
         optional_defs = {
@@ -611,14 +642,200 @@ def _rebuild_schedules(team_id: int):
             "CREATE TABLE schedules ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE, "
-            "date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft'"
-            f"{extra_ddl}, UNIQUE (team_id, date))"
+            "date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', "
+            "kind TEXT NOT NULL DEFAULT 'main'"
+            f"{extra_ddl}, UNIQUE (team_id, date, kind))"
         )
-        cols = ", ".join(("id", "team_id", "date", "status", *extra_cols))
-        sel = ", ".join(f"{team_id}" if col == "team_id" else col for col in cols.split(", "))
-        _rebuild_table(c, "schedules", ddl, cols, sel)
+        col_names = ["id", "team_id", "date", "status", "kind", *extra_cols]
+        if "team_id" not in old_cols and team_id is None:
+            team_id = _ensure_default_team(c)
+        sel_parts = []
+        for col in col_names:
+            if col == "team_id" and "team_id" not in old_cols:
+                sel_parts.append(str(team_id))
+            elif col == "kind" and "kind" not in old_cols:
+                sel_parts.append("'main'")
+            else:
+                sel_parts.append(col)
+        _rebuild_table(c, "schedules", ddl, ", ".join(col_names), ", ".join(sel_parts))
         c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_team_date ON schedules(team_id, date)")
     _check_foreign_keys()
+
+
+def _migrate_combine_roles_to_cleaning():
+    """Перенести назначения combine-ролей из main-расписаний в независимые cleaning-расписания."""
+    with conn() as c:
+        combine_rows = c.execute(
+            "SELECT team_id, key FROM roles WHERE combine = 1 ORDER BY team_id, sort_order, id"
+        ).fetchall()
+    if not combine_rows:
+        return
+
+    by_team: dict[int, list[str]] = {}
+    for r in combine_rows:
+        keys = by_team.setdefault(r["team_id"], [])
+        if r["key"] not in keys:
+            keys.append(r["key"])
+
+    with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        for team_id, keys in by_team.items():
+            qm = ", ".join("?" for _ in keys)
+            params = (team_id, *keys, *keys, *keys)
+            main_schedules = c.execute(
+                f"""SELECT s.id, s.date, s.status FROM schedules s
+                    WHERE s.team_id = ? AND s.kind = 'main' AND (
+                        s.id IN (SELECT schedule_id FROM assignments WHERE role IN ({qm}))
+                        OR s.id IN (SELECT schedule_id FROM polls WHERE role IN ({qm}))
+                        OR s.id IN (SELECT schedule_id FROM declines WHERE role IN ({qm})))
+                    ORDER BY s.date, s.id""",
+                params,
+            ).fetchall()
+            for ms in main_schedules:
+                main_sid = ms["id"]
+                c.execute(
+                    "INSERT OR IGNORE INTO schedules (team_id, date, kind, status) "
+                    "VALUES (?, ?, 'cleaning', ?)",
+                    (team_id, ms["date"], ms["status"]),
+                )
+                clean_sid = c.execute(
+                    "SELECT id FROM schedules WHERE team_id = ? AND date = ? AND kind = 'cleaning'",
+                    (team_id, ms["date"]),
+                ).fetchone()["id"]
+
+                moved = c.execute(
+                    f"""SELECT id, person_id FROM assignments
+                        WHERE schedule_id = ? AND role IN ({qm}) ORDER BY slot, id""",
+                    (main_sid, *keys),
+                ).fetchall()
+                for a in moved:
+                    c.execute(
+                        "UPDATE assignments SET schedule_id = ?, role = ?, kind = 'responsible', slot = ? "
+                        "WHERE id = ?",
+                        (clean_sid, CLEANING_ROLE, -(1000000 + a["id"]), a["id"]),
+                    )
+                # Перенумеровываем все responsible-места уборки два прохода: без промежуточных UNIQUE-конфликтов.
+                clean_rows = c.execute(
+                    "SELECT id FROM assignments WHERE schedule_id = ? AND role = ? AND kind = 'responsible' "
+                    "ORDER BY slot, id",
+                    (clean_sid, CLEANING_ROLE),
+                ).fetchall()
+                for row in clean_rows:
+                    c.execute(
+                        "UPDATE assignments SET slot = ? WHERE id = ?",
+                        (-(2000000 + row["id"]), row["id"]),
+                    )
+                for slot, row in enumerate(clean_rows):
+                    c.execute("UPDATE assignments SET slot = ? WHERE id = ?", (slot, row["id"]))
+
+                today = local_now().date().isoformat()
+                start = service_start_for(team_id, ms["date"])
+                is_history = ms["date"] < today or (
+                    ms["date"] == today and start is not None
+                    and start <= local_now().strftime("%H:%M")
+                )
+                overflow = [] if is_history else [
+                    row["id"] for row in clean_rows[CLEANING_SLOTS:]
+                ]
+                if overflow:
+                    marks = ", ".join("?" for _ in overflow)
+                    _delete_assignments_by_ids(c, overflow)
+                    c.execute(
+                        f"UPDATE polls SET status = 'closed' WHERE assignment_id IN ({marks})",
+                        overflow,
+                    )
+
+                polls = c.execute(
+                    f"SELECT * FROM polls WHERE schedule_id = ? AND role IN ({qm}) ORDER BY id",
+                    (main_sid, *keys),
+                ).fetchall()
+                for p in polls:
+                    existing = c.execute(
+                        "SELECT id FROM polls WHERE schedule_id = ? AND role = ? AND person_id = ? "
+                        "AND kind = 'responsible' AND id != ?",
+                        (clean_sid, CLEANING_ROLE, p["person_id"], p["id"]),
+                    ).fetchone()
+                    if existing:
+                        c.execute(
+                            "UPDATE polls SET assignment_id = COALESCE(assignment_id, ?) WHERE id = ?",
+                            (p["assignment_id"], existing["id"]),
+                        )
+                        c.execute("DELETE FROM polls WHERE id = ?", (p["id"],))
+                    else:
+                        c.execute(
+                            "UPDATE polls SET schedule_id = ?, role = ?, kind = 'responsible' WHERE id = ?",
+                            (clean_sid, CLEANING_ROLE, p["id"]),
+                        )
+                person_aid: dict[int, int] = {}
+                current_rows = c.execute(
+                    "SELECT id, person_id FROM assignments WHERE schedule_id = ? ORDER BY slot, id",
+                    (clean_sid,),
+                ).fetchall()
+                for a in current_rows:
+                    if a["person_id"] is not None and a["person_id"] not in person_aid:
+                        person_aid[a["person_id"]] = a["id"]
+                for person_id, aid in person_aid.items():
+                    c.execute(
+                        "UPDATE polls SET assignment_id = ? "
+                        "WHERE schedule_id = ? AND role = ? AND person_id = ?",
+                        (aid, clean_sid, CLEANING_ROLE, person_id),
+                    )
+
+                declines = c.execute(
+                    f"SELECT person_id FROM declines WHERE schedule_id = ? AND role IN ({qm})",
+                    (main_sid, *keys),
+                ).fetchall()
+                for d in declines:
+                    c.execute(
+                        "INSERT OR IGNORE INTO declines (schedule_id, person_id, role) VALUES (?, ?, ?)",
+                        (clean_sid, d["person_id"], CLEANING_ROLE),
+                    )
+                c.execute(
+                    f"DELETE FROM declines WHERE schedule_id = ? AND role IN ({qm})",
+                    (main_sid, *keys),
+                )
+
+            for key in keys:
+                c.execute(
+                    "DELETE FROM skills WHERE role = ? AND person_id IN "
+                    "(SELECT id FROM people WHERE team_id = ?)",
+                    (key, team_id),
+                )
+                c.execute(
+                    "DELETE FROM role_curators WHERE team_id = ? AND role = ?",
+                    (team_id, key),
+                )
+            c.execute("DELETE FROM roles WHERE team_id = ? AND combine = 1", (team_id,))
+    _check_foreign_keys()
+
+
+def _migrate_group_publish_settings():
+    """Перенести устаревшие settings.publish_chat* в teams.group_chat_* и удалить дубликаты."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT team_id, key, value FROM settings WHERE key IN ('publish_chat', 'publish_chat_title')"
+        ).fetchall()
+        by_team: dict[int, dict[str, str]] = {}
+        for r in rows:
+            by_team.setdefault(r["team_id"], {})[r["key"]] = r["value"]
+        for team_id, vals in by_team.items():
+            legacy_chat = (vals.get("publish_chat") or "").strip()
+            if not legacy_chat:
+                continue
+            try:
+                chat_id = int(legacy_chat)
+            except ValueError:
+                continue
+            c.execute(
+                """UPDATE OR IGNORE teams
+                   SET group_chat_id = ?,
+                       group_chat_title = COALESCE(group_chat_title, ?)
+                   WHERE id = ? AND group_chat_id IS NULL""",
+                (chat_id, vals.get("publish_chat_title") or None, team_id),
+            )
+        c.execute(
+            "DELETE FROM settings WHERE key IN ('publish_chat', 'publish_chat_title')"
+        )
 
 
 def _rebuild_settings(team_id: int):
@@ -937,34 +1154,27 @@ def delete_role(team_id: int, key: str) -> list[int]:
     today = local_now().date().isoformat()
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        affected = [
+        schedule_ids = [
             r["id"] for r in c.execute(
-                "SELECT DISTINCT id FROM schedules WHERE team_id = ? AND date >= ?",
+                "SELECT id, date FROM schedules WHERE team_id = ? AND date >= ?",
                 (team_id, today),
-            )
+            ) if not service_started(team_id, r["date"])
         ]
-        c.execute(
-            """DELETE FROM deferred_questions WHERE assignment_id IN (
-                   SELECT a.id FROM assignments a JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND a.role = ? AND s.date >= ?
-               )""",
-            (team_id, key, today),
-        )
-        c.execute(
-            """DELETE FROM assignments WHERE role = ?
-               AND schedule_id IN (SELECT id FROM schedules WHERE team_id = ? AND date >= ?)""",
-            (key, team_id, today),
-        )
-        c.execute(
-            """DELETE FROM polls WHERE role = ?
-               AND schedule_id IN (SELECT id FROM schedules WHERE team_id = ?)""",
-            (key, team_id),
-        )
-        c.execute(
-            """DELETE FROM declines WHERE role = ?
-               AND schedule_id IN (SELECT id FROM schedules WHERE team_id = ? AND date >= ?)""",
-            (key, team_id, today),
-        )
+        if schedule_ids:
+            marks = ", ".join("?" for _ in schedule_ids)
+            params = [key, *schedule_ids]
+            c.execute(
+                f"""DELETE FROM deferred_questions WHERE assignment_id IN (
+                       SELECT id FROM assignments WHERE role = ? AND schedule_id IN ({marks})
+                   )""",
+                params,
+            )
+            c.execute(
+                f"DELETE FROM assignments WHERE role = ? AND schedule_id IN ({marks})", params,
+            )
+            c.execute(f"DELETE FROM polls WHERE role = ? AND schedule_id IN ({marks})", params)
+            c.execute(f"DELETE FROM declines WHERE role = ? AND schedule_id IN ({marks})", params)
+        affected = schedule_ids
         c.execute(
             """DELETE FROM skills WHERE role = ?
                AND person_id IN (SELECT id FROM people WHERE team_id = ?)""",
@@ -1111,6 +1321,14 @@ DEFAULTS = {
 
 def get_setting(team_id: int, key: str) -> str:
     with conn() as c:
+        if key == "publish_chat":
+            row = c.execute("SELECT group_chat_id FROM teams WHERE id = ?", (team_id,)).fetchone()
+            if row and row["group_chat_id"] is not None:
+                return str(row["group_chat_id"])
+            return DEFAULTS.get(key, "")
+        if key == "publish_chat_title":
+            row = c.execute("SELECT group_chat_title FROM teams WHERE id = ?", (team_id,)).fetchone()
+            return (row["group_chat_title"] or "") if row else ""
         row = c.execute(
             "SELECT value FROM settings WHERE team_id = ? AND key = ?", (team_id, key)
         ).fetchone()
@@ -1118,6 +1336,27 @@ def get_setting(team_id: int, key: str) -> str:
 
 
 def set_setting(team_id: int, key: str, value):
+    if key == "publish_chat":
+        if value is None or str(value).strip() == "":
+            set_team_group(team_id, None, None)
+            return
+        raw = str(value).strip()
+        try:
+            chat_id = int(raw)
+        except ValueError:
+            chat_id = raw
+        with conn() as c:
+            row = c.execute("SELECT group_chat_title FROM teams WHERE id = ?", (team_id,)).fetchone()
+        title = (row["group_chat_title"] if row else None) or raw
+        set_team_group(team_id, chat_id, title)
+        return
+    if key == "publish_chat_title":
+        with conn() as c:
+            c.execute(
+                "UPDATE teams SET group_chat_title = ? WHERE id = ?",
+                ("" if value is None else str(value), team_id),
+            )
+        return
     with conn() as c:
         c.execute(
             "INSERT INTO settings (team_id, key, value) VALUES (?, ?, ?) "
@@ -1280,7 +1519,23 @@ def service_start_for(team_id: int, iso: str) -> Optional[str]:
     return service_start_times(team_id).get(weekday)
 
 
+def service_started(team_id: int, iso_date: str, now: Optional[_datetime] = None) -> bool:
+    """Единая проверка начала даты; настройки уже начавшегося события не переоткрывают его."""
+    day = _date.fromisoformat(iso_date)
+    now = now or local_now()
+    if day != now.date():
+        return day < now.date()
+    start = service_start_for(team_id, iso_date)
+    if not start:
+        return False
+    hour, minute = (int(part) for part in start.split(":"))
+    return now >= _datetime.combine(day, _time(hour=hour, minute=minute))
+
+
 def set_service_start(team_id: int, weekday: int, hhmm: Optional[str]):
+    today = local_now().date().isoformat()
+    if local_now().weekday() == weekday and service_started(team_id, today):
+        raise ValueError("Служение уже началось — время этой даты менять нельзя")
     times = service_start_times(team_id)
     if hhmm:
         times[weekday] = hhmm
@@ -1411,18 +1666,23 @@ def delete_person(person_id: int):
     today = local_now().date().isoformat()
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
+        schedule_ids = [
+            r["id"] for r in c.execute("SELECT id, team_id, date FROM schedules WHERE date >= ?", (today,))
+            if not service_started(r["team_id"], r["date"])
+        ]
         c.execute(
             """DELETE FROM deferred_questions WHERE person_id = ? OR assignment_id IN (
                    SELECT id FROM assignments WHERE person_id = ?
                )""",
             (person_id, person_id),
         )
-        c.execute(
-            """UPDATE assignments SET person_id = NULL, status = 'vacant', reserved = 0
-               WHERE person_id = ?
-                 AND schedule_id IN (SELECT id FROM schedules WHERE date >= ?)""",
-            (person_id, today),
-        )
+        if schedule_ids:
+            marks = ", ".join("?" for _ in schedule_ids)
+            c.execute(
+                f"""UPDATE assignments SET person_id = NULL, status = 'vacant', reserved = 0
+                       WHERE person_id = ? AND schedule_id IN ({marks})""",
+                (person_id, *schedule_ids),
+            )
         c.execute(
             "UPDATE assignments SET person_id = NULL WHERE person_id = ?", (person_id,)
         )
@@ -1490,10 +1750,7 @@ def skill_level(person_id: int, role: str) -> Optional[str]:
 
 
 def service_gaps(team_id: int, before_date: str) -> dict[int, int]:
-    """Сколько опубликованных дат прошло после последнего подтверждённого участия в основной роли.
-
-    Совмещаемые роли (combine=1, например уборка после) не обнуляют отдых по основным ролям.
-    """
+    """Сколько опубликованных основных служений прошло после последнего подтверждённого участия в main."""
     before = before_date[:10]
     with conn() as c:
         rows = c.execute(
@@ -1501,16 +1758,15 @@ def service_gaps(team_id: int, before_date: str) -> dict[int, int]:
                    SELECT a.person_id, MAX(s.date) AS last_date
                    FROM assignments a
                    JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
+                   WHERE s.team_id = ? AND s.kind = 'main' AND s.status = 'published' AND s.date < ?
                      AND a.status = 'confirmed' AND a.person_id IS NOT NULL
-                     AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                )
                SELECT p.id, COUNT(s.id) AS missed
                FROM people p
                LEFT JOIN last_served ls ON ls.person_id = p.id
                LEFT JOIN schedules s
-                 ON s.team_id = p.team_id AND s.status = 'published'
+                 ON s.team_id = p.team_id AND s.kind = 'main' AND s.status = 'published'
                 AND s.date < ? AND s.date > COALESCE(ls.last_date, '')
                WHERE p.team_id = ? AND p.active = 1
                GROUP BY p.id""",
@@ -1519,18 +1775,35 @@ def service_gaps(team_id: int, before_date: str) -> dict[int, int]:
         return {r["id"]: r["missed"] for r in rows}
 
 
+def service_totals(team_id: int, before_date: str) -> dict[int, int]:
+    """Сколько разных опубликованных main-служений подтверждено за каждым человеком команды до даты."""
+    before = before_date[:10]
+    with conn() as c:
+        rows = c.execute(
+            """SELECT p.id, COUNT(DISTINCT a.schedule_id) AS n
+               FROM people p
+               LEFT JOIN schedules s ON s.team_id = p.team_id AND s.kind = 'main'
+                    AND s.status = 'published' AND s.date < ?
+               LEFT JOIN assignments a ON a.schedule_id = s.id AND a.person_id = p.id
+                    AND a.status = 'confirmed'
+               WHERE p.team_id = ?
+               GROUP BY p.id""",
+            (before, team_id),
+        ).fetchall()
+        return {r["id"]: r["n"] for r in rows}
 
 
 def role_gaps(team_id: int, role_key: str, before_date: str) -> dict[int, int]:
-    """Сколько опубликованных дат прошло с последнего участия человека именно в этой роли (для combine-приоритета)."""
+    """Сколько опубликованных служений прошло с последнего участия человека именно в этой роли."""
     before = before_date[:10]
+    kind = CLEANING_ROLE if role_key == CLEANING_ROLE else "main"
     with conn() as c:
         rows = c.execute(
             """WITH last_in_role AS (
                    SELECT a.person_id, MAX(s.date) AS last_date
                    FROM assignments a
                    JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
+                   WHERE s.team_id = ? AND s.kind = ? AND s.status = 'published' AND s.date < ?
                      AND a.status = 'confirmed' AND a.person_id IS NOT NULL AND a.role = ?
                    GROUP BY a.person_id
                )
@@ -1538,24 +1811,22 @@ def role_gaps(team_id: int, role_key: str, before_date: str) -> dict[int, int]:
                FROM people p
                LEFT JOIN last_in_role lr ON lr.person_id = p.id
                LEFT JOIN schedules s
-                 ON s.team_id = p.team_id AND s.status = 'published'
+                 ON s.team_id = p.team_id AND s.kind = ? AND s.status = 'published'
                 AND s.date < ? AND s.date > COALESCE(lr.last_date, '')
                WHERE p.team_id = ? AND p.active = 1
                GROUP BY p.id""",
-            (team_id, before, role_key, before, team_id),
+            (team_id, kind, before, role_key, kind, before, team_id),
         ).fetchall()
         return {r["id"]: r["missed"] for r in rows}
 
 
-
-
 def service_streaks(team_id: int, before_date: str) -> dict[int, int]:
-    """Сколько последних опубликованных дат подряд человек участвовал в основных (не combine) ролях."""
+    """Сколько последних опубликованных main-служений подряд человек участвовал в main."""
     before = before_date[:10]
     with conn() as c:
         dates = [
             r["date"] for r in c.execute(
-                "SELECT date FROM schedules WHERE team_id = ? AND status = 'published' "
+                "SELECT date FROM schedules WHERE team_id = ? AND kind = 'main' AND status = 'published' "
                 "AND date < ? ORDER BY date DESC",
                 (team_id, before),
             ).fetchall()
@@ -1563,9 +1834,8 @@ def service_streaks(team_id: int, before_date: str) -> dict[int, int]:
         rows = c.execute(
             """SELECT DISTINCT s.date, a.person_id
                FROM assignments a JOIN schedules s ON s.id = a.schedule_id
-               WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
-                 AND a.status = 'confirmed' AND a.person_id IS NOT NULL
-                 AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)""",
+               WHERE s.team_id = ? AND s.kind = 'main' AND s.status = 'published' AND s.date < ?
+                 AND a.status = 'confirmed' AND a.person_id IS NOT NULL""",
             (team_id, before),
         ).fetchall()
     served_dates: dict[int, set[str]] = {}
@@ -1598,25 +1868,22 @@ def people_service_stats(team_id: int, iso_date: str, month_first: str) -> list[
                LEFT JOIN (
                    SELECT a.person_id, COUNT(DISTINCT s.id) AS served_month
                    FROM assignments a JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND s.status = 'published' AND s.date BETWEEN ? AND ?
+                   WHERE s.team_id = ? AND s.kind = 'main' AND s.status = 'published' AND s.date BETWEEN ? AND ?
                      AND a.status = 'confirmed'
-                     AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                ) m ON m.person_id = p.id
                LEFT JOIN (
                    SELECT a.person_id, COUNT(DISTINCT s.id) AS other_month
                    FROM assignments a JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND s.status = 'published' AND s.date BETWEEN ? AND ?
+                   WHERE s.team_id = ? AND s.kind = 'cleaning' AND s.status = 'published' AND s.date BETWEEN ? AND ?
                      AND a.status = 'confirmed'
-                     AND a.role IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                ) cl ON cl.person_id = p.id
                LEFT JOIN (
                    SELECT a.person_id, MAX(s.date) AS last_date
                    FROM assignments a JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
+                   WHERE s.team_id = ? AND s.kind = 'main' AND s.status = 'published' AND s.date < ?
                      AND a.status = 'confirmed'
-                     AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                ) ls ON ls.person_id = p.id
                WHERE p.team_id = ? AND p.active = 1
@@ -1793,20 +2060,25 @@ def people_for_role(
 
 # ---------- расписания ----------
 
-def create_schedule(team_id: int, date: str) -> int:
+def create_schedule(team_id: int, date: str, kind: str = "main") -> int:
+    if kind not in SERVICE_KINDS:
+        raise ValueError(f"Неизвестный вид расписания: {kind}")
     with conn() as c:
         c.execute(
-            "INSERT OR IGNORE INTO schedules (team_id, date) VALUES (?, ?)", (team_id, date)
+            "INSERT OR IGNORE INTO schedules (team_id, date, kind) VALUES (?, ?, ?)",
+            (team_id, date, kind),
         )
         return c.execute(
-            "SELECT id FROM schedules WHERE team_id = ? AND date = ?", (team_id, date)
+            "SELECT id FROM schedules WHERE team_id = ? AND date = ? AND kind = ?",
+            (team_id, date, kind),
         ).fetchone()["id"]
 
 
-def get_schedule(team_id: int, date: str) -> Optional[sqlite3.Row]:
+def get_schedule(team_id: int, date: str, kind: str = "main") -> Optional[sqlite3.Row]:
     with conn() as c:
         return c.execute(
-            "SELECT * FROM schedules WHERE team_id = ? AND date = ?", (team_id, date)
+            "SELECT * FROM schedules WHERE team_id = ? AND date = ? AND kind = ?",
+            (team_id, date, kind),
         ).fetchone()
 
 
@@ -1970,6 +2242,9 @@ def _delete_assignments_by_ids(c, ids: list[int]):
 
 def prune_responsible_slots(schedule_id: int, roles: list[Role]):
     """Убрать незащищённые назначения сверх числа мест роли (бронь и confirmed сохраняем)."""
+    sched = get_schedule_by_id(schedule_id)
+    if not sched or service_started(sched["team_id"], sched["date"]):
+        return
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
         for role in roles:
@@ -2059,7 +2334,7 @@ def sync_draft_assignments(schedule_id: int, desired: list[dict]) -> list[dict]:
         existing = {
             (r["role"], r["kind"], r["slot"]): r
             for r in c.execute(
-                "SELECT a.*, s.date, s.team_id, p.name, p.username, p.tg_id "
+                "SELECT a.*, s.date, s.team_id, s.kind AS service_kind, p.name, p.username, p.tg_id "
                 "FROM assignments a JOIN schedules s ON s.id = a.schedule_id "
                 "LEFT JOIN people p ON p.id = a.person_id WHERE a.schedule_id = ?",
                 (schedule_id,),
@@ -2068,7 +2343,10 @@ def sync_draft_assignments(schedule_id: int, desired: list[dict]) -> list[dict]:
         wanted = {(d["role"], d["kind"], d["slot"]) for d in desired}
         deleted_rows = [
             r for key, r in existing.items()
-            if key not in wanted and not r["reserved"]
+            if key not in wanted and (
+                not r["reserved"]
+                or (r["service_kind"] == "cleaning" and r["slot"] >= CLEANING_SLOTS)
+            )
         ]
         _delete_assignments_by_ids(c, [r["id"] for r in deleted_rows])
         for d in desired:
@@ -2177,7 +2455,10 @@ def vacate_assignment(assignment_id: int):
         row = c.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
         if row:
             c.execute(
-                "UPDATE assignments SET person_id = NULL, status = 'vacant', reserved = 0 WHERE id = ?",
+                """UPDATE assignments SET person_id = NULL, status = 'vacant', reserved = 0,
+                       asked_at = NULL, reminded_at = NULL, remind_count = 0,
+                       message_id = NULL, escalated_at = NULL
+                   WHERE id = ?""",
                 (assignment_id,),
             )
         c.execute("DELETE FROM deferred_questions WHERE assignment_id = ?", (assignment_id,))
@@ -2198,15 +2479,29 @@ def next_free_slot(schedule_id: int, role: str, kind: str = "responsible") -> in
     return slot
 
 
-def mark_asked(assignment_id: int, when: str, message_id: Optional[int] = None):
+def mark_asked(
+    assignment_id: int, when: str, message_id: Optional[int] = None,
+    expected_person_id: Optional[int] = None,
+) -> bool:
+    """После сетевой отправки записать отметку только в тот же ещё ожидающий слот."""
     with conn() as c:
-        c.execute(
-            """UPDATE assignments
-               SET asked_at = ?, reminded_at = NULL, remind_count = 0,
-                   message_id = coalesce(?, message_id), escalated_at = NULL
-               WHERE id = ?""",
-            (when, message_id, assignment_id),
-        )
+        if expected_person_id is None:
+            result = c.execute(
+                """UPDATE assignments
+                   SET asked_at = ?, reminded_at = NULL, remind_count = 0,
+                       message_id = coalesce(?, message_id), escalated_at = NULL
+                   WHERE id = ?""",
+                (when, message_id, assignment_id),
+            )
+        else:
+            result = c.execute(
+                """UPDATE assignments
+                   SET asked_at = ?, reminded_at = NULL, remind_count = 0,
+                       message_id = coalesce(?, message_id), escalated_at = NULL
+                   WHERE id = ? AND person_id = ? AND status = 'pending' AND asked_at IS NULL""",
+                (when, message_id, assignment_id, expected_person_id),
+            )
+        return result.rowcount > 0
 
 
 def pending_escalations(
@@ -2270,7 +2565,7 @@ def pending_reminders(now_iso: str, silent_before: str, today: str, max_count: i
 def get_assignment(assignment_id: int) -> Optional[sqlite3.Row]:
     with conn() as c:
         return c.execute(
-            """SELECT a.*, s.date, s.team_id, p.name, p.username, p.tg_id
+            """SELECT a.*, s.date, s.team_id, s.kind AS service_kind, p.name, p.username, p.tg_id
                FROM assignments a
                JOIN schedules s ON s.id = a.schedule_id
                LEFT JOIN people p ON p.id = a.person_id
@@ -2282,7 +2577,7 @@ def get_assignment(assignment_id: int) -> Optional[sqlite3.Row]:
 def assignments_of(schedule_id: int) -> list[sqlite3.Row]:
     with conn() as c:
         return c.execute(
-            """SELECT a.*, s.team_id, s.date, p.name, p.username, p.tg_id
+            """SELECT a.*, s.team_id, s.date, s.kind AS service_kind, p.name, p.username, p.tg_id
                FROM assignments a
                JOIN schedules s ON s.id = a.schedule_id
                LEFT JOIN people p ON p.id = a.person_id
@@ -2360,11 +2655,11 @@ def declined_people(schedule_id: int, role: Optional[str] = None) -> set:
 
 
 def monthly_stats(team_id: int, first: str, last: str) -> dict:
-    """Итоги команды за период: только опубликованные расписания и основные (не combine) роли."""
+    """Итоги команды за период: только опубликованные main-расписания."""
     with conn() as c:
         schedules = c.execute(
             "SELECT COUNT(*) AS n FROM schedules "
-            "WHERE team_id = ? AND date BETWEEN ? AND ? AND status = 'published'",
+            "WHERE team_id = ? AND kind = 'main' AND date BETWEEN ? AND ? AND status = 'published'",
             (team_id, first, last),
         ).fetchone()["n"]
         served = c.execute(
@@ -2372,9 +2667,8 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
                FROM assignments a
                JOIN schedules s ON s.id = a.schedule_id
                JOIN people p ON p.id = a.person_id
-               WHERE s.team_id = ? AND s.date BETWEEN ? AND ?
+               WHERE s.team_id = ? AND s.kind = 'main' AND s.date BETWEEN ? AND ?
                  AND s.status = 'published'
-                 AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                  AND a.status = 'confirmed' AND a.person_id IS NOT NULL
                GROUP BY a.person_id
                ORDER BY n DESC, p.name""",
@@ -2385,7 +2679,7 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
                FROM declines d
                JOIN schedules s ON s.id = d.schedule_id
                JOIN people p ON p.id = d.person_id
-               WHERE s.team_id = ? AND s.date BETWEEN ? AND ?
+               WHERE s.team_id = ? AND s.kind = 'main' AND s.date BETWEEN ? AND ?
                GROUP BY d.person_id
                ORDER BY n DESC, p.name""",
             (team_id, first, last),
@@ -2394,9 +2688,8 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
             """SELECT COUNT(*) AS n
                FROM assignments a
                JOIN schedules s ON s.id = a.schedule_id
-               WHERE s.team_id = ? AND s.date BETWEEN ? AND ?
+               WHERE s.team_id = ? AND s.kind = 'main' AND s.date BETWEEN ? AND ?
                  AND s.status = 'published'
-                 AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                  AND a.status = 'vacant'""",
             (team_id, first, last),
         ).fetchone()["n"]
@@ -2527,9 +2820,25 @@ def reopen_poll(poll_id: int, assignment_id: int):
         )
 
 
-def set_poll_message(poll_id: int, message_id: int):
+def set_poll_message(poll_id: int, message_id: int, only_pending: bool = False) -> bool:
     with conn() as c:
-        c.execute("UPDATE polls SET message_id = ? WHERE id = ?", (message_id, poll_id))
+        result = c.execute(
+            "UPDATE polls SET message_id = ? WHERE id = ? AND (? = 0 OR status = 'pending')",
+            (message_id, poll_id, int(only_pending)),
+        )
+        return result.rowcount > 0
+
+
+def poll_message_in_use(poll_id: int, tg_id: int, message_id: int) -> bool:
+    """Не удалять общее напоминание, пока в нём есть другие открытые вопросы."""
+    with conn() as c:
+        row = c.execute(
+            """SELECT 1 FROM polls q JOIN people p ON p.id = q.person_id
+               WHERE q.id != ? AND p.tg_id = ? AND q.reminder_message_id = ? AND q.status = 'pending'
+               LIMIT 1""",
+            (poll_id, tg_id, message_id),
+        ).fetchone()
+        return row is not None
 
 
 def set_poll_status(poll_id: int, status: str):

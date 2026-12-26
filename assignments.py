@@ -22,10 +22,10 @@ import db
 import keyboards as kb
 import max_post
 import scheduler
-from access import can_manage_role, esc
+from access import can_manage_role, esc, safe_edit
 from app import CANT_SERVE, PERSON_KEYBOARD, bot
 from config import (
-    ASSIGNMENT_SILENCE_HOURS, MAX_API_URL, MAX_BOT_TOKEN, MAX_CA_FILE,
+    ADMINS, ASSIGNMENT_SILENCE_HOURS, MAX_API_URL, MAX_BOT_TOKEN, MAX_CA_FILE,
     REMIND_AFTER_HOURS, REMIND_MAX,
 )
 from notifications import local_now, sending_allowed, today_iso
@@ -42,6 +42,7 @@ answer_lock = asyncio.Lock()
 _poll_lock = asyncio.Lock()
 _send_poll_lock = asyncio.Lock()
 _publish_lock = asyncio.Lock()
+_replacement_lock = asyncio.Lock()
 
 _POSITIVE_WORDS = {
     "да", "+", "подтверждаю", "смогу", "ок", "ok", "хорошо", "могу", "подтверждаю✅", "👍", "✅",
@@ -52,6 +53,8 @@ _POSITIVE_WORDS = {
 
 def _role_title(team_id: int, role_key: str) -> str:
     role = db.role_by_key(team_id, role_key)
+    if role_key == "cleaning" and role is None:
+        return "Уборка"
     return role.title if role else role_key
 
 
@@ -75,12 +78,19 @@ async def _safe_edit_message(message, text: str, reply_markup=None) -> bool:
         await message.edit_text(text, reply_markup=reply_markup)
         return True
     except TelegramBadRequest as e:
-        if "not modified" in str(e).lower():
+        low = str(e).lower()
+        if "not modified" in low:
             return True
         log.warning("не смог отредактировать сообщение ответа: %s", e)
+        if not any(part in low for part in ("not found", "can't be edited", "message to edit")):
+            return False
+    except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as e:
+        # Таймаут не доказывает, что правка не применилась: новое сообщение было бы дублем.
+        log.warning("сбой сети при редактировании сообщения ответа: %s", e)
+        return False
     except Exception as e:
         log.warning("сбой при редактировании сообщения ответа: %s", e)
-    # Если исходное сообщение недоступно/удалено или сеть моргнула — шлём явный результат в чат
+        return False
     chat_id = getattr(getattr(message, "chat", None), "id", None) or getattr(message, "_chat_id", None)
     if chat_id is None:
         return False
@@ -93,16 +103,18 @@ async def _safe_edit_message(message, text: str, reply_markup=None) -> bool:
 
 
 async def _safe_edit_dm(tg_id: Optional[int], message_id: Optional[int], text: Optional[str] = None,
-                       reply_markup=None):
+                       reply_markup=None) -> bool:
     if not tg_id or not message_id:
-        return
+        return False
     try:
         if text is not None:
             await bot.edit_message_text(text, chat_id=tg_id, message_id=message_id, reply_markup=reply_markup)
         else:
             await bot.edit_message_reply_markup(chat_id=tg_id, message_id=message_id, reply_markup=reply_markup)
+        return True
     except Exception as e:
         log.debug("не смог обновить ЛС сообщение %s/%s: %s", tg_id, message_id, e)
+        return False
 
 
 def _cancel_only_markup(assignment_id: int) -> InlineKeyboardMarkup:
@@ -111,13 +123,19 @@ def _cancel_only_markup(assignment_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
-def published_schedule_markup(schedule_id: int) -> InlineKeyboardMarkup:
+def published_schedule_markup(schedule_id: int) -> Optional[InlineKeyboardMarkup]:
+    sched = db.get_schedule_by_id(schedule_id)
+    if sched and scheduler.service_started(sched["team_id"], sched["date"]):
+        return None
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🙋 Могу участвовать", callback_data=f"pub:join:{schedule_id}"),
     ]])
 
 
 def _max_schedule_buttons(schedule_id: int) -> list:
+    sched = db.get_schedule_by_id(schedule_id)
+    if sched and scheduler.service_started(sched["team_id"], sched["date"]):
+        return []
     return [[
         {"type": "callback", "text": "🙋 Могу участвовать", "payload": f"pub:join:{schedule_id}"},
     ]]
@@ -188,7 +206,7 @@ async def _notify_team_safe(team_id: int, text: str, role: Optional[str] = None)
 async def _ask_person(assignment_id: int) -> bool:
     a = db.get_assignment(assignment_id)
     if (not a or not a["person_id"] or a["status"] != "pending"
-            or a["asked_at"] or a["date"] < today_iso()):
+            or a["asked_at"] or scheduler.service_started(a["team_id"], a["date"])):
         return False
     role_obj = db.role_by_key(a["team_id"], a["role"])
     is_combine = bool(role_obj and role_obj.combine)
@@ -202,19 +220,27 @@ async def _ask_person(assignment_id: int) -> bool:
     existing_poll = db.poll_for(a["schedule_id"], a["role"], a["person_id"], a["kind"])
     if existing_poll and existing_poll["status"] == "pending":
         if existing_poll["message_id"]:
-            db.mark_asked(assignment_id, local_now().isoformat(timespec="seconds"), existing_poll["message_id"])
-            db.forget_deferred_question(assignment_id)
-            return True
+            marked = db.mark_asked(
+                assignment_id, local_now().isoformat(timespec="seconds"),
+                existing_poll["message_id"], expected_person_id=a["person_id"],
+            )
+            if marked:
+                db.forget_deferred_question(assignment_id)
+            return marked
         if await send_poll(existing_poll["id"]):
             poll_now = db.get_poll(existing_poll["id"])
-            db.mark_asked(assignment_id, local_now().isoformat(timespec="seconds"), poll_now["message_id"])
-            db.forget_deferred_question(assignment_id)
-            return True
+            marked = db.mark_asked(
+                assignment_id, local_now().isoformat(timespec="seconds"),
+                poll_now["message_id"], expected_person_id=a["person_id"],
+            )
+            if marked:
+                db.forget_deferred_question(assignment_id)
+            return marked
 
     db.forget_deferred_question(assignment_id)
     now_iso = local_now().isoformat(timespec="seconds")
     if not a["tg_id"]:
-        db.mark_asked(assignment_id, now_iso)
+        db.mark_asked(assignment_id, now_iso, expected_person_id=a["person_id"])
         _warn_curator_once(
             f"no_tg_warn:{assignment_id}:{a['person_id']}",
             a["team_id"],
@@ -230,7 +256,7 @@ async def _ask_person(assignment_id: int) -> bool:
         msg = await send_with_retry(a["tg_id"], text, reply_markup=kb.ask_keyboard(assignment_id))
     except TelegramForbiddenError:
         log.warning("бот заблокирован пользователем %s (%s)", a["name"], a["tg_id"])
-        db.mark_asked(assignment_id, now_iso)
+        db.mark_asked(assignment_id, now_iso, expected_person_id=a["person_id"])
         _warn_curator_once(
             f"blocked_dm:{assignment_id}:{a['person_id']}",
             a["team_id"],
@@ -244,7 +270,9 @@ async def _ask_person(assignment_id: int) -> bool:
         db.defer_question(assignment_id, a["person_id"])
         return False
     message_id = msg.message_id if isinstance(msg.message_id, int) else None
-    db.mark_asked(assignment_id, now_iso, message_id)
+    if not db.mark_asked(assignment_id, now_iso, message_id, expected_person_id=a["person_id"]):
+        await _safe_edit_dm(a["tg_id"], message_id, "Вопрос уже неактуален.", None)
+        return False
     db.forget_deferred_question(assignment_id)
     return True
 
@@ -259,18 +287,16 @@ async def ask_person(assignment_id: int) -> bool:
 def _invitation_text(team_id: int, role_key: str, kind: str, iso_date: str, person_id: int) -> str:
     human = scheduler.human_date(iso_date)
     role = db.role_by_key(team_id, role_key)
-    title = role.title if role else role_key
-    if role and role.combine:
-        text = f"Приглашаю на «{esc(title)}» {human} — дополнительная роль, совместимая с другими. Сможешь?"
+    is_cleaning = role_key == "cleaning" and role is None
+    title = "Уборка" if is_cleaning else (role.title if role else role_key)
+    if kind == "trainee":
+        text = f"Ты назначен стажёром на «{esc(title)}» ({human}). Подтверди участие, если сможешь."
     else:
-        if kind == "trainee":
-            text = f"Ты назначен стажёром на «{esc(title)}» ({human}). Подтверди участие, если сможешь."
-        else:
-            text = f"Ты назначен ответственным за {esc(title.lower())} на {human}. Подтверди участие, если сможешь."
-    if not (role and role.combine):
-        gap_text = scheduler.missed_services_text(db.service_gaps(team_id, iso_date).get(person_id, 0))
-        return f"{text} {gap_text}" if gap_text else text
-    return text
+        text = f"Ты назначен ответственным за {esc(title.lower())} на {human}. Подтверди участие, если сможешь."
+    if is_cleaning:
+        return text
+    gap_text = scheduler.missed_services_text(db.service_gaps(team_id, iso_date).get(person_id, 0))
+    return f"{text} {gap_text}" if gap_text else text
 
 
 
@@ -302,6 +328,9 @@ def _poll_target_open(poll) -> bool:
 async def _send_poll_inner(poll_id: int) -> bool:
     poll = db.get_poll(poll_id)
     if not poll or poll["status"] != "pending" or poll["message_id"]:
+        return False
+    if scheduler.service_started(poll["team_id"], poll["date"]):
+        db.set_poll_status(poll_id, "closed")
         return False
     if not sending_allowed():
         return False
@@ -340,7 +369,12 @@ async def _send_poll_inner(poll_id: int) -> bool:
             db.set_poll_status(poll_id, "closed")
             log.warning("опрос %s закрыт после %s неудачных попыток доставки", poll_id, attempts)
         return False
-    db.set_poll_message(poll_id, msg.message_id)
+    if not db.set_poll_message(poll_id, msg.message_id, only_pending=True):
+        try:
+            await bot.delete_message(poll["tg_id"], msg.message_id)
+        except Exception:
+            await _safe_edit_dm(poll["tg_id"], msg.message_id, "Вопрос уже неактуален.", None)
+        return False
     db.set_app_setting(f"poll_attempts:{poll_id}", "0")
     return True
 
@@ -378,7 +412,7 @@ async def offer_candidate(
 ) -> bool:
     async with _poll_lock:
         sched = db.get_schedule_by_id(schedule_id)
-        if not sched or sched["date"] < today_iso():
+        if not sched or scheduler.service_started(sched["team_id"], sched["date"]):
             return False
         role = db.role_by_key(sched["team_id"], role_key)
         if person_id in db.declined_people(schedule_id) and not (role and role.combine):
@@ -437,7 +471,10 @@ async def escalate_silent_assignments(
         return 0
     now = now or local_now()
     silent_before = (now - timedelta(hours=ASSIGNMENT_SILENCE_HOURS)).isoformat(timespec="seconds")
-    rows = db.pending_escalations(silent_before, today_iso(), schedule_id)
+    rows = [
+        row for row in db.pending_escalations(silent_before, today_iso(), schedule_id)
+        if not scheduler.service_started(row["team_id"], row["date"])
+    ]
     sent = 0
     for a in rows:
         role_obj = db.role_by_key(a["team_id"], a["role"])
@@ -553,6 +590,8 @@ async def _retire_poll_messages_except(poll, keep_mid=None):
     for mid in (poll.get("message_id"), poll.get("reminder_message_id")):
         if not mid or mid == keep_mid or not poll.get("tg_id"):
             continue
+        if mid == poll.get("reminder_message_id") and db.poll_message_in_use(poll["id"], poll["tg_id"], mid):
+            continue
         try:
             await bot.delete_message(poll["tg_id"], mid)
         except Exception:
@@ -563,6 +602,8 @@ async def _retire_poll_messages(poll):
     """Удалить сообщения опроса; если удалить нельзя — снять клавиатуру, чтобы не было живой кнопки."""
     for mid in (poll["message_id"], poll["reminder_message_id"]):
         if not mid or not poll["tg_id"]:
+            continue
+        if mid == poll["reminder_message_id"] and db.poll_message_in_use(poll["id"], poll["tg_id"], mid):
             continue
         try:
             await bot.delete_message(poll["tg_id"], mid)
@@ -607,10 +648,19 @@ async def _close_stale_polls(schedule_id: int):
 
 
 async def ask_next_replacement(
-    schedule_id: int, role_key: str, slot: int, kind: str = "responsible"
+    schedule_id: int, role_key: str, slot: int, kind: str = "responsible",
+    exclude_person_id: Optional[int] = None,
+) -> bool:
+    async with _replacement_lock:
+        return await _ask_next_replacement(schedule_id, role_key, slot, kind, exclude_person_id)
+
+
+async def _ask_next_replacement(
+    schedule_id: int, role_key: str, slot: int, kind: str,
+    exclude_person_id: Optional[int],
 ) -> bool:
     sched = db.get_schedule_by_id(schedule_id)
-    if not sched or sched["date"] < today_iso():
+    if not sched or scheduler.service_started(sched["team_id"], sched["date"]):
         return False
     role_obj = db.role_by_key(sched["team_id"], role_key)
     is_combine = bool(role_obj and role_obj.combine)
@@ -630,8 +680,14 @@ async def ask_next_replacement(
         if a["role"] == role_key and a["kind"] == kind and a["slot"] != slot and a["person_id"]
     }
     declined = db.declined_people(schedule_id)
+    if exclude_person_id is not None:
+        declined |= {exclude_person_id}
     candidates = []
-    if kind == "responsible":
+    if sched["kind"] == "cleaning":
+        candidates = scheduler.cleaning_candidates(
+            sched["team_id"], sched["date"], same_role, declined | same_role,
+        )
+    elif kind == "responsible":
         candidates.extend(scheduler.rank_candidates(
             sched["team_id"], role_key, sched["date"], busy if not is_combine else same_role, declined | same_role, mastery="responsible"
         ))
@@ -641,6 +697,10 @@ async def ask_next_replacement(
             ):
                 if all(p["id"] != t["id"] for p in candidates):
                     candidates.append(t)
+        if not candidates:
+            candidates = scheduler._curator_candidates(
+                sched["team_id"], role_key, sched["date"], busy, declined | same_role,
+            )
     else:
         for t in scheduler.rank_candidates(
             sched["team_id"], role_key, sched["date"], busy, declined | same_role, mastery="trainee"
@@ -764,7 +824,7 @@ async def _run_confirm_tasks(assignment_id: int, cleared: list, retire_polls: li
 def _decline_sync_db(a: dict) -> Optional[dict]:
     """Синхронно освободить слот и записать отказ под answer_lock; вернуть poll для очистки."""
     db.vacate_assignment(a["id"])
-    if a["person_id"]:
+    if a["person_id"] and a["kind"] == "responsible":
         db.add_decline(a["schedule_id"], a["person_id"], a["role"])
         db.add_signal("decline", a["person_id"], a["role"], a["date"])
     poll = db.poll_for(a["schedule_id"], a["role"], a["person_id"], a["kind"]) if a["person_id"] else None
@@ -782,13 +842,16 @@ async def _run_decline_tasks(a: dict, poll: Optional[dict], skip_message_id: Opt
     await sync_published_schedule(schedule_id)
     await sync_service_sheet(schedule_id)
     title = _question_title(a)
-    if not _is_combine_row(a):
+    if a["kind"] == "responsible":
         await notify_team(
             a["team_id"],
             f"🔄 {esc(a['name'])} не может на «{esc(title)}» ({scheduler.human_date(a['date'])}). Ищу замену.",
             role=a["role"],
         )
-        await ask_next_replacement(schedule_id, a["role"], a["slot"], a["kind"])
+    await ask_next_replacement(
+        schedule_id, a["role"], a["slot"], a["kind"],
+        exclude_person_id=a["person_id"] if a["kind"] == "trainee" else None,
+    )
 
 
 @router.callback_query(F.data.startswith("ans:"))
@@ -812,6 +875,10 @@ async def on_answer(cb: CallbackQuery):
             markup_value = None
         elif a["tg_id"] != cb.from_user.id:
             alert_text = "Этот вопрос уже неактуален: слот передан другому. Актуальные варианты — под постом расписания."
+            markup_value = None
+        elif scheduler.service_started(a["team_id"], a["date"]):
+            alert_text = "Служение уже началось — ответ больше не меняет состав"
+            edit_text_value = alert_text
             markup_value = None
         elif verdict == "yes":
             if a["status"] == "confirmed":
@@ -887,6 +954,9 @@ async def on_answer(cb: CallbackQuery):
 
 def _apply_poll_yes_db(poll: dict) -> tuple[Optional[int], list, list, Optional[str]]:
     """Синхронно применить «да» по открытому опросу под answer_lock (без сети)."""
+    if scheduler.service_started(poll["team_id"], poll["date"]):
+        db.set_poll_status(poll["id"], "closed")
+        return None, [], [], "Служение уже началось"
     target = _pick_poll_target(poll)
     if not target:
         db.set_poll_status(poll["id"], "closed")
@@ -943,14 +1013,14 @@ async def on_poll_answer(cb: CallbackQuery):
                 alert_text = "Опрос уже закрыт — место занято или снято куратором"
             else:
                 alert_text = "Ты уже отказался(ась) на этот вопрос"
-        elif poll["date"] < today_iso():
+        elif scheduler.service_started(poll["team_id"], poll["date"]):
             db.set_poll_status(poll_id, "closed")
-            alert_text = "Эта дата уже прошла"
-            edit_text_value = "Эта дата уже прошла."
+            alert_text = "Служение уже началось"
+            edit_text_value = "Служение уже началось — вопрос закрыт."
         else:
             role = db.role_by_key(poll["team_id"], poll["role"])
             person = db.get_person(poll["person_id"])
-            if not role:
+            if not role and poll["role"] != "cleaning":
                 db.set_poll_status(poll_id, "closed")
                 alert_text = "Этой роли больше нет"
                 edit_text_value = "Этой роли больше нет."
@@ -981,7 +1051,7 @@ async def on_poll_answer(cb: CallbackQuery):
                             affected = dict(a)
                             _decline_sync_db(a)
                             break
-                if not affected:
+                if not affected and poll["kind"] == "responsible":
                     db.add_decline(poll["schedule_id"], poll["person_id"], poll["role"])
                     db.add_signal("decline", poll["person_id"], poll["role"], poll["date"])
                 human = scheduler.human_date(poll["date"])
@@ -994,7 +1064,7 @@ async def on_poll_answer(cb: CallbackQuery):
     await _cb_answer(cb, alert_text, show_alert=not is_success)
     if edit_text_value is not None:
         await _safe_edit_message(cb.message, edit_text_value, markup_value)
-    else:
+    elif alert_text != "Этот вопрос не тебе":
         await _safe_edit_message(cb.message, getattr(cb.message, "html_text", "Закрыто"), None)
 
     try:
@@ -1007,7 +1077,7 @@ async def on_poll_answer(cb: CallbackQuery):
             if sched:
                 await sync_published_schedule(sched["id"])
                 await sync_service_sheet(sched["id"])
-                if not _is_combine_role(sched["team_id"], poll_d["role"]):
+                if poll_d["kind"] == "responsible":
                     if affected:
                         await notify_team(
                             sched["team_id"],
@@ -1084,8 +1154,8 @@ def _volunteer_db(
         return "Это расписание уже неактуально — открой ближайшее.", None
     team_id = sched["team_id"]
     iso = sched["date"]
-    if iso < today_iso():
-        return "Эта дата уже прошла — подожди следующий пост расписания.", None
+    if scheduler.service_started(team_id, iso):
+        return "Служение уже началось — кнопка больше не меняет состав.", None
 
     person = None
     if platform == "tg" and tg_id is not None:
@@ -1121,67 +1191,56 @@ def _volunteer_db(
     if not person["active"]:
         return "Ты сейчас выключен(а) из активного ростера — уточни у куратора.", None
 
+    if action == "clean" and sched["kind"] == "main":
+        sched = db.get_schedule(team_id, iso, "cleaning")
+        if not sched:
+            return "Уборка на эту дату ещё не создана.", None
     human = scheduler.human_date(iso)
-    if action == "clean":
-        return _combine_join_db(sched, person, human)
+    if sched["kind"] == "cleaning" or action == "clean":
+        return _cleaning_join_db(sched, person, human)
     return _media_join_db(sched, person, human)
 
 
-
-
-def _combine_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
-    """Поддержка старых кнопок pub:clean: ставит или подтверждает человека на combine-роль без дублей."""
+def _cleaning_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
+    """Самостоятельная запись на уборку: не более двух ответственных."""
     team_id, schedule_id = sched["team_id"], sched["id"]
-    combine_roles = [r for r in db.roles_for_team(team_id) if r.combine]
-    if not combine_roles:
-        return _media_join_db(sched, person, human)
-    combine_keys = {r.key for r in combine_roles}
     rows = db.assignments_of(schedule_id)
     mine = [
-        a for a in rows
-        if a["person_id"] == person["id"] and a["role"] in combine_keys and a["status"] in {"pending", "confirmed"}
+        a for a in rows if a["person_id"] == person["id"]
+        and a["role"] == "cleaning" and a["status"] in {"pending", "confirmed"}
     ]
-    already_row = next((a for a in mine if a["status"] == "confirmed"), None)
-    if already_row:
-        return f"Ты уже записан(а) на «{esc(_role_title(team_id, already_row['role']))}» ✅", {
-            "schedule_id": schedule_id, "already": True,
-        }
+    if any(a["status"] == "confirmed" for a in mine):
+        return "Ты уже записан(а) на уборку ✅", {"schedule_id": schedule_id, "already": True}
 
-    pending_row = next((a for a in mine if a["status"] == "pending"), None)
-    target_role = None
-    slot_int = None
-    if pending_row is not None:
-        target_role = next(r for r in combine_roles if r.key == pending_row["role"])
-        slot_int = pending_row["slot"]
+    pending = next((a for a in mine if a["status"] == "pending"), None)
+    if pending:
+        slot = pending["slot"]
     else:
-        for role in combine_roles:
-            free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-            if free:
-                target_role, slot_int = role, free[0]
-                break
-        if target_role is None:
-            target_role = combine_roles[0]
-            used_slots = [a["slot"] for a in rows if a["role"] == target_role.key and a["kind"] == "responsible"]
-            slot_int = max(used_slots, default=-1) + 1
+        free = _open_untouched_slots(schedule_id, "cleaning", "responsible", 2, rows)
+        if not free:
+            return "На уборку уже записаны два человека. Спасибо за отклик!", None
+        slot = free[0]
 
     placed = db.place_person(
-        schedule_id, target_role.key, slot_int, person["id"], "confirmed",
+        schedule_id, "cleaning", slot, person["id"], "confirmed",
         kind="responsible", reserved=False, source="curator",
     )
     aid = placed["id"]
-    db.remove_decline(schedule_id, person["id"], target_role.key)
+    db.remove_decline(schedule_id, person["id"], "cleaning")
+    db.add_signal("confirm", person["id"], "cleaning", sched["date"])
+    db.forget_deferred_question(aid)
     if not placed["previous"] or not placed["previous"].get("asked_at"):
         db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
     plan = {
         "schedule_id": schedule_id, "person_id": person["id"], "tg_id": person["tg_id"],
         "name": person["name"], "team_id": team_id, "human": human, "already": False,
-        "title": target_role.title, "kind_note": "", "aid": aid,
+        "title": "Уборка", "kind_note": "", "aid": aid,
         "old_dm_mid": placed["previous"].get("message_id") if placed.get("previous") else None,
         "closed_polls": placed.get("closed_polls", []),
-        "curator_text": f"🙋 {esc(person['name'])} записался(ась) на «{esc(target_role.title)}» {human}.",
+        "curator_text": f"🙋 {esc(person['name'])} записался(ась) на уборку {human}.",
         "curator_role": None,
     }
-    return f"✅ Записал тебя: {target_role.title} на {human}! Уже добавил в пост.", plan
+    return f"✅ Записал тебя на уборку {human}!", plan
 
 
 
@@ -1386,6 +1445,239 @@ async def on_post_volunteer(cb: CallbackQuery):
     await _run_volunteer_plan(plan)
 
 
+# ---------- фактические итоги после начала служения ----------
+
+
+def _attendance_recipients(team_id: int, role: str) -> list[int]:
+    team = db.get_team(team_id)
+    recipients = db.role_curators(team_id, role)
+    if team and team["curator_tg_id"]:
+        recipients.append(team["curator_tg_id"])
+    return list(dict.fromkeys(recipients or list(ADMINS)))
+
+
+def _attendance_button(row) -> InlineKeyboardButton:
+    mark = {"confirmed": "✅", "pending": "⏳", "declined": "❌"}.get(row["status"], "⚠️")
+    return InlineKeyboardButton(
+        text=f"{mark} {row['name'] or 'Пустое место'}"[:64], callback_data=f"atd:{row['id']}",
+    )
+
+
+async def review_attendance(schedule_id: int) -> int:
+    """После начала спросить кураторов только о неподтверждённых; участникам не пишем."""
+    sched = db.get_schedule_by_id(schedule_id)
+    if not sched or sched["status"] != "published" or not scheduler.service_started(sched["team_id"], sched["date"]):
+        return 0
+    if not sending_allowed():
+        return 0
+    rows = db.assignments_of(schedule_id)
+    pending_by_role = {}
+    for row in rows:
+        if row["status"] == "pending" and row["person_id"]:
+            pending_by_role.setdefault(row["role"], []).append(row)
+        clear_key = f"attendance_dm_cleared:{row['id']}"
+        if (row["status"] == "pending" and row["message_id"] and row["tg_id"]
+                and not db.get_app_setting(clear_key)):
+            if await _safe_edit_dm(row["tg_id"], row["message_id"], reply_markup=None):
+                db.set_app_setting(clear_key, "1")
+    sent = 0
+    for role, pending in pending_by_role.items():
+        title = "Уборка" if sched["kind"] == "cleaning" else _role_title(sched["team_id"], role)
+        text = f"<b>Итоги · {scheduler.human_date(sched['date'])} · {esc(title)}</b>\nКто действительно служил?"
+        markup = InlineKeyboardMarkup(inline_keyboard=[[_attendance_button(row)] for row in pending])
+        for tg_id in _attendance_recipients(sched["team_id"], role):
+            key = f"attendance_prompt:{schedule_id}:{role}:{tg_id}"
+            if db.get_app_setting(key):
+                continue
+            try:
+                msg = await send_with_retry(tg_id, text, reply_markup=markup)
+            except Exception as e:
+                log.warning("не смог отправить итоги служения куратору %s: %s", tg_id, e)
+                continue
+            db.set_app_setting(key, str(msg.message_id))
+            sent += 1
+    buttons_key = f"attendance_buttons_removed:{schedule_id}"
+    if not db.get_app_setting(buttons_key):
+        for post in db.published_posts(schedule_id):
+            if post["platform"] == "tg":
+                try:
+                    await bot.edit_message_reply_markup(
+                        chat_id=post["chat_id"], message_id=int(post["message_id"]), reply_markup=None,
+                    )
+                except Exception as e:
+                    log.debug("кнопки начавшегося расписания уже сняты: %s", e)
+        db.set_app_setting(buttons_key, "1")
+    return sent
+
+
+def _attendance_access(cb: CallbackQuery, assignment_id: int):
+    row = db.get_assignment(assignment_id)
+    if not row:
+        return None, "Эта запись уже удалена"
+    if not can_manage_role(row["team_id"], row["role"], cb.from_user.id):
+        return None, "Это не твоя роль"
+    if not scheduler.service_started(row["team_id"], row["date"]):
+        return None, "Итоги откроются после начала служения"
+    return row, None
+
+
+def _attendance_summary(row) -> tuple[str, InlineKeyboardMarkup]:
+    rows = [
+        a for a in db.assignments_of(row["schedule_id"])
+        if a["role"] == row["role"]
+    ]
+    title = "Уборка" if row["service_kind"] == "cleaning" else _role_title(row["team_id"], row["role"])
+    text = f"<b>Итоги · {scheduler.human_date(row['date'])} · {esc(title)}</b>"
+    suffix = ":cleaning" if row["service_kind"] == "cleaning" else ""
+    buttons = [[_attendance_button(a)] for a in rows]
+    buttons.append([kb.back(f"sc:{row['date']}:{row['team_id']}{suffix}")])
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _attendance_replacement_markup(row) -> InlineKeyboardMarkup:
+    used = {
+        a["person_id"] for a in db.assignments_of(row["schedule_id"])
+        if a["person_id"] and a["id"] != row["id"] and a["status"] in {"pending", "confirmed"}
+    }
+    people = [
+        p for p in db.all_people(row["team_id"])
+        if p["active"] and p["id"] not in used and p["id"] != row["person_id"]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *[[InlineKeyboardButton(text=p["name"][:64], callback_data=f"atp:{row['id']}:{p['id']}")] for p in people],
+        [kb.back(f"atb:{row['schedule_id']}:{row['role']}")],
+    ])
+
+
+@router.callback_query(F.data.startswith("atd:"))
+async def on_attendance_detail(cb: CallbackQuery):
+    try:
+        assignment_id = int(cb.data.split(":")[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
+    row, error = _attendance_access(cb, assignment_id)
+    if error:
+        await cb.answer(error, show_alert=True)
+        return
+    if not row["person_id"]:
+        await safe_edit(cb, "Кто фактически служил на этом месте?", _attendance_replacement_markup(row))
+        await cb.answer()
+        return
+    text = (
+        f"<b>{esc(row['name'])}</b> · {esc(_role_title(row['team_id'], row['role']))}\n"
+        f"{scheduler.human_date(row['date'])} · человек действительно служил?"
+    )
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Служил", callback_data=f"atm:{assignment_id}:yes"),
+            InlineKeyboardButton(text="❌ Не служил", callback_data=f"atm:{assignment_id}:no"),
+        ],
+        [InlineKeyboardButton(text="🔁 Фактически был другой", callback_data=f"atr:{assignment_id}")],
+        [kb.back(f"atb:{row['schedule_id']}:{row['role']}")],
+    ])
+    await safe_edit(cb, text, markup)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("atb:"))
+async def on_attendance_back(cb: CallbackQuery):
+    try:
+        _, raw_schedule, role = cb.data.split(":", 2)
+        schedule_id = int(raw_schedule)
+    except (ValueError, IndexError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
+    rows = [a for a in db.assignments_of(schedule_id) if a["role"] == role]
+    if not rows:
+        await cb.answer("Служение уже удалено", show_alert=True)
+        return
+    row, error = _attendance_access(cb, rows[0]["id"])
+    if error:
+        await cb.answer(error, show_alert=True)
+        return
+    text, markup = _attendance_summary(row)
+    await safe_edit(cb, text, markup)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("atm:"))
+async def on_attendance_mark(cb: CallbackQuery):
+    try:
+        _, raw_id, answer = cb.data.split(":")
+        assignment_id = int(raw_id)
+    except (ValueError, IndexError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
+    row, error = _attendance_access(cb, assignment_id)
+    if error:
+        await cb.answer(error, show_alert=True)
+        return
+    if answer not in {"yes", "no"}:
+        await cb.answer("Некорректный ответ", show_alert=True)
+        return
+    status = "confirmed" if answer == "yes" else "declined"
+    db.set_assignment_status(assignment_id, status)
+    db.add_signal("confirm" if answer == "yes" else "decline", row["person_id"], row["role"], row["date"])
+    if answer == "yes":
+        db.remove_decline(row["schedule_id"], row["person_id"], row["role"])
+    await cb.answer("Отмечено")
+    text, markup = _attendance_summary(db.get_assignment(assignment_id))
+    await safe_edit(cb, text, markup)
+    await sync_published_schedule(row["schedule_id"])
+
+
+@router.callback_query(F.data.startswith("atr:"))
+async def on_attendance_replace(cb: CallbackQuery):
+    try:
+        assignment_id = int(cb.data.split(":")[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
+    row, error = _attendance_access(cb, assignment_id)
+    if error:
+        await cb.answer(error, show_alert=True)
+        return
+    await safe_edit(cb, "Кто фактически служил?", _attendance_replacement_markup(row))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("atp:"))
+async def on_attendance_person(cb: CallbackQuery):
+    try:
+        _, raw_id, raw_person = cb.data.split(":")
+        assignment_id, person_id = int(raw_id), int(raw_person)
+    except (ValueError, IndexError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
+    row, error = _attendance_access(cb, assignment_id)
+    if error:
+        await cb.answer(error, show_alert=True)
+        return
+    person = db.get_person(person_id)
+    if not person or person["team_id"] != row["team_id"] or not person["active"]:
+        await cb.answer("Этого человека нет в активном ростере", show_alert=True)
+        return
+    if any(
+        a["person_id"] == person_id and a["id"] != assignment_id and a["status"] in {"pending", "confirmed"}
+        for a in db.assignments_of(row["schedule_id"])
+    ):
+        await cb.answer("Этот человек уже отмечен в другом месте", show_alert=True)
+        return
+    if row["person_id"]:
+        db.add_signal("manual_remove", row["person_id"], row["role"], row["date"])
+    db.add_signal("manual_add", person_id, row["role"], row["date"])
+    db.place_person(
+        row["schedule_id"], row["role"], row["slot"], person_id, "confirmed",
+        kind=row["kind"], reserved=False, source="curator",
+    )
+    db.remove_decline(row["schedule_id"], person_id, row["role"])
+    await cb.answer("Фактический состав обновлён")
+    text, markup = _attendance_summary(db.get_assignment(assignment_id))
+    await safe_edit(cb, text, markup)
+    await sync_published_schedule(row["schedule_id"])
+
+
 # ---------- публикация и синхронизация ВСЕХ постов на месте ----------
 
 def _max_client():
@@ -1400,7 +1692,7 @@ def _max_channel_id() -> str:
 async def _send_initial_tg_post(sched, chat: str, text: str) -> Optional[object]:
     try:
         return await bot.send_message(
-            chat, text, parse_mode=None,
+            chat, text, parse_mode="HTML",
             reply_markup=published_schedule_markup(sched["id"]),
             **publish_kwargs(sched["team_id"]),
         )
@@ -1449,54 +1741,23 @@ async def publish_schedule(schedule_id: int, notify_missing: bool = True) -> boo
 
 async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
     sched = db.get_schedule_by_id(schedule_id)
-    if not sched:
+    if not sched or scheduler.service_started(sched["team_id"], sched["date"]):
         return False
     if sched["status"] == "published":
         return await _sync_published_schedule_core(schedule_id, ensure_new_destinations=True)
 
-    notify_key = f"auto_notify_ids:{schedule_id}"
-    try:
-        auto_ids = {int(x) for x in json.loads(db.get_app_setting(notify_key, "[]") or "[]")}
-    except (ValueError, TypeError):
-        auto_ids = set()
-    unconfirmed_now = {
-        a["id"] for a in db.assignments_of(schedule_id)
-        if a["kind"] == "responsible" and a["status"] != "confirmed" and a["person_id"]
-    }
     before_rows = db.assignments_of(schedule_id)
-    before_confirmed_ids = {a["id"] for a in before_rows if a["status"] == "confirmed"}
-    missing = scheduler.auto_assign_responsible(schedule_id)
+    if not before_rows:
+        scheduler.build_draft(sched["team_id"], sched["date"], keep_confirmed=True, kind=sched["kind"])
     after_rows = db.assignments_of(schedule_id)
-    for a in after_rows:
-        if (a["kind"] == "responsible" and a["status"] == "confirmed"
-                and (a["id"] in unconfirmed_now or a["id"] not in before_confirmed_ids)):
-            auto_ids.add(a["id"])
-    db.set_app_setting(notify_key, json.dumps(sorted(auto_ids)))
-
-    if missing:
-        await _clear_removed_dm_questions(before_rows, after_rows)
-        await _close_stale_polls(schedule_id)
-        await sync_service_sheet(schedule_id)
-        if notify_missing and not sched["publish_notice_sent"]:
-            await notify_team(
-                sched["team_id"],
-                f"⚠️ Не могу опубликовать расписание на {scheduler.human_date(sched['date'])}: "
-                f"не закрыты роли {', '.join(scheduler.role_display(sched['team_id'], r) for r in missing)}. "
-                "Поставь любого свободного человека вручную в карточке расписания.",
-                markup=kb.open_schedule(sched["team_id"], sched["date"]),
-            )
-            db.set_publish_notice_sent(schedule_id, True)
-        return False
-
-    if sched["publish_notice_sent"]:
-        db.set_publish_notice_sent(schedule_id, False)
-
+    await ask_everyone(schedule_id)
     text = scheduler.render(schedule_id, draft=False)
+    html_text = scheduler.render(schedule_id, draft=False, mentions=True)
     chat = db.get_setting(sched["team_id"], "publish_chat") or None
     message_id = None
     has_posts_before = bool(db.published_posts(schedule_id))
     if chat and not has_posts_before:
-        msg = await _send_initial_tg_post(sched, chat, text)
+        msg = await _send_initial_tg_post(sched, chat, html_text)
         if not msg and not MAX_BOT_TOKEN:
             return False
         if msg is not None:
@@ -1509,8 +1770,6 @@ async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
 
     await _clear_removed_dm_questions(before_rows, after_rows)
     await _close_stale_polls(schedule_id)
-    await _notify_initial_participants(sched, snapshot, auto_ids=auto_ids)
-    db.set_app_setting(notify_key, "[]")
     db.update_published_snapshot(schedule_id, json.dumps(_schedule_snapshot(schedule_id), ensure_ascii=False))
     try:
         await _ask_ready_trainees(schedule_id)
@@ -1538,7 +1797,8 @@ async def notify_auto_assigned(schedule_id: int, unconfirmed: set[int]):
 async def sync_published_schedule(schedule_id: int) -> bool:
     async with _publish_lock:
         ok, sched, old, new = await _sync_published_schedule_core_return(schedule_id)
-    if ok and sched and old is not None and new is not None and old != new:
+    if (ok and sched and old is not None and new is not None and old != new
+            and not scheduler.service_started(sched["team_id"], sched["date"])):
         try:
             await _notify_schedule_diff(sched, old, new)
         except Exception as e:
@@ -1553,7 +1813,8 @@ async def sync_published_schedule(schedule_id: int) -> bool:
 
 async def _sync_published_schedule_core(schedule_id: int, ensure_new_destinations: bool = False) -> bool:
     ok, sched, old, new = await _sync_published_schedule_core_return(schedule_id, ensure_new_destinations)
-    if ok and sched and old is not None and new is not None and old != new:
+    if (ok and sched and old is not None and new is not None and old != new
+            and not scheduler.service_started(sched["team_id"], sched["date"])):
         try:
             await _notify_schedule_diff(sched, old, new)
         except Exception as e:
@@ -1569,6 +1830,7 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
     old = json.loads(sched["published_snapshot"]) if sched["published_snapshot"] else {}
     new = _schedule_snapshot(schedule_id)
     text = new.get("rendered_text") or scheduler.render(schedule_id, draft=False)
+    html_text = new.get("rendered_html") or scheduler.render(schedule_id, draft=False, mentions=True)
     posts = db.published_posts(schedule_id)
     primary_chat = sched["published_chat_id"] or db.get_setting(sched["team_id"], "publish_chat")
     existing_tg_chats = {p["chat_id"] for p in posts if p["platform"] == "tg"}
@@ -1581,7 +1843,7 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
         if not changed and not needs_retry:
             continue
         if post["platform"] == "tg":
-            ok = await _edit_tg_post(sched, post, text)
+            ok = await _edit_tg_post(sched, post, html_text)
         elif post["platform"] == "max":
             ok = await _edit_max_post(sched, post, text)
         else:
@@ -1589,7 +1851,7 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
         all_ok = all_ok and ok
 
     if primary_chat and str(primary_chat) not in existing_tg_chats:
-        msg = await _send_initial_tg_post(sched, primary_chat, text)
+        msg = await _send_initial_tg_post(sched, primary_chat, html_text)
         if msg is not None:
             db.add_published_post(schedule_id, "tg", str(primary_chat), str(msg.message_id))
             if not sched["published_message_id"]:
@@ -1609,7 +1871,7 @@ async def _edit_tg_post(sched, post, text: str) -> bool:
     try:
         await bot.edit_message_text(
             text, chat_id=post["chat_id"], message_id=int(post["message_id"]),
-            parse_mode=None, reply_markup=published_schedule_markup(sched["id"]),
+            parse_mode="HTML", reply_markup=published_schedule_markup(sched["id"]),
         )
         db.set_app_setting(fail_key, "")
         return True
@@ -1671,7 +1933,10 @@ async def sync_service_sheet(schedule_id: int) -> bool:
     sched = db.get_schedule_by_id(schedule_id)
     if not sched or not sched["sheet_message_id"] or not sched["sheet_chat_id"]:
         return False
-    text = scheduler.service_sheet_text(schedule_id)
+    text = (
+        scheduler.render(schedule_id, draft=True)
+        if sched["kind"] == "cleaning" else scheduler.service_sheet_text(schedule_id)
+    )
     try:
         await bot.edit_message_text(
             f"<pre>{esc(text)}</pre>", chat_id=sched["sheet_chat_id"],
@@ -1750,7 +2015,10 @@ async def send_reminder(rows) -> bool:
 async def send_poll_reminder(rows) -> bool:
     if not sending_allowed():
         return False
-    alive = [p for p in rows if _poll_target_open(p)]
+    alive = [
+        p for p in rows
+        if not scheduler.service_started(p["team_id"], p["date"]) and _poll_target_open(p)
+    ]
     for p in rows:
         if p not in alive:
             db.set_poll_status(p["id"], "closed")
@@ -1782,6 +2050,7 @@ async def run_reminders(schedule_id: Optional[int] = None) -> int:
         rows = [
             r for r in rows
             if (r["schedule_id"], r["role"], r["kind"], r["person_id"]) not in polled
+            and not scheduler.service_started(r["team_id"], r["date"])
         ]
         grouped = {}
         for a in rows:
@@ -1797,6 +2066,7 @@ async def run_reminders(schedule_id: Optional[int] = None) -> int:
         )
         if schedule_id is not None:
             poll_rows = [r for r in poll_rows if r["schedule_id"] == schedule_id]
+        poll_rows = [r for r in poll_rows if not scheduler.service_started(r["team_id"], r["date"])]
         grouped = {}
         for p in poll_rows:
             grouped.setdefault(p["tg_id"], []).append(p)
@@ -1813,7 +2083,7 @@ async def flush_deferred_questions():
             return
         a = db.get_assignment(item["assignment_id"])
         if (a and a["person_id"] == item["person_id"] and a["status"] == "pending"
-                and not a["asked_at"] and a["date"] >= today_iso()):
+                and not a["asked_at"] and not scheduler.service_started(a["team_id"], a["date"])):
             await ask_person(a["id"])
         else:
             db.forget_deferred_question(item["assignment_id"])
@@ -1829,7 +2099,10 @@ async def flush_deferred_questions():
 def _schedule_snapshot(schedule_id: int) -> dict:
     sched = db.get_schedule_by_id(schedule_id)
     participants = [
-        {"person_id": a["person_id"], "role": a["role"], "kind": a["kind"], "slot": a["slot"]}
+        {
+            "person_id": a["person_id"], "role": a["role"], "kind": a["kind"],
+            "slot": a["slot"], "status": a["status"],
+        }
         for a in db.assignments_of(schedule_id)
         if a["person_id"] and a["status"] in {"pending", "confirmed"}
     ]
@@ -1838,6 +2111,7 @@ def _schedule_snapshot(schedule_id: int) -> dict:
         "description": sched["description"],
         "service_start": db.service_start_for(sched["team_id"], sched["date"]),
         "rendered_text": scheduler.render(schedule_id, draft=False),
+        "rendered_html": scheduler.render(schedule_id, draft=False, mentions=True),
     }
 
 
@@ -1954,7 +2228,8 @@ async def _cancel_item_by_id(item_kind: str, item_id: int, tg_id: int) -> Option
     async with answer_lock:
         if item_kind == "p":
             poll = db.get_poll(item_id)
-            if not poll or poll["tg_id"] != tg_id or poll["status"] not in {"pending", "yes"}:
+            if (not poll or poll["tg_id"] != tg_id or poll["status"] not in {"pending", "yes"}
+                    or scheduler.service_started(poll["team_id"], poll["date"])):
                 return None
             affected = None
             for a in db.assignments_of(poll["schedule_id"]):
@@ -1965,12 +2240,14 @@ async def _cancel_item_by_id(item_kind: str, item_id: int, tg_id: int) -> Option
             db.set_poll_status(item_id, "no")
             if affected:
                 db.vacate_assignment(affected["id"])
-            db.add_decline(poll["schedule_id"], poll["person_id"], poll["role"])
-            db.add_signal("decline", poll["person_id"], poll["role"], poll["date"])
+            if poll["kind"] == "responsible":
+                db.add_decline(poll["schedule_id"], poll["person_id"], poll["role"])
+                db.add_signal("decline", poll["person_id"], poll["role"], poll["date"])
             data = (affected or poll, poll, poll["role"], poll["kind"])
         else:
             a = db.get_assignment(item_id)
-            if not a or a["tg_id"] != tg_id or a["status"] not in {"pending", "confirmed"}:
+            if (not a or a["tg_id"] != tg_id or a["status"] not in {"pending", "confirmed"}
+                    or scheduler.service_started(a["team_id"], a["date"])):
                 return None
             _decline_sync_db(a)
             data = (a, None, a["role"], a["kind"])
@@ -2004,14 +2281,17 @@ async def on_cant_pick(cb: CallbackQuery):
         await _retire_poll_messages(poll)
     await sync_published_schedule(sched_id)
     await sync_service_sheet(sched_id)
-    if not _is_combine_role(row["team_id"], role_key):
+    if kind == "responsible":
         await _notify_team_safe(
             row["team_id"],
             f"🔄 {esc(row['name'])} отменил(а) участие на «{title}» {human}. Слот свободен.",
-            role=role_key if kind == "responsible" else None,
+            role=role_key,
         )
-        if kind in ("responsible", "trainee") and "slot" in row.keys():
-            await ask_next_replacement(sched_id, role_key, row["slot"], kind)
+    if kind in ("responsible", "trainee") and "slot" in row.keys():
+        await ask_next_replacement(
+            sched_id, role_key, row["slot"], kind,
+            exclude_person_id=row["person_id"] if kind == "trainee" else None,
+        )
 
 
 
@@ -2025,7 +2305,8 @@ async def _handle_cant_serve(message: Message):
     polls = db.upcoming_polls_for_person(person["id"], today)
     assignments_rows = [
         a for a in (db.get_assignment(x["id"]) for x in db.upcoming_assignments_for_tg(message.from_user.id, today))
-        if a is not None and a["status"] in {"pending", "confirmed"}
+        if (a is not None and a["status"] in {"pending", "confirmed"}
+                and not scheduler.service_started(a["team_id"], a["date"]))
     ]
 
     items: list[tuple[str, int, str]] = []
@@ -2054,14 +2335,17 @@ async def _handle_cant_serve(message: Message):
         title = _role_title(row["team_id"], role_key)
         human = scheduler.human_date(row["date"])
         await message.answer(f"Понял, {human} тебя не ставим на «{title}». Пост расписания обновил.")
-        if not _is_combine_role(row["team_id"], role_key):
+        if kind == "responsible":
             await _notify_team_safe(
                 row["team_id"],
                 f"🔄 {esc(row['name'])} не может на «{esc(title)}» {human}. Слот освобождён.",
-                role=role_key if kind == "responsible" else None,
+                role=role_key,
             )
-            if kind in ("responsible", "trainee") and "slot" in row.keys():
-                await ask_next_replacement(row["schedule_id"], role_key, row["slot"], kind)
+        if kind in ("responsible", "trainee") and "slot" in row.keys():
+            await ask_next_replacement(
+                row["schedule_id"], role_key, row["slot"], kind,
+                exclude_person_id=row["person_id"] if kind == "trainee" else None,
+            )
         return
 
     rows_kb = [
@@ -2090,9 +2374,13 @@ async def try_text_confirmation(message: Message) -> bool:
     today = today_iso()
     pending = [
         a for a in (db.get_assignment(x["id"]) for x in db.upcoming_assignments_for_tg(message.from_user.id, today))
-        if a is not None and a["status"] == "pending"
+        if (a is not None and a["status"] == "pending" and a["asked_at"]
+                and not scheduler.service_started(a["team_id"], a["date"]))
     ]
-    pending_polls = [p for p in db.upcoming_polls_for_person(person["id"], today) if p["status"] == "pending"]
+    pending_polls = [
+        p for p in db.upcoming_polls_for_person(person["id"], today)
+        if p["status"] == "pending" and not scheduler.service_started(p["team_id"], p["date"])
+    ]
     items: list[tuple[str, object]] = [("a", a) for a in pending]
     own_row_ids = {a["id"] for a in pending}
     for p in pending_polls:
@@ -2147,23 +2435,26 @@ async def try_text_confirmation(message: Message) -> bool:
     a = obj
     async with answer_lock:
         fresh = db.get_assignment(a["id"])
-        if not fresh or fresh["status"] != "pending":
+        conflict = None
+        if not fresh or fresh["status"] != "pending" or not fresh["asked_at"]:
             done_already = True
+            cleared, retire, own_poll = [], [], None
         else:
-            db.set_assignment_status(a["id"], "confirmed")
-            db.add_signal("confirm", a["person_id"], a["role"], a["date"])
-            sched = db.get_schedule_by_id(a["schedule_id"])
-            if sched:
-                _clear_provisional(sched, a["person_id"], a["id"])
-            done_already = False
+            sched = db.get_schedule_by_id(fresh["schedule_id"])
+            conflict = busy_conflict(sched, fresh["role"], fresh["person_id"], except_id=fresh["id"])
+            if not conflict:
+                cleared, retire, own_poll = _confirm_sync_db(fresh)
+                done_already = False
+    if conflict:
+        await message.answer(f"⚠️ {conflict}")
+        return True
     title = _question_title(a)
     human = scheduler.human_date(a["date"])
     if a["message_id"]:
         await _safe_edit_dm(a["tg_id"], a["message_id"], f"✅ Записал: {title} {human}. Спасибо!", None)
     await message.answer(f"✅ Записал тебя: {title} на {human}. Пост расписания обновлён.")
     if not done_already:
-        await sync_published_schedule(a["schedule_id"])
-        await sync_service_sheet(a["schedule_id"])
+        await _run_confirm_tasks(a["id"], cleared, retire, own_poll)
     return True
 
 
@@ -2177,6 +2468,8 @@ async def curator_confirm_assignment(assignment_id: int) -> tuple[bool, str]:
     a = db.get_assignment(assignment_id)
     if not a or not a["person_id"]:
         return False, "Назначение уже неактуально"
+    if scheduler.service_started(a["team_id"], a["date"]):
+        return False, "Служение началось — используйте «Итоги»"
     async with answer_lock:
         fresh = db.get_assignment(assignment_id)
         if not fresh or fresh["status"] not in {"pending", "confirmed"}:

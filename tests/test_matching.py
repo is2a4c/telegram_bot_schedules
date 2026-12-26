@@ -75,9 +75,10 @@ class MatchingTests(unittest.TestCase):
         db.put_assignment(sid, self.sound, 0, only, 'pending')
         db.put_assignment(sid, self.words, 0, None, 'vacant')
 
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
 
-        self.assertEqual(missing, ['words'])
+        words_row = next(row for row in db.assignments_of(sid) if row['role'] == 'words')
+        self.assertEqual(words_row['status'], 'vacant')
         self.assertEqual(db.assignments_of(sid)[0]['person_id'], only)
 
     def test_rebuild_keeps_confirmed_trainee_out_of_responsible_pool(self):
@@ -91,7 +92,10 @@ class MatchingTests(unittest.TestCase):
         scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
         rows = db.assignments_of(sid)
 
-        self.assertNotIn(trainee, {r['person_id'] for r in rows if r['kind'] == 'responsible'})
+        promoted = next(row for row in rows if row['role'] == 'sound' and row['kind'] == 'responsible')
+        self.assertEqual(promoted['person_id'], trainee)
+        self.assertEqual(promoted['status'], 'pending')
+        self.assertFalse(any(row['kind'] == 'trainee' for row in rows))
         self.assertIn(words, {r['person_id'] for r in rows if r['kind'] == 'responsible'})
 
     def test_growing_role_slots_does_not_overwrite_trainees(self):
@@ -108,14 +112,14 @@ class MatchingTests(unittest.TestCase):
 
         # Роль расширили с одного места до двух: стажёр остаётся на своём месте.
         db.update_role(self.team, self.sound, slots=2)
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
         rows = db.assignments_of(sid)
 
-        self.assertEqual(missing, [])
+        self.assertFalse(any(row['status'] == 'vacant' for row in rows))
         leads = [r for r in rows if r['kind'] == 'responsible' and r['role'] == 'sound']
         trainees = [r for r in rows if r['kind'] == 'trainee']
         self.assertEqual({r['person_id'] for r in leads}, {lead1, lead2})
-        self.assertEqual([r['person_id'] for r in trainees], [kept])
+        self.assertEqual({r['person_id'] for r in trainees}, {kept, extra})
 
         scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
         rows = db.assignments_of(sid)
@@ -153,10 +157,10 @@ class MatchingTests(unittest.TestCase):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, self.sound, 0, trainee, 'confirmed', kind='trainee')
 
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
         rows = db.assignments_of(sid)
 
-        self.assertEqual(missing, ['words'])
+        self.assertTrue(any(row['role'] == 'words' and row['status'] == 'vacant' for row in rows))
         self.assertIn(other_lead, {r['person_id'] for r in rows if r['kind'] == 'responsible' and r['role'] == 'sound'})
         self.assertIn(trainee, {r['person_id'] for r in rows if r['kind'] == 'trainee'})
         self.assertNotIn(trainee, {r['person_id'] for r in rows if r['kind'] == 'responsible'})
@@ -169,15 +173,16 @@ class MatchingTests(unittest.TestCase):
         db.put_assignment(sid, self.sound, 0, trainee, 'pending', kind='trainee')
         db.put_assignment(sid, self.words, 0, None, 'vacant')
 
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
         rows = db.assignments_of(sid)
 
-        self.assertEqual(missing, ['words'])
+        self.assertEqual(sum(row['status'] == 'vacant' for row in rows), 1)
+        self.assertEqual(len({row['person_id'] for row in rows if row['person_id']}), 1)
         sound_rows = [r for r in rows if r['role'] == 'sound']
         self.assertEqual(len(sound_rows), 1)
         self.assertEqual(sound_rows[0]['person_id'], trainee)
         self.assertEqual(sound_rows[0]['kind'], 'responsible')
-        self.assertEqual(sound_rows[0]['status'], 'confirmed')
+        self.assertEqual(sound_rows[0]['status'], 'pending')
 
     def test_matching_uses_auto_assign_optimization_too(self):
         both = db.add_person(self.team, 'Умеет обе', None, [('sound', 'responsible'), ('words', 'responsible')])
@@ -186,9 +191,9 @@ class MatchingTests(unittest.TestCase):
         db.put_assignment(sid, self.sound, 0, both, 'pending')
         db.put_assignment(sid, self.words, 0, None, 'vacant')
 
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
 
-        self.assertEqual(missing, [])
+        self.assertFalse(any(row['status'] == 'vacant' for row in db.assignments_of(sid)))
         self.assertEqual({r['person_id'] for r in db.assignments_of(sid)}, {both, only_sound})
 
     def test_shrinking_role_slots_removes_ghost_assignments(self):
@@ -215,7 +220,7 @@ class MatchingTests(unittest.TestCase):
         final_text = scheduler.render(sid, draft=False)
         self.assertNotIn('стажёр', final_text)
         self.assertNotIn('↳', final_text)
-        self.assertIn('↳ стажёр: — нужен человек —', scheduler.render(sid, draft=True))
+        self.assertNotIn('стажёр', scheduler.render(sid, draft=True).lower())
 
 
 if __name__ == '__main__':

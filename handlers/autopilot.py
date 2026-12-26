@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 import auto
 import db
 import keyboards as kb
-from access import is_superadmin, require_team, safe_edit
+from access import can_manage, is_superadmin, require_team, safe_edit
 from handlers.common import (
     PENDING_GROUP_LINK, clear_pending_for_user, ensure_bot_username, group_link_url, note_pending,
 )
@@ -19,21 +19,48 @@ router = Router()
 
 def auto_text(team_id: int) -> str:
     day = db.main_service_day(team_id)
-    times = db.service_start_times(team_id)
-    start_text = times.get(day) or "не задано (считаю от полуночи для публикации)"
+    start = db.service_start_times(team_id).get(day) or "не задано"
     lead = db.get_int(team_id, "lead_days")
-    hours = db.get_int(team_id, "publish_hours")
     chat = db.get_setting(team_id, "publish_chat_title") or db.get_setting(team_id, "publish_chat") or "не задан"
     return (
-        "<b>⚙️ Настройки расписания</b>\n\n"
-        "🤖 Автопилот и автопубликация <b>всегда включены</b> — бот сам ведёт "
-        f"<b>только ближайшее событие ({kb.WEEKDAYS_FULL[day]})</b> и обновляет уже вышедший пост.\n"
-        f"⏱ Начало: {start_text}. Брони на будущие даты хранятся и не пересобираются.\n"
-        f"⏳ Собирать и спрашивать за {lead} дн. · Публиковать за {hours} ч.\n"
-        f"📢 Чат публикации: {chat}."
+        "<b>⚙️ Настройки расписания</b>\n"
+        f"Автопилот и публикация всегда включены: веду ближайшее событие ({kb.WEEKDAYS_FULL[day]}, начало {start}).\n"
+        f"За {lead} дн. соберу, спрошу и опубликую основное служение и уборку.\n"
+        f"Чат: {chat}."
     )
 
 
+async def open_chat_picker(cb: CallbackQuery, team_id: int):
+    if not can_manage(team_id, cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return
+    await cb.answer()
+    username = await ensure_bot_username()
+    if not username:
+        await safe_edit(
+            cb,
+            "Бот ещё подключается к Telegram — попробуй эту кнопку через полминуты.",
+            InlineKeyboardMarkup(inline_keyboard=[[kb.back(f"tm:{team_id}:cat:settings")]]),
+        )
+        return
+
+    clear_pending_for_user(cb.from_user.id)
+    PENDING_GROUP_LINK[cb.from_user.id] = ("link", team_id)
+    note_pending("group", cb.from_user.id)
+    rows = [[InlineKeyboardButton(
+        text="➕ Выбрать группу",
+        url=group_link_url("link", team_id, username),
+    )]]
+    if db.get_setting(team_id, "publish_chat"):
+        rows.append([kb.btn("🗑 Убрать чат", "a:chat:clear")])
+    rows.append([kb.back(f"tm:{team_id}:cat:settings")])
+    await safe_edit(
+        cb,
+        f"<b>Чат команды</b>\nСейчас: {db.get_setting(team_id, 'publish_chat_title') or 'не выбран'}.\n\n"
+        "Выбери или создай группу — бот привяжет её как чат команды и публикации. "
+        "Для форума с темами напиши любое сообщение в нужной теме, чтобы выбрать тему.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
 
 
 @router.callback_query(F.data == "auto")
@@ -42,11 +69,10 @@ async def cb_auto(cb: CallbackQuery, state: FSMContext):
     if team_id is None:
         return
     clear_pending_for_user(cb.from_user.id)
-    await safe_edit(cb, auto_text(team_id), kb.team_settings_menu(team_id, is_superadmin(cb.from_user.id)))
     await cb.answer()
+    await safe_edit(cb, auto_text(team_id), kb.team_settings_menu(team_id, is_superadmin(cb.from_user.id)))
 
 
-@router.callback_query(F.data.startswith("a:"))
 @router.callback_query(F.data.startswith("a:"))
 async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
     team_id = await require_team(cb, state)
@@ -56,17 +82,16 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
     what = parts[1] if len(parts) > 1 else ""
     value = parts[2] if len(parts) > 2 else None
 
-    async def render_settings(alert: str | None = None, show_alert: bool = False):
-        await safe_edit(cb, auto_text(team_id), kb.team_settings_menu(team_id, is_superadmin(cb.from_user.id)))
-        if alert:
-            await cb.answer(alert, show_alert=show_alert)
-        else:
-            await cb.answer()
-        try:
-            await auto.create_due_schedules(team_id)
-            await auto.publish_due(team_id)
-        except Exception as e:
-            log.warning("не смог сразу применить настройки автопилота для команды %s: %s", team_id, e)
+    async def render_settings(alert: str | None = None, show_alert: bool = False, apply_auto: bool = False):
+        await cb.answer(alert, show_alert=show_alert)
+        await safe_edit(
+            cb, auto_text(team_id), kb.team_settings_menu(team_id, is_superadmin(cb.from_user.id))
+        )
+        if apply_auto:
+            try:
+                await auto.create_due_schedules(team_id)
+            except Exception as e:
+                log.warning("не смог сразу применить настройки автопилота для команды %s: %s", team_id, e)
 
     if what in ("toggle", "pub"):
         db.set_setting(team_id, "auto_enabled", "1")
@@ -75,12 +100,12 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         return
 
     if what == "days" and value is None:
+        await cb.answer()
         await safe_edit(
             cb,
-            "<b>День события</b>\nВыбери день недели — бот собирает расписание только на ближайшую такую дату.",
+            "<b>День события</b>\nВыбери день недели ближайшего события.",
             kb.days_menu(team_id),
         )
-        await cb.answer()
         return
 
     if what == "day" and value is not None:
@@ -93,17 +118,18 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
             await cb.answer("День недели от 0 до 6", show_alert=True)
             return
         db.set_main_service_day(team_id, weekday)
-        db.set_setting(team_id, "auto_enabled", "1")
-        await render_settings(f"День события: {kb.WEEKDAYS_FULL[weekday]}")
+        await render_settings(f"День события: {kb.WEEKDAYS_FULL[weekday]}", apply_auto=True)
         return
 
     if what == "lead" and value is None:
+        await cb.answer()
         await safe_edit(
             cb,
-            "<b>За сколько дней собирать ближайшее событие</b>\nЧем раньше начнём — тем больше времени найти замену.",
-            kb.choice_menu("lead", [1, 2, 3, 4, 5, 7, 10], db.get_int(team_id, "lead_days"), "дн."),
+            "<b>За сколько дней собрать и опубликовать</b>\nОдин срок для основного служения и уборки.",
+            kb.choice_menu(
+                "lead", [1, 2, 3, 4, 5, 7, 10], db.get_int(team_id, "lead_days"), "дн.", team_id=team_id
+            ),
         )
-        await cb.answer()
         return
 
     if what == "lead":
@@ -116,70 +142,23 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Допустимо от 0 до 30 дней", show_alert=True)
             return
         db.set_setting(team_id, "lead_days", lead)
-        await render_settings(f"Буду собирать за {lead} дн.")
-        return
-
-    if what == "hours" and value is None:
-        await safe_edit(
-            cb,
-            "<b>За сколько часов до начала автоматически публиковать</b>",
-            kb.choice_menu("hours", [3, 6, 12, 24, 36, 48], db.get_int(team_id, "publish_hours"), "ч."),
-        )
-        await cb.answer()
+        await render_settings(f"Сборка и публикация за {lead} дн.", apply_auto=True)
         return
 
     if what == "hours":
-        try:
-            hrs = int(value)
-        except (TypeError, ValueError):
-            await cb.answer("Некорректное число", show_alert=True)
-            return
-        if not 1 <= hrs <= 168:
-            await cb.answer("Допустимо от 1 до 168 часов", show_alert=True)
-            return
-        db.set_setting(team_id, "publish_hours", hrs)
-        await render_settings(f"Публикация за {hrs} ч. до начала")
+        await cb.answer("Отдельного таймера публикации больше нет")
         return
 
     if what == "chat" and value == "clear":
         clear_pending_for_user(cb.from_user.id)
-        db.set_setting(team_id, "publish_chat", "")
-        db.set_setting(team_id, "publish_chat_title", "")
+        db.set_team_group(team_id, None, None)
         db.set_setting(team_id, "publish_thread_id", "")
         db.set_setting(team_id, "publish_thread_title", "")
-        await render_settings("Чат публикации очищен — пришлю расписание кураторам")
+        await render_settings("Чат публикации очищен")
         return
 
     if what == "chat":
-        username = await ensure_bot_username()
-        if not username:
-            await safe_edit(
-                cb,
-                "Бот ещё подключается к Telegram — попробуй эту кнопку через полминуты.",
-                InlineKeyboardMarkup(inline_keyboard=[[kb.back("auto")]]),
-            )
-            await cb.answer()
-            return
-        PENDING_GROUP_LINK[cb.from_user.id] = ("pub", team_id)
-        note_pending("group", cb.from_user.id)
-        rows = [[InlineKeyboardButton(
-            text="➕ Добавить/сменить чат для публикации",
-            url=group_link_url("pub", team_id, username),
-        )]]
-        if db.get_setting(team_id, "publish_chat"):
-            rows.append([kb.btn("📥 Убрать чат публикации", "a:chat:clear")])
-        rows.append([kb.back("auto")])
-        await safe_edit(
-            cb,
-            "<b>Чат для публикации</b>\n\nЖми кнопку — выбери или создай чат, и добавь меня в него. "
-            "Если бот уже там — повысь до администратора.\n\n"
-            "Если это форум с темами — после выбора просто напиши что-нибудь прямо в нужной теме: я запомню её.",
-            InlineKeyboardMarkup(inline_keyboard=rows),
-        )
-        await cb.answer()
+        await open_chat_picker(cb, team_id)
         return
 
     await cb.answer()
-
-
-

@@ -57,6 +57,8 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         db.init()
         if not app.dp.sub_routers:
             bot.setup_routers(app.dp)
+        self.sending_patch = patch('assignments.sending_allowed', return_value=True)
+        self.sending_patch.start()
         self.session = RecordingSession()
         self.old_session = app.bot.session
         app.bot.session = self.session
@@ -66,6 +68,7 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.update_id = 0
 
     async def asyncTearDown(self):
+        self.sending_patch.stop()
         app.bot.session = self.old_session
         config.ADMINS = self.old_admins
         self.path_patch.stop()
@@ -163,7 +166,7 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(sched['published_message_id'])
         channel_messages = self.sent_texts(-100777)
         self.assertEqual(len(channel_messages), 1)
-        self.assertIn('РАСПИСАНИЕ НА', channel_messages[0])
+        self.assertIn('ОСНОВНОЕ СЛУЖЕНИЕ', channel_messages[0])
 
         # 6. Меняем описание — пост редактируется, участники получают уведомление.
         await self.feed_callback(900, f'sd:{self.iso}:{team["id"]}')
@@ -201,8 +204,7 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.get_assignment(row['id'])['status'], 'confirmed')
         self.assertTrue(self.session.calls)
         self.assertEqual(self.session.calls[0][0], 'AnswerCallbackQuery')
-        self.assertTrue(self.sent_texts(uid), 'после сбоя правки ЛС бот прислал явное «Записал» отдельным сообщением')
-        self.assertTrue(any('Записал' in t for t in self.sent_texts(uid)))
+        self.assertEqual(self.sent_texts(uid), [], 'таймаут правки не создаёт дубль личного сообщения')
 
     async def test_group_post_button_volunteer_without_start_syncs_existing_posts_only(self):
         team_id = db.create_team('Команда B')

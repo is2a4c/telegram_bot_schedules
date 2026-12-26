@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,7 +40,7 @@ class KeyboardTests(unittest.TestCase):
         self.a = db.add_person(self.team, 'Аня', 'anya', [('sound', 'responsible')])
         self.b = db.add_person(self.team, 'Борис', None, [('sound', 'responsible')])
         db.set_active(self.b, False)
-        self.iso = '2026-12-06'
+        self.iso = (date.today() + timedelta(days=7)).isoformat()
         self.sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(self.sid, 'sound', 0, self.a, 'confirmed')
         db.put_assignment(self.sid, 'sound', 1, None, 'vacant')
@@ -51,12 +52,15 @@ class KeyboardTests(unittest.TestCase):
 
     def test_every_callback_fits_telegram_limit(self):
         markups = [
-            keyboards.roster(self.team),
+            keyboards.roster(self.team, is_superadmin=True),
             keyboards.person(self.a, self.team),
             keyboards.schedules_menu(self.team),
             keyboards.schedule_card(self.team, self.iso),
+            keyboards.schedule_card(self.team, self.iso, service_kind='cleaning'),
             keyboards.slots_menu(self.team, self.iso),
+            keyboards.slots_menu(self.team, self.iso, service_kind='cleaning'),
             keyboards.auto_menu(self.team),
+            keyboards.team_settings_menu(self.team, True),
             keyboards.roles_menu(self.team),
             keyboards.reservation_slots(self.team, self.iso),
         ]
@@ -82,15 +86,21 @@ class KeyboardTests(unittest.TestCase):
             for data in callbacks(markup):
                 self.assertLessEqual(len(data.encode()), 64, data)
 
-    def test_roster_marks_inactive_and_hides_team_actions(self):
-        markup = keyboards.roster(self.team)
+    def test_roster_marks_inactive_and_shows_management_entries_without_sync(self):
+        markup = keyboards.roster(self.team, is_superadmin=True)
         texts = button_texts(markup)
+        datas = callbacks(markup)
         self.assertTrue(any('🚫 Борис' in t for t in texts))
         self.assertIn('➕ Добавить человека', texts)
-        self.assertIn('🔄 Подтянуть имена', texts)
+        self.assertNotIn('sync', datas)
+        self.assertNotIn('🔄 Подтянуть имена', texts)
+        self.assertIn(f'tm:{self.team}:rcur', datas)
+        self.assertIn(f'tm:{self.team}:roles', datas)
+        self.assertEqual(datas[-1], f'tm:{self.team}')
 
         curator_view = keyboards.roster(self.team, full=False)
-        self.assertNotIn('🔄 Подтянуть имена', button_texts(curator_view))
+        self.assertNotIn(f'tm:{self.team}:rcur', callbacks(curator_view))
+        self.assertNotIn(f'tm:{self.team}:roles', callbacks(curator_view))
 
     def test_person_marks_responsible_and_trainee_skills(self):
         texts = button_texts(keyboards.person(self.a, self.team))
@@ -121,6 +131,7 @@ class KeyboardTests(unittest.TestCase):
         texts = button_texts(keyboards.schedule_card(self.team, self.iso))
         self.assertIn('🎲 Собрать расписание', texts)
         self.assertIn('🗑 Удалить', texts)
+        self.assertIn('✏️ Изменить', texts)
 
     def test_schedule_card_without_schedule_offers_build(self):
         texts = button_texts(keyboards.schedule_card(self.team, '2026-12-13'))
@@ -140,13 +151,15 @@ class KeyboardTests(unittest.TestCase):
             f'sc:{self.iso}:{self.team}',
         )
 
-    def test_roles_menu_toggles_combine(self):
+    def test_roles_menu_plain_crud_without_combine_and_back_to_roster(self):
         markup = keyboards.roles_menu(self.team)
         texts = button_texts(markup)
-        self.assertIn('Обычная', texts)
-        self.assertTrue(any(f'role_combine:{self.sound}' in (d or '') for d in callbacks(markup)))
-        db.toggle_role_combine(self.team, self.sound)
-        self.assertIn('🤝 Совмещаемая', button_texts(keyboards.roles_menu(self.team)))
+        datas = callbacks(markup)
+        self.assertFalse(any('combine' in d or 'role_combine' in d for d in datas))
+        self.assertFalse(any('Совмещаемая' in t or t == 'Обычная' for t in texts))
+        self.assertTrue(any('role_edit:' in d for d in datas))
+        self.assertTrue(any('role_del:' in d for d in datas))
+        self.assertEqual(datas[-1], f'tm:{self.team}:cat:team')
 
     def test_service_days_menu_marks_selected_days(self):
         texts = button_texts(keyboards.days_menu(self.team))
@@ -161,6 +174,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertFalse(any('Автопилот:' in t for t in texts))
         self.assertTrue(any('Ср, Вс' in t for t in texts))
         self.assertTrue(any('📢 Чат: Канал' in t for t in texts))
+        self.assertFalse(any('hours' in (d or '') for d in callbacks(keyboards.auto_menu(self.team))))
 
     def test_teams_menu_shows_role_flags(self):
         db.set_team_curator(self.team, 42)
@@ -169,6 +183,10 @@ class KeyboardTests(unittest.TestCase):
         self.assertTrue(any('👤' in t for t in texts))
         self.assertIn('📢 Публикации', texts)
         self.assertIn('➕ Создать команду', texts)
+
+    def test_person_back_targets_roster_explicitly(self):
+        markup = keyboards.person(self.a, self.team)
+        self.assertEqual(markup.inline_keyboard[-1][0].callback_data, f'tm:{self.team}:cat:team')
 
     def test_service_time_menu_marks_days_and_clear_button(self):
         db.set_service_start(self.team, 2, '18:30')
@@ -179,6 +197,9 @@ class KeyboardTests(unittest.TestCase):
         self.assertIn('• Ср · 18:30', texts)
         self.assertIn('  Пн · —', texts)
         self.assertIn('🗑 Убрать все дни', texts)
+        self.assertEqual(callbacks(keyboards.service_time_menu(
+            self.team, db.service_start_times(self.team), db.service_days(self.team)
+        ))[-1], f'tm:{self.team}:cat:settings')
 
 
 if __name__ == '__main__':
