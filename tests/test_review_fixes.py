@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,17 +119,18 @@ class ReviewDbAndLogicTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(state.state, f'{data} не сбросил FSM state')
             self.assertEqual(state.data.get('team_id'), self.team)
 
-    async def test_publish_without_chat_does_not_crash_and_sends_text_to_curator(self):
+    async def test_publish_without_chat_updates_card_without_extra_messages(self):
         db.set_team_curator(self.team, 900)
-        db.set_setting(self.team, 'publish_chat', '')
+        db.set_team_group(self.team, None, None)
         db.put_assignment(self.sid, self.sound, 0, self.p1, 'confirmed')
         cb = FakeCallback(900, f'pb:{self.iso}:{self.team}')
         cb.message = FakeMessage(900, message_id=77)
         state = FakeState({'team_id': self.team})
         await schedules_handler.cb_publish(cb, state)
 
-        curator_texts = [t for c, t, _ in self.sent if c == 900] + [t for t, _ in cb.message.answers]
-        self.assertTrue(any('РАСПИСАНИЕ НА' in t for t in curator_texts), curator_texts)
+        self.assertTrue(cb.message.edit_text.await_count >= 1)
+        self.assertEqual(cb.message.answers, [])
+        self.assertEqual(len(cb.answers), 1)
 
     async def test_curator_combine_candidates_menu_uses_role_gap_order(self):
             clean_key = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
@@ -162,7 +164,7 @@ class RecoverInterruptedRebuildTests(unittest.TestCase):
     def test_recover_legacy_schedules_old_and_settings_old_without_team_id(self):
         tmp = tempfile.mktemp(suffix='.db')
         try:
-            with sqlite3.connect(tmp) as c:
+            with closing(sqlite3.connect(tmp)) as c, c:
                 c.executescript('''
                     CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at TEXT);
                     INSERT INTO teams (id, name, created_at) VALUES (1, 'Старая', '2026-01-01');
@@ -175,7 +177,7 @@ class RecoverInterruptedRebuildTests(unittest.TestCase):
                 ''')
             with patch.object(db, 'DB_PATH', tmp):
                 db._recover_interrupted_rebuilds()
-                with sqlite3.connect(tmp) as c:
+                with closing(sqlite3.connect(tmp)) as c, c:
                     sch = c.execute("SELECT id, team_id, date, status FROM schedules").fetchall()
                     st = c.execute("SELECT team_id, key, value FROM settings").fetchall()
                     old_left = c.execute("SELECT name FROM sqlite_master WHERE name LIKE '%_old'").fetchall()

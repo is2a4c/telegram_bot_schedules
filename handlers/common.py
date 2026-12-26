@@ -31,13 +31,11 @@ fallback_router = Router()
 HOWTO = (
     "<b>Как это работает</b>\n\n"
     "1. <b>Команда и роли</b> — добавь нужные роли и отметь навыки людей: ответственный (✅) или стажёр (🌱). "
-    "Люди подтягиваются из привязанной группы. Тип роли «🤝 Совмещаемая» — для дополнительных задач в тот же день "
-    "(например уборка после события): навык не нужен, можно совмещать с основной ролью.\n"
-    "2. <b>Автопилот всегда включён</b> — укажи в настройках день недели события, время начала и чат публикации. "
-    "Бот ведёт <b>только ближайшую дату</b>: будущие даты и брони на будущее сам не трогает.\n"
-    "3. Бот ставит <b>тех, кто дольше не участвовал</b> в основных ролях, и не нагружает тех, кто участвует часто подряд. "
-    "Если ответственных не хватает — повышает свободного стажёра этой роли. На совмещаемую роль зовёт тех, "
-    "кто давно не стоял в ней.\n"
+    "Люди подтягиваются из привязанной группы. Уборка ведётся отдельным расписанием на 2 ответственных.\n"
+    "2. <b>Автопилот всегда включён</b> — укажи день недели события, время начала, срок «за N дн.» и группу команды. "
+    "В этот срок бот сам соберёт, спросит и опубликует основное служение и уборку.\n"
+    "3. Бот ставит <b>тех, кто дольше не участвовал</b> в основных ролях. Если ответственных не хватает — "
+    "повышает свободного стажёра этой роли.\n"
     "4. Под постом есть кнопка <b>«🙋 Могу участвовать»</b> — откликнуться можно прямо в чате, "
     "даже если личка у бота закрыта.\n"
     "5. Любое изменение сразу обновляет <b>тот же самый пост</b> везде, где он опубликован, и лист <b>«📊 Лист»</b>."
@@ -190,7 +188,6 @@ def learned_text(team_id: int) -> str:
 
 
 @router.message(Command("help"))
-@router.message(Command("help"))
 async def cmd_help(message: Message):
     uid = message.from_user.id
     if not has_console_access(uid):
@@ -259,24 +256,15 @@ def clear_pending_for_user(user_id: int):
 
 def _complete_group_link(kind: str, team_id: int, chat_id: int, chat_title: Optional[str]) -> str:
     team = db.get_team(team_id)
-    if not team:
+    if not team or kind not in ("link", "pub"):
         return ""
-    if kind == "link":
-        db.set_team_group(team_id, chat_id, chat_title)
-        if not db.get_setting(team_id, "publish_chat"):
-            db.set_setting(team_id, "publish_chat", chat_id)
-            db.set_setting(team_id, "publish_chat_title", chat_title or "")
-            db.set_setting(team_id, "publish_thread_id", "")
-            db.set_setting(team_id, "publish_thread_title", "")
-        return (
-            f"Готово: группа «{esc(chat_title or chat_id)}» привязана к команде "
-            f"«{esc(team['name'])}». Бот будет собирать людей из неё."
-        )
-    db.set_setting(team_id, "publish_chat", chat_id)
-    db.set_setting(team_id, "publish_chat_title", chat_title or str(chat_id))
+    db.set_team_group(team_id, chat_id, chat_title or str(chat_id))
     db.set_setting(team_id, "publish_thread_id", "")
     db.set_setting(team_id, "publish_thread_title", "")
-    return f"Готово: расписание «{esc(team['name'])}» буду публиковать сюда."
+    return (
+        f"Готово: группа «{esc(chat_title or chat_id)}» привязана к команде «{esc(team['name'])}». "
+        "Люди и публикация расписаний теперь в ней."
+    )
 
 
 async def _finish_group_pending(
@@ -289,7 +277,7 @@ async def _finish_group_pending(
         except Exception:
             pass
         return
-    if kind == "pub" and is_forum:
+    if is_forum:
         PENDING_GROUP_LINK.pop(actor_id, None)
         PENDING_TOPIC_PICK[actor_id] = (team_id, chat_id, chat_title)
         note_pending("topic_pick", actor_id)
@@ -386,24 +374,24 @@ async def on_group_join(message: Message):
 
 @group_router.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: Message):
-    if message.from_user:
+    if message.from_user and not getattr(message.from_user, "is_bot", False):
         uid = message.from_user.id
         pending = PENDING_TOPIC_PICK.get(uid)
         if pending and _pending_alive("topic_pick", uid) and pending[1] == message.chat.id:
             team_id, chat_id, chat_title = pending
+            clear_pending_for_user(uid)
             if can_manage(team_id, uid):
-                PENDING_TOPIC_PICK.pop(uid, None)
-                PENDING_TOPIC_NAME[uid] = (team_id, chat_id, chat_title, message.message_thread_id)
-                note_pending("topic_name", uid)
+                _complete_group_link("link", team_id, chat_id, chat_title)
+                db.set_setting(team_id, "publish_thread_id", message.message_thread_id or "")
+                team = db.get_team(team_id)
                 try:
                     await bot.send_message(
                         uid,
-                        "Эту тему запомнил. Пришли короткое название для настроек (например «Трансляция»).",
+                        f"Готово: расписания «{esc(team['name'])}» буду публиковать в выбранной теме "
+                        f"группы «{esc(chat_title or chat_id)}»." if team else "Готово.",
                     )
                 except Exception as e:
-                    log.warning("не отправил запрос названия темы %s: %s", uid, e)
-            else:
-                clear_pending_for_user(uid)
+                    log.warning("не отправил подтверждение выбора темы %s: %s", uid, e)
 
     team = db.team_by_group(message.chat.id)
     if not team or not message.from_user or message.from_user.is_bot:
@@ -458,8 +446,7 @@ async def fallback(message: Message):
         team = db.get_team(team_id)
         if team and can_manage(team_id, uid):
             label = (message.text or "").strip()[:64] or f"Тема {thread_id or 'общая'}"
-            db.set_setting(team_id, "publish_chat", chat_id)
-            db.set_setting(team_id, "publish_chat_title", chat_title or str(chat_id))
+            db.set_team_group(team_id, chat_id, chat_title or str(chat_id))
             db.set_setting(team_id, "publish_thread_id", thread_id or "")
             db.set_setting(team_id, "publish_thread_title", label)
             await message.answer(

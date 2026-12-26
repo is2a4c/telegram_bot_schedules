@@ -95,10 +95,8 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
 
         combine = FakeCallback(42, f'tm:{self.team}:role_combine:video')
         await teams_handler.cb_team(combine, FakeState())
-        self.assertTrue(db.role_by_key(self.team, 'video').combine)
-        self.assertIn('совмещаемая', combine.answers[-1][0])
-        await teams_handler.cb_team(FakeCallback(42, f'tm:{self.team}:role_combine:video'), FakeState())
         self.assertFalse(db.role_by_key(self.team, 'video').combine)
+        self.assertTrue(combine.answers)
 
         confirm = FakeCallback(42, f'tm:{self.team}:role_del:video')
         await teams_handler.cb_team(confirm, FakeState())
@@ -138,7 +136,7 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.service_start_times(self.team), {})
 
     async def test_group_link_and_team_delete(self):
-        with patch.object(teams_handler, 'ensure_bot_username', new=AsyncMock(return_value='my_bot')):
+        with patch('handlers.autopilot.ensure_bot_username', new=AsyncMock(return_value='my_bot')):
             cb = FakeCallback(900, f'tm:{self.team}:group')
             await teams_handler.cb_team(cb, FakeState())
             self.assertEqual(common_handler.PENDING_GROUP_LINK[900], ('link', self.team))
@@ -178,13 +176,22 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(common_handler.PENDING_TOPIC_PICK[900][1], -1005)
 
         topic_msg = FakeMessage(900, chat_type='supergroup', chat_id=-1005, message_thread_id=77)
+        topic_msg.from_user.is_bot = False
         await common_handler.on_group_message(topic_msg)
-        self.assertIn(900, common_handler.PENDING_TOPIC_NAME)
-
-        name_msg = FakeMessage(900, text='Трансляция')
-        await common_handler.fallback(name_msg)
+        self.assertNotIn(900, common_handler.PENDING_TOPIC_PICK)
+        self.assertNotIn(900, common_handler.PENDING_TOPIC_NAME)
         self.assertEqual(db.get_setting(self.team, 'publish_thread_id'), '77')
-        self.assertEqual(db.get_setting(self.team, 'publish_thread_title'), 'Трансляция')
+        self.assertEqual(db.get_team(self.team)['group_chat_id'], -1005)
+        self.assertEqual(db.get_setting(self.team, 'publish_chat'), '-1005')
+
+        relink = FakeMessage(900, chat_type='supergroup', chat_id=-1006)
+        relink.chat.title = 'Новая группа'
+        await common_handler.handle_group_start(
+            relink, CommandObject(command='start', args=f'link_{self.team}')
+        )
+        self.assertEqual(db.get_team(self.team)['group_chat_id'], -1006)
+        self.assertEqual(db.get_setting(self.team, 'publish_chat'), '-1006')
+        self.assertEqual(db.get_setting(self.team, 'publish_thread_id'), '')
 
     async def test_start_menu_help_and_error_handler(self):
         linked = db.add_person_by_tg_id(self.team, 700)

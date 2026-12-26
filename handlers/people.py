@@ -11,12 +11,11 @@ import db
 import keyboards as kb
 import scheduler
 from access import (
-    can_manage, can_manage_role, can_view, esc, require_team, role_scope, safe_edit,
+    can_manage, can_manage_role, can_view, esc, is_superadmin, require_team, role_scope, safe_edit,
 )
 from assignments import sync_published_schedule
-from notifications import today_iso
+from notifications import local_now, today_iso
 from app import bot
-from notifications import local_now
 
 log = logging.getLogger("media_bot")
 router = Router()
@@ -54,8 +53,7 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
     if not db.all_people(team_id):
         await safe_edit(
             cb,
-            "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🔗 Группа» в настройках), "
-            "или добавь человека кнопкой ниже.",
+            "Список пуст. Люди подтягиваются из привязанной группы команды или добавляются кнопкой ниже.",
             InlineKeyboardMarkup(inline_keyboard=[
                 [kb.btn("➕ Добавить человека", "add")],
                 [kb.back(f"tm:{team_id}")],
@@ -68,44 +66,44 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
 
 
 def roster_kb(team_id: int, user_id: int) -> InlineKeyboardMarkup:
-    return kb.roster(team_id, full=can_manage(team_id, user_id))
+    return kb.roster(
+        team_id, full=can_manage(team_id, user_id), is_superadmin=is_superadmin(user_id)
+    )
 
 
 def person_kb(person_id: int, team_id: int, user_id: int) -> InlineKeyboardMarkup:
-    """Карточка человека: куратору роли — только переключатели его ролей."""
-    return kb.person(person_id, team_id, role_scope(team_id, user_id))
+    return kb.person(
+        person_id, team_id, role_scope(team_id, user_id),
+        can_manage_team=can_manage(team_id, user_id), is_superadmin=is_superadmin(user_id),
+    )
 
 
 def person_text(person_id: int) -> str:
     p = db.get_person(person_id)
-    status = "" if p["active"] else "\n🚫 Временно не ставим в расписание."
+    status = "\n🚫 Выключен из расписания." if not p["active"] else ""
     gap = db.service_gaps(p["team_id"], local_now().date().isoformat()).get(person_id, 0)
-    rest = (
-        f"⏳ Не участвовал: <b>{gap}</b> {scheduler.services_word(gap)} подряд"
-        if gap else "⏳ В очереди после тех, кто не участвовал дольше."
-    )
+    rest = f"⏳ Не участвовал: <b>{gap}</b> {scheduler.services_word(gap)} подряд\n" if gap else ""
     return (
-        f"<b>{esc(kb.label(p))}</b>\n<code>{p['tg_id'] or 'нет tg id'}</code>{status}\n\n"
-        f"{rest}\n\n"
-        "Жми на роль, чтобы переключить: <b>—</b> → <b>ответственный</b> → "
-        "<b>стажёр</b> → <b>—</b>.\n"
-        "<i>Стажёр учится у ответственного и повышается, когда не хватает ответственных. "
-        "Одновременно человек может обучаться только в одной роли.</i>"
+        f"<b>{esc(kb.label(p))}</b>\n<code>{p['tg_id'] or 'нет tg id'}</code>{status}\n"
+        f"{rest}Роль: — → ответственный → стажёр → —."
     )
 
 
 @router.callback_query(F.data.startswith("pp:"))
 async def cb_person(cb: CallbackQuery, state: FSMContext):
-    pid = int(cb.data.split(":")[1])
+    try:
+        pid = int(cb.data.split(":")[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     p = db.get_person(pid)
     if not p or not can_view(p["team_id"], cb.from_user.id):
         await cb.answer("Нет доступа", show_alert=True)
         return
-    # цель отмены RenamePerson — сбросить, иначе зависшее ожидание текста
-    # перехватит следующее не связанное с формой сообщение
-    await state.set_state(None)
-    await safe_edit(cb, person_text(pid), person_kb(pid, p["team_id"], cb.from_user.id))
+    await state.clear()
+    await state.update_data(team_id=p["team_id"])
     await cb.answer()
+    await safe_edit(cb, person_text(pid), person_kb(pid, p["team_id"], cb.from_user.id))
 
 
 @router.callback_query(F.data.startswith("sk:"))
@@ -130,9 +128,12 @@ async def cb_skill(cb: CallbackQuery):
     except ValueError as e:
         await cb.answer(str(e), show_alert=True)
         return
-    await cb.message.edit_reply_markup(reply_markup=person_kb(pid, p["team_id"], cb.from_user.id))
     role = db.role_by_key(p["team_id"], role_key)
     await cb.answer(f"{role.title if role else role_key}: {note}")
+    try:
+        await cb.message.edit_reply_markup(reply_markup=person_kb(pid, p["team_id"], cb.from_user.id))
+    except Exception as e:
+        log.warning("не смог обновить клавиатуру навыков %s: %s", pid, e)
 
 
 @router.callback_query(F.data.startswith("tg:"))
@@ -143,31 +144,90 @@ async def cb_toggle_active(cb: CallbackQuery):
         await cb.answer("Нет доступа", show_alert=True)
         return
     db.set_active(pid, not person["active"])
-    await cb.message.edit_text(person_text(pid), reply_markup=kb.person(pid, person["team_id"]))
     await cb.answer("Вернул в расписание" if not person["active"] else "Убрал из расписания")
+    await safe_edit(cb, person_text(pid), person_kb(pid, person["team_id"], cb.from_user.id))
+
+
+@router.callback_query(F.data.startswith("pc:"))
+async def cb_person_curator(cb: CallbackQuery, state: FSMContext):
+    parts = cb.data.split(":")
+    try:
+        action = parts[1]
+        team_id, person_id = int(parts[2]), int(parts[3])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
+    person = db.get_person(person_id)
+    if not person or person["team_id"] != team_id or not db.get_team(team_id):
+        await cb.answer("Человек не найден", show_alert=True)
+        return
+    tg_id = person["tg_id"]
+    if action == "t":
+        if not is_superadmin(cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
+            return
+        if not tg_id:
+            await cb.answer("У человека пока нет Telegram id", show_alert=True)
+            return
+        team = db.get_team(team_id)
+        removing = team["curator_tg_id"] == tg_id
+        db.set_team_curator(team_id, None if removing else tg_id)
+        await state.update_data(team_id=team_id)
+        await cb.answer("Куратор команды снят" if removing else "Куратор команды назначен")
+        await safe_edit(cb, person_text(person_id), person_kb(person_id, team_id, cb.from_user.id))
+        return
+
+    if not can_manage(team_id, cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return
+    if not tg_id:
+        await cb.answer("У человека пока нет Telegram id", show_alert=True)
+        return
+
+    if action == "r":
+        curated = db.curated_roles(team_id, tg_id)
+        await cb.answer()
+        await safe_edit(
+            cb,
+            f"<b>Кураторские роли · {esc(kb.label(person))}</b>\nВыбери роли под управлением человека.",
+            kb.person_role_curators(team_id, person_id, curated),
+        )
+        return
+
+    if action == "rt" and len(parts) > 4:
+        role_key = parts[4]
+        role = db.role_by_key(team_id, role_key)
+        if not role or role.combine:
+            await cb.answer("Роли уже нет", show_alert=True)
+            return
+        curated = db.curated_roles(team_id, tg_id)
+        if role_key in curated:
+            db.remove_role_curator(team_id, role_key, tg_id)
+            note = f"Снял кураторство: {role.title}"
+        else:
+            db.add_role_curator(team_id, role_key, tg_id)
+            note = f"Куратор роли: {role.title}"
+        await state.update_data(team_id=team_id)
+        await cb.answer(note)
+        await safe_edit(
+            cb,
+            f"<b>Кураторские роли · {esc(kb.label(person))}</b>\nВыбери роли под управлением человека.",
+            kb.person_role_curators(team_id, person_id, db.curated_roles(team_id, tg_id)),
+        )
+        return
+
+    await cb.answer("Некорректная кнопка", show_alert=True)
 
 
 @router.callback_query(F.data == "sync")
 async def cb_sync(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state)
-    if team_id is None:
-        return
-    await cb.answer("Спрашиваю Telegram…")
-    updated = 0
-    for p in db.all_people(team_id):
-        if not p["tg_id"]:
-            continue
-        try:
-            chat = await bot.get_chat(p["tg_id"])
-        except Exception:
-            continue
-        db.update_identity(p["id"], chat.first_name or chat.title, chat.username)
-        updated += 1
-    await cb.message.edit_text(
-        f"{ROSTER_TEXT}\n\nОбновил: {updated} чел. Остальные подтянутся, "
-        "когда нажмут «Старт».",
-        reply_markup=kb.roster(team_id),
-    )
+    data = await state.get_data()
+    team_id = data.get("team_id")
+    if team_id is not None and can_view(team_id, cb.from_user.id):
+        await cb.answer("Имена обновляются автоматически при активности людей")
+        await safe_edit(cb, ROSTER_TEXT, roster_kb(team_id, cb.from_user.id))
+    else:
+        await cb.answer("Имена обновляются автоматически при активности людей")
 
 
 class AddPerson(StatesGroup):
@@ -304,19 +364,22 @@ async def cb_delete_person(cb: CallbackQuery):
         return
     if len(parts) > 2 and parts[2] == "yes":
         db.delete_person(pid)
-        await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(p["team_id"]))
         await cb.answer(f"{p['name']} удалён")
-        for s in db.schedules_from(p["team_id"], today_iso()):
-            if s["status"] == "published":
-                await sync_published_schedule(s["id"])
+        await safe_edit(cb, ROSTER_TEXT, roster_kb(p["team_id"], cb.from_user.id))
+        try:
+            for s in db.schedules_from(p["team_id"], today_iso()):
+                if s["status"] == "published" and not scheduler.service_started(p["team_id"], s["date"]):
+                    await sync_published_schedule(s["id"])
+        except Exception as e:
+            log.warning("не смог синхронизировать посты после удаления человека %s: %s", pid, e)
         return
+    await cb.answer()
     await cb.message.edit_text(
         f"Удалить <b>{esc(p['name'])}</b> из команды?\n\n"
         "Он исчезнет из будущих расписаний вместе со своими назначениями.\n"
         "<i>Если это временно — лучше «🚫 Выключить», тогда история сохранится.</i>",
         reply_markup=kb.delete_confirm(pid),
     )
-    await cb.answer()
 
 
 class RenamePerson(StatesGroup):
@@ -355,7 +418,7 @@ async def on_rename_input(message: Message, state: FSMContext):
     await state.clear()
     await state.update_data(team_id=p["team_id"])
     await message.answer(
-        f"Теперь это <b>{esc(name)}</b>.", reply_markup=kb.person(pid, p["team_id"])
+        f"Теперь это <b>{esc(name)}</b>.", reply_markup=person_kb(pid, p["team_id"], message.from_user.id)
     )
 
 

@@ -2,7 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date as date_cls
+from datetime import date as date_cls, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +14,7 @@ import scheduler
 
 
 class SchedulerExtraTests(unittest.TestCase):
-    iso = '2026-12-06'
+    iso = (date_cls.today() + timedelta(days=7)).isoformat()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -43,28 +43,19 @@ class SchedulerExtraTests(unittest.TestCase):
         self.path_patch.stop()
         self.tmp.cleanup()
 
-    def test_combine_role_assigns_person_already_serving(self):
+    def test_independent_cleaning_prefers_person_already_serving(self):
         db.drop_skill(self.b, self.sound)
         db.drop_skill(self.c, self.sound)
-        db.drop_skill(self.d, self.clean)
-        db.set_skill(self.a, self.clean, 'responsible')
-
-        sid = scheduler.build_draft(self.team, self.iso)
-        rows = db.assignments_of(sid)
-        clean_row = next(r for r in rows if r['role'] == self.clean)
-        self.assertEqual(clean_row['status'], 'vacant')
-        self.assertIsNone(clean_row['person_id'])
-
-        db.toggle_role_combine(self.team, self.clean)
-        sid = scheduler.build_draft(self.team, self.iso)
-        rows = db.assignments_of(sid)
-        clean_row = next(r for r in rows if r['role'] == self.clean)
+        main_id = scheduler.build_draft(self.team, self.iso)
         sound_people = {
-            r['person_id'] for r in rows
-            if r['role'] == self.sound and r['person_id']
+            row['person_id'] for row in db.assignments_of(main_id)
+            if row['role'] == self.sound and row['person_id']
         }
-        self.assertIsNotNone(clean_row['person_id'])
-        self.assertIn(clean_row['person_id'], sound_people)
+        cleaning_id = scheduler.build_draft(self.team, self.iso, kind='cleaning')
+        clean_rows = db.assignments_of(cleaning_id)
+        self.assertEqual(len(clean_rows), 2)
+        self.assertIn(clean_rows[0]['person_id'], sound_people)
+        self.assertTrue(all(row['status'] == 'pending' for row in clean_rows))
 
     def test_parse_date_accepts_three_formats(self):
         self.assertEqual(scheduler.parse_date('2026-12-06'), '2026-12-06')
@@ -196,11 +187,11 @@ class SchedulerExtraTests(unittest.TestCase):
         db.put_assignment(sid, 'band', 0, None, 'vacant')
 
         text = scheduler.render(sid)
-        self.assertIn('РАСПИСАНИЕ НА 6 ДЕКАБРЯ', text)
+        self.assertIn('ОСНОВНОЕ СЛУЖЕНИЕ', text)
         self.assertIn('🎧 Звуки:', text)
         self.assertIn('Аня @anya', text)
-        self.assertIn('— нужен человек —', text)
-        self.assertIn('🎸 Группа • — нужен человек —', text)
+        self.assertIn('⚠️ Нужен ответственный', text)
+        self.assertIn('🎸 Группа • ⚠️ Нужен ответственный', text)
         self.assertNotIn('❌', text)
 
         draft = scheduler.render(sid, draft=True)

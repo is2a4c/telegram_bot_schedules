@@ -151,7 +151,7 @@ class ConfirmRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(order.index('cb.answer'), order.index('notify_team'))
         self.assertEqual(db.get_assignment(row['id'])['status'], 'confirmed')
 
-    async def test_network_error_on_dm_edit_still_shows_confirmation_and_syncs_post(self):
+    async def test_network_error_on_dm_edit_does_not_create_duplicate_and_syncs_post(self):
         row = self._row(self.sound, self.p1)
         net_err = TelegramNetworkError(method=SimpleNamespace(), message='timeout')
         cb = FakeCb(101, f'ans:{row["id"]}:yes', fail_edit=net_err)
@@ -160,7 +160,7 @@ class ConfirmRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.get_assignment(row['id'])['status'], 'confirmed')
         self.assertEqual(cb.answers[-1][0], 'Записал ✅')
         fallback = [t for c, t, _ in self.sent if c == 101 and 'Записал' in t]
-        self.assertTrue(fallback, self.sent)
+        self.assertEqual(fallback, [], 'таймаут правки не должен создавать дубль ответа')
 
     async def test_server_error_during_post_sync_does_not_undo_or_silence_confirm(self):
         row = self._row(self.sound, self.p1)
@@ -258,6 +258,7 @@ class ConfirmRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_text_plus_and_da_confirm_single_pending_assignment(self):
         row = self._row(self.sound, self.p1)
+        db.mark_asked(row['id'], '2027-01-01T10:00:00', 50)
         for word in ('+', 'да', 'смогу'):
             db.set_assignment_status(row['id'], 'pending')
             msg = SimpleNamespace(
@@ -353,17 +354,30 @@ class ConfirmRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(db.get_poll(poll_id)['status'], 'closed')
         self.assertEqual(self.assignment_row()['person_id'], self.p3)
-    async def test_cb_remind_reports_sum_of_escalations_and_reminders(self):
+    async def test_cb_remind_answers_once_before_network_and_edits_card(self):
         self._row(self.sound, self.p1)
-        cb = FakeCb(900, f'rm:{self.iso}:{self.team}')
+        cb = FakeCb(900, f'rm:{self.iso}:{self.team}', events=self.events)
         state = SimpleNamespace(
             get_data=AsyncMock(return_value={'team_id': self.team}),
             clear=AsyncMock(), update_data=AsyncMock(), set_state=AsyncMock(),
         )
-        with patch.object(schedules_handler, 'escalate_silent_assignments', new=AsyncMock(return_value=2)),                 patch.object(schedules_handler, 'run_reminders', new=AsyncMock(return_value=3)):
+        calls = []
+
+        async def escalate(**kwargs):
+            calls.append(('escalate', kwargs))
+            return 2
+
+        async def remind(sid):
+            calls.append(('remind', sid))
+            return 3
+
+        with patch.object(schedules_handler, 'escalate_silent_assignments', side_effect=escalate), \
+                patch.object(schedules_handler, 'run_reminders', side_effect=remind):
             await schedules_handler.cb_remind(cb, state)
-        combined = ' '.join(cb.message.sent_texts + [t for _, t, _ in self.sent])
-        self.assertIn('5', combined)
+        self.assertEqual([c[0] for c in calls], ['escalate', 'remind'])
+        self.assertEqual(len(cb.answers), 1)
+        self.assertEqual(cb.message.sent_texts, [])
+        self.assertTrue(cb.message.edits)
 
 
 if __name__ == '__main__':

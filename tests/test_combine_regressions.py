@@ -48,19 +48,20 @@ class LegacyKindMigrationTests(unittest.TestCase):
 
         db.init()
         db.init()
-        row = next(a for a in db.assignments_of(sid) if a['role'] == self.clean)
+        cleaning_sid = db.get_schedule(self.team, self.iso, 'cleaning')['id']
+        row = next(a for a in db.assignments_of(cleaning_sid) if a['role'] == 'cleaning')
         self.assertEqual(row['kind'], 'responsible')
         self.assertEqual(row['person_id'], self.pid)
         self.assertEqual(row['status'], 'confirmed')
-        self.assertIn('Пётр', scheduler.render(sid, draft=True))
-        self.assertTrue(all(p['kind'] == 'responsible' for p in db.polls_of_schedule(sid)))
+        self.assertIn('Пётр', scheduler.render(cleaning_sid, draft=True))
+        self.assertTrue(all(p['kind'] == 'responsible' for p in db.polls_of_schedule(cleaning_sid)))
 
-        markup = kb.slots_menu(self.team, self.iso)
+        markup = kb.slots_menu(self.team, self.iso, service_kind='cleaning')
         self.assertTrue(any('cs:' in (b.callback_data or '') for row_k in markup.inline_keyboard for b in row_k))
 
         row_id = row['id']
-        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
-        kept = next(a for a in db.assignments_of(sid) if a['role'] == self.clean and a['status'] == 'confirmed')
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True, kind='cleaning')
+        kept = next(a for a in db.assignments_of(cleaning_sid) if a['role'] == 'cleaning' and a['status'] == 'confirmed')
         self.assertEqual(kept['id'], row_id)
         self.assertEqual(kept['person_id'], self.pid)
 
@@ -75,26 +76,21 @@ class LegacyKindMigrationTests(unittest.TestCase):
         db.init()
         self.assertEqual(db.get_poll(poll_id)['assignment_id'], row_id)
 
-        db.toggle_role_combine(self.team, other)
         self.assertEqual(db.get_poll(poll_id)['assignment_id'], row_id)
 
-    def test_toggle_combine_converts_existing_trainee_rows(self):
+    def test_cleaning_does_not_change_main_trainee_rows(self):
         extra = db.add_role(self.team, '🎸', 'Гитара', 1, key='guitar')
         pid2 = db.add_person(self.team, 'Стас', 'stas', [(extra, 'trainee')])
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, extra, 0, pid2, 'confirmed', kind='trainee')
-        aid_before = next(a for a in db.assignments_of(sid) if a['role'] == extra)['id']
+        aid_before = db.assignments_of(sid)[0]['id']
 
-        self.assertTrue(db.toggle_role_combine(self.team, extra))
-        row = next(a for a in db.assignments_of(sid) if a['role'] == extra)
-        self.assertEqual(row['kind'], 'responsible')
-        self.assertEqual(row['id'], aid_before)
+        cleaning_sid = scheduler.build_draft(self.team, self.iso, kind='cleaning')
+        row = db.get_assignment(aid_before)
+        self.assertEqual(row['kind'], 'trainee')
         self.assertEqual(row['person_id'], pid2)
-
-        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
-        kept = next(a for a in db.assignments_of(sid) if a['role'] == extra and a['status'] == 'confirmed')
-        self.assertEqual(kept['id'], aid_before)
-        self.assertIn('Стас', scheduler.render(sid, draft=True))
+        self.assertNotEqual(cleaning_sid, sid)
+        self.assertTrue(all(a['kind'] == 'responsible' for a in db.assignments_of(cleaning_sid)))
 
 
 class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
@@ -105,10 +101,9 @@ class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
         db.init()
         self.team = db.create_team('Команда')
         self.sound = db.add_role(self.team, '🎧', 'Звук', 1, key='sound')
-        self.clean = db.add_role(self.team, '🧹', 'Уборка', 1, key='clean')
-        db.toggle_role_combine(self.team, self.clean)
+        self.clean = 'cleaning'
         self.iso = (local_now().date() + timedelta(days=5)).isoformat()
-        self.sid = db.create_schedule(self.team, self.iso)
+        self.sid = db.create_schedule(self.team, self.iso, 'cleaning')
         self.a = db.add_person(self.team, 'Аня', 'anya', [(self.sound, 'responsible')])
         self.b = db.add_person(self.team, 'Боря', 'borya', [])
         self.c = db.add_person(self.team, 'Витя', 'vitya', [])
@@ -145,14 +140,14 @@ class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
             cb = FakeCallback(701, f'cans:a:{row_a}')
             cb.message = FakeMessage(701, message_id=55)
             await assignments.on_cant_pick(cb)
-            repl.assert_not_awaited()
+            repl.assert_awaited()
 
         db.put_assignment(self.sid, self.clean, 1, self.b, 'confirmed')
         row_b = next(a['id'] for a in db.assignments_of(self.sid) if a['role'] == self.clean and a['person_id'] == self.b)
         msg = FakeMessage(702, text='Не смогу')
         with patch.object(assignments, 'ask_next_replacement', new=AsyncMock()) as repl:
             await assignments._handle_cant_serve(msg)
-            repl.assert_not_awaited()
+            repl.assert_awaited()
         self.assertEqual(db.get_assignment(row_b)['status'], 'vacant')
 
         db.put_assignment(self.sid, self.clean, 2, self.a, 'pending')
@@ -162,31 +157,26 @@ class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
             cb = FakeCallback(701, f"bq:{poll['id']}:no")
             cb.message = FakeMessage(701, message_id=77)
             await assignments.on_poll_answer(cb)
-            repl.assert_not_awaited()
+            repl.assert_awaited()
 
     async def test_pub_join_adds_extra_combine_slot_and_never_duplicates_role(self):
-        # Основная роль и стартовый слот совмещаемой уже заняты
-        db.put_assignment(self.sid, self.sound, 0, self.a, 'confirmed')
         db.put_assignment(self.sid, self.clean, 0, self.a, 'confirmed')
-
         reply = await assignments.handle_schedule_callback('join', self.sid, platform='tg', tg_id=703, username='vitya')
         self.assertIn('✅', reply)
-        c_rows = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.c and r['role'] == self.clean]
+        c_rows = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.c]
         self.assertEqual(len(c_rows), 1)
         self.assertEqual(c_rows[0]['status'], 'confirmed')
-        self.assertGreaterEqual(c_rows[0]['slot'], 1)
+        self.assertEqual(c_rows[0]['slot'], 1)
 
         reply2 = await assignments.handle_schedule_callback('join', self.sid, platform='tg', tg_id=703, username='vitya')
         self.assertIn('уже записан', reply2)
-        c_rows2 = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.c and r['role'] == self.clean]
-        self.assertEqual(len(c_rows2), 1, 'повторный отклик не создаёт вторую строку в той же совмещаемой роли')
+        self.assertEqual(len(db.assignments_of(self.sid)), 2, 'повторный отклик не создаёт третий слот')
 
-        # Старый отклик pub:clean при открытом pending-строке подтверждает её, а не создаёт новую в соседнем слоте
-        db.put_assignment(self.sid, self.clean, 5, self.b, 'pending', kind='responsible')
-        pending_id = next(a for a in db.assignments_of(self.sid) if a['role'] == self.clean and a['person_id'] == self.b)['id']
+        db.place_person(self.sid, self.clean, 1, self.b, 'pending', kind='responsible')
+        pending_id = next(a['id'] for a in db.assignments_of(self.sid) if a['person_id'] == self.b)
         r3 = await assignments.handle_schedule_callback('clean', self.sid, platform='max', username='borya', full_name='Боря')
         self.assertIn('✅', r3)
-        b_rows = [r for r in db.assignments_of(self.sid) if r['role'] == self.clean and r['person_id'] == self.b]
+        b_rows = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.b]
         self.assertEqual(len(b_rows), 1)
         self.assertEqual(b_rows[0]['id'], pending_id)
         self.assertEqual(b_rows[0]['status'], 'confirmed')
