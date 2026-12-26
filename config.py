@@ -1,75 +1,120 @@
 """Конфигурация бота: токен, админы, список служений."""
+import logging
+import math
 import os
+import re
 from dataclasses import dataclass
+from typing import Optional, Union
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+log = logging.getLogger("config")
 
-# tg_id админов (через запятую в переменной окружения ADMINS). Хвост после «#»
-# отбрасываем: systemd EnvironmentFile не срезает комментарии в конце строки.
+
+def _env_str(name: str, default: str = "") -> str:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    if not (len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"')):
+        value = re.sub(r"\s+#.*$", "", value).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value
+
+
+def _env_num(
+    name: str,
+    default: Union[int, float],
+    cast: type = int,
+    min_val: Optional[Union[int, float]] = None,
+    max_val: Optional[Union[int, float]] = None,
+) -> Union[int, float]:
+    raw = _env_str(name)
+    value = default
+    if raw:
+        try:
+            parsed = cast(raw)
+            if isinstance(parsed, float) and not math.isfinite(parsed):
+                parsed = None
+            if parsed is not None:
+                value = parsed
+        except (TypeError, ValueError):
+            pass
+    if min_val is not None and value < min_val:
+        value = min_val
+    if max_val is not None and value > max_val:
+        value = max_val
+    return value
+
+
+BOT_TOKEN = _env_str("BOT_TOKEN")
+
+# systemd EnvironmentFile не срезает inline-комментарии, _env_str делает это явно.
 ADMINS = {
     int(x)
-    for x in os.getenv("ADMINS", "").split("#", 1)[0].replace(" ", "").split(",")
+    for x in _env_str("ADMINS").replace(" ", "").split(",")
     if x.lstrip("-").isdigit()
 }
 
 # Чат/канал, куда публикуется готовое расписание (опционально)
-PUBLISH_CHAT_ID = os.getenv("PUBLISH_CHAT_ID", "")
+PUBLISH_CHAT_ID = _env_str("PUBLISH_CHAT_ID")
 
 # MAX-бот: публикация постов с трансляциями. platform-api2.max.ru требует
 # сертификат Минцифры; старый platform-api.max.ru работает с обычным TLS.
-MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "")
-MAX_CHANNEL_ID = os.getenv("MAX_CHANNEL_ID", "")
-MAX_API_URL = os.getenv("MAX_API_URL", "https://platform-api.max.ru")
-MAX_CA_FILE = os.getenv("MAX_CA_FILE", "")
+MAX_BOT_TOKEN = _env_str("MAX_BOT_TOKEN")
+MAX_CHANNEL_ID = _env_str("MAX_CHANNEL_ID")
+MAX_API_URL = _env_str("MAX_API_URL", "https://platform-api.max.ru") or "https://platform-api.max.ru"
+MAX_CA_FILE = _env_str("MAX_CA_FILE")
 
-# Вебхук MAX: если задан публичный HTTPS-URL (порт 443, без порта в URL),
-# бот подписывается на обновления и принимает их локальным HTTP-сервером.
-# Пусто — работает long polling.
-MAX_WEBHOOK_URL = os.getenv("MAX_WEBHOOK_URL", "").strip()
-MAX_WEBHOOK_HOST = (os.getenv("MAX_WEBHOOK_HOST", "") or "127.0.0.1").strip()
-MAX_WEBHOOK_PORT = int(os.getenv("MAX_WEBHOOK_PORT", "") or "8081")
-MAX_WEBHOOK_SECRET = os.getenv("MAX_WEBHOOK_SECRET", "").strip()
+# Вебхук MAX без секрета принимал бы чужие POST-запросы, поэтому URL без
+# MAX_WEBHOOK_SECRET отключаем и остаёмся на long polling.
+MAX_WEBHOOK_SECRET = _env_str("MAX_WEBHOOK_SECRET")
+MAX_WEBHOOK_URL = _env_str("MAX_WEBHOOK_URL")
+if MAX_WEBHOOK_URL and not MAX_WEBHOOK_SECRET:
+    log.warning("MAX_WEBHOOK_SECRET не задан — MAX_WEBHOOK_URL отключён, используется long polling")
+    MAX_WEBHOOK_URL = ""
+MAX_WEBHOOK_HOST = _env_str("MAX_WEBHOOK_HOST", "127.0.0.1") or "127.0.0.1"
+MAX_WEBHOOK_PORT = _env_num("MAX_WEBHOOK_PORT", 8081, int, 1, 65535)
 # Путь должен совпадать с тем, что отдаёт reverse proxy в публичном URL.
-MAX_WEBHOOK_PATH = (os.getenv("MAX_WEBHOOK_PATH", "") or "/max/webhook").strip()
+MAX_WEBHOOK_PATH = _env_str("MAX_WEBHOOK_PATH", "/max/webhook") or "/max/webhook"
 if not MAX_WEBHOOK_PATH.startswith("/"):
     MAX_WEBHOOK_PATH = "/" + MAX_WEBHOOK_PATH
 MAX_WEBHOOK_PATH = MAX_WEBHOOK_PATH.rstrip("/") or "/max/webhook"
 
 # Telegram-канал для тех же постов (необязательно: можно задать через /postchannel)
-TG_POST_CHAT_ID = os.getenv("TG_POST_CHAT_ID", "")
+TG_POST_CHAT_ID = _env_str("TG_POST_CHAT_ID")
 
-DB_PATH = os.getenv("DB_PATH", "media_bot.db")
-HEARTBEAT_FILE = os.getenv("HEARTBEAT_FILE", "/opt/media_bot/heartbeat")
+DB_PATH = _env_str("DB_PATH", "media_bot.db") or "media_bot.db"
+HEARTBEAT_FILE = _env_str("HEARTBEAT_FILE", "/opt/media_bot/heartbeat") or "/opt/media_bot/heartbeat"
 
 # Опциональный прокси для запросов к Telegram API (http://, https:// или socks5://
 # host:port) — на случай, если сеть до api.telegram.org у хостинга нестабильна.
-PROXY_URL = os.getenv("PROXY_URL", "")
+PROXY_URL = _env_str("PROXY_URL")
 
-# Через сколько часов молчания напомнить о вопросе
-REMIND_AFTER_HOURS = max(24, float(os.getenv("REMIND_AFTER_HOURS", "24")))
+# Через сколько часов молчания напомнить о вопросе (минимум 0.5 ч)
+REMIND_AFTER_HOURS = _env_num("REMIND_AFTER_HOURS", 24.0, float, 0.5)
 
 # Сколько напоминаний отправлять максимум (потом зовём админа)
-REMIND_MAX = int(os.getenv("REMIND_MAX", "1"))
+REMIND_MAX = _env_num("REMIND_MAX", 1, int, 0)
 
 # Окно автоматических сообщений, независимо от часового пояса сервера.
-NOTIFICATION_TIMEZONE = os.getenv("NOTIFICATION_TIMEZONE", "Europe/Moscow")
-NOTIFICATION_START_HOUR = int(os.getenv("NOTIFICATION_START_HOUR", "9"))
-NOTIFICATION_END_HOUR = int(os.getenv("NOTIFICATION_END_HOUR", "21"))
+NOTIFICATION_TIMEZONE = _env_str("NOTIFICATION_TIMEZONE", "Europe/Moscow") or "Europe/Moscow"
+NOTIFICATION_START_HOUR = _env_num("NOTIFICATION_START_HOUR", 9, int, 0, 23)
+NOTIFICATION_END_HOUR = _env_num("NOTIFICATION_END_HOUR", 21, int, 0, 24)
 
 # Как часто бот проверяет, кому пора напомнить (минуты)
-REMIND_CHECK_MINUTES = float(os.getenv("REMIND_CHECK_MINUTES", "30"))
-ASSIGNMENT_SILENCE_HOURS = float(os.getenv("ASSIGNMENT_SILENCE_HOURS", "3"))
+REMIND_CHECK_MINUTES = _env_num("REMIND_CHECK_MINUTES", 30.0, float, 0.5)
+ASSIGNMENT_SILENCE_HOURS = _env_num("ASSIGNMENT_SILENCE_HOURS", 3.0, float, 0.05)
 
 # Сколько секунд держать соединение long polling. Короче — меньше шансов,
 # что провайдер оборвёт его на середине.
-POLLING_TIMEOUT = int(os.getenv("POLLING_TIMEOUT", "15"))
+POLLING_TIMEOUT = _env_num("POLLING_TIMEOUT", 15, int, 1, 50)
 
 # Таймаут обычного запроса к Telegram
-REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "25"))
+REQUEST_TIMEOUT = _env_num("REQUEST_TIMEOUT", 25, int, 5)
 
 # --- обучение на правках оператора ---
 # Через сколько дней вес сигнала падает вдвое
-LEARN_HALF_LIFE_DAYS = float(os.getenv("LEARN_HALF_LIFE_DAYS", "60"))
+LEARN_HALF_LIFE_DAYS = _env_num("LEARN_HALF_LIFE_DAYS", 60.0, float, 1.0)
 
 # Вклад каждого вида сигнала в предпочтение (в «условных служениях»)
 LEARN_WEIGHTS = {
@@ -81,7 +126,7 @@ LEARN_WEIGHTS = {
 
 # Насколько сильно предпочтения могут перевесить равномерность нагрузки.
 # 0 — учёбы нет, 1 — одно выученное предпочтение весит как одно служение.
-LEARN_INFLUENCE = float(os.getenv("LEARN_INFLUENCE", "0.7"))
+LEARN_INFLUENCE = _env_num("LEARN_INFLUENCE", 0.7, float)
 
 
 @dataclass(frozen=True)
