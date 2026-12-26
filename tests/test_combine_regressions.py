@@ -64,6 +64,20 @@ class LegacyKindMigrationTests(unittest.TestCase):
         self.assertEqual(kept['id'], row_id)
         self.assertEqual(kept['person_id'], self.pid)
 
+    def test_db_init_and_toggle_do_not_reset_existing_poll_assignment_id(self):
+        other = db.add_role(self.team, '📹', 'Камера', 1, key='camera')
+        sid = db.create_schedule(self.team, self.iso)
+        db.put_assignment(sid, other, 0, self.pid, 'pending')
+        row_id = next(a['id'] for a in db.assignments_of(sid) if a['role'] == other)
+        candidate = db.add_person(self.team, 'Кандидат', 'cand', [(other, 'responsible')])
+        poll_id = db.create_poll(sid, other, candidate, kind='responsible', assignment_id=row_id)
+
+        db.init()
+        self.assertEqual(db.get_poll(poll_id)['assignment_id'], row_id)
+
+        db.toggle_role_combine(self.team, other)
+        self.assertEqual(db.get_poll(poll_id)['assignment_id'], row_id)
+
     def test_toggle_combine_converts_existing_trainee_rows(self):
         extra = db.add_role(self.team, '🎸', 'Гитара', 1, key='guitar')
         pid2 = db.add_person(self.team, 'Стас', 'stas', [(extra, 'trainee')])

@@ -430,20 +430,23 @@ def _convert_kind_rows(c, team_id: Optional[int], role_key: Optional[str], from_
             WHERE {' AND '.join(cond_p)}""",
         tuple(params_p),
     ).fetchall()
+    converted_ids = []
     for pr in poll_rows:
-        c.execute("UPDATE OR IGNORE polls SET kind = ? WHERE id = ?", (to_kind, pr["id"]))
+        cur = c.execute("UPDATE OR IGNORE polls SET kind = ? WHERE id = ?", (to_kind, pr["id"]))
         c.execute("DELETE FROM polls WHERE id = ? AND kind = ?", (pr["id"], from_kind))
-    c.execute(
-        """UPDATE polls SET assignment_id = (
-               SELECT a.id FROM assignments a
-               WHERE a.schedule_id = polls.schedule_id AND a.role = polls.role
-                 AND a.kind = ? AND a.person_id = polls.person_id
-               ORDER BY a.slot LIMIT 1
-           ) WHERE id IN (SELECT p2.id FROM polls p2 JOIN schedules s2 ON s2.id = p2.schedule_id
-                          WHERE p2.kind = ?""" + (" AND s2.team_id = ?" if team_id is not None else "")
-        + (" AND p2.role = ?" if role_key is not None else "") + ")",
-        tuple([to_kind, to_kind] + ([team_id] if team_id is not None else []) + ([role_key] if role_key is not None else [])),
-    )
+        if cur.rowcount:
+            converted_ids.append(pr["id"])
+    for poll_id in converted_ids:
+        c.execute(
+            """UPDATE polls SET assignment_id = COALESCE((
+                   SELECT a.id FROM assignments a
+                   WHERE a.schedule_id = polls.schedule_id AND a.role = polls.role
+                     AND a.kind = ? AND a.person_id = polls.person_id
+                   ORDER BY a.slot LIMIT 1
+               ), assignment_id)
+               WHERE id = ?""",
+            (to_kind, poll_id),
+        )
 
 
 def _normalize_legacy_kinds():
