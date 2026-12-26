@@ -1991,43 +1991,80 @@ def prune_trainees(schedule_id: int, keep_confirmed: bool):
         _delete_assignments_by_ids(c, [r["id"] for r in rows])
 
 
+def sync_draft_assignments(schedule_id: int, desired: list[dict]) -> list[dict]:
+    """Одна транзакция пересборки слотов без смены id у сохраняемых назначений.
+
+    desired: словари с ключами role, slot, person_id, status, kind, reserved, source.
+    Строки, чьих ключей (role, kind, slot) нет в desired, удаляются (кроме брони).
+    Возвращает вытесненные из слотов старые записи (с tg_id/message_id для снятия кнопок).
+    """
+    removed_people: list[dict] = []
+    with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        existing = {
+            (r["role"], r["kind"], r["slot"]): r
+            for r in c.execute(
+                "SELECT a.*, s.date, s.team_id, p.name, p.username, p.tg_id "
+                "FROM assignments a JOIN schedules s ON s.id = a.schedule_id "
+                "LEFT JOIN people p ON p.id = a.person_id WHERE a.schedule_id = ?",
+                (schedule_id,),
+            )
+        }
+        wanted = {(d["role"], d["kind"], d["slot"]) for d in desired}
+        deleted_rows = [
+            r for key, r in existing.items()
+            if key not in wanted and not r["reserved"]
+        ]
+        _delete_assignments_by_ids(c, [r["id"] for r in deleted_rows])
+        removed_people.extend(dict(r) for r in deleted_rows if r["person_id"])
+        for d in desired:
+            key = (d["role"], d["kind"], d["slot"])
+            old = existing.get(key)
+            if old and old["person_id"] and old["person_id"] != d.get("person_id"):
+                removed_people.append(dict(old))
+            status = d["status"]
+            if old and old["person_id"] == d.get("person_id") and old["status"] == "confirmed":
+                status = "confirmed"
+            c.execute(
+                """INSERT INTO assignments (
+                       schedule_id, role, slot, person_id, status, reserved, kind, source
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(schedule_id, role, kind, slot) DO UPDATE SET
+                       person_id = excluded.person_id,
+                       status = excluded.status,
+                       reserved = excluded.reserved,
+                       source = excluded.source,
+                       asked_at = CASE WHEN person_id = excluded.person_id THEN asked_at ELSE NULL END,
+                       reminded_at = CASE WHEN person_id = excluded.person_id
+                           THEN reminded_at ELSE NULL END,
+                       remind_count = CASE WHEN person_id = excluded.person_id
+                           THEN remind_count ELSE 0 END,
+                       message_id = CASE WHEN person_id = excluded.person_id
+                           THEN message_id ELSE NULL END,
+                       escalated_at = CASE WHEN person_id = excluded.person_id
+                           THEN escalated_at ELSE NULL END""",
+                (schedule_id, d["role"], d["slot"], d.get("person_id"), status,
+                 int(d.get("reserved", False)), d["kind"], d.get("source", "auto")),
+            )
+    return removed_people
+
+
 def place_person(
     schedule_id: int, role: str, slot: int, person_id: Optional[int], status: str,
     kind: str = "responsible", reserved: bool = False, source: str = "curator",
 ) -> dict:
-    """Атомарно поставить человека в слот (или очистить слот при person_id=None).
+    """Атомарно записать человека в конкретный слот, сохранив id строки и бронь.
 
-    Сохраняет id строки слота, переносит человека с других слотов и возвращает,
-    кого переместили. Бронь на целевом слоте сохраняется, если явно не передана.
+    Возвращает id назначения, прежнего человека слота и его message_id в ЛС.
+    Перемещение человека с других слотов выполняет вызывающий явно.
     """
-    displaced: list[dict] = []
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
         row = c.execute(
             "SELECT * FROM assignments WHERE schedule_id = ? AND role = ? AND kind = ? AND slot = ?",
             (schedule_id, role, kind, slot),
         ).fetchone()
-        if person_id is not None:
-            old_rows = c.execute(
-                "SELECT a.*, s.date, s.team_id, p.name, p.username, p.tg_id "
-                "FROM assignments a JOIN schedules s ON s.id = a.schedule_id "
-                "LEFT JOIN people p ON p.id = a.person_id "
-                "WHERE a.schedule_id = ? AND a.person_id = ? AND a.id != ? "
-                "AND a.status IN ('pending', 'confirmed')",
-                (schedule_id, person_id, row["id"] if row else -1),
-            ).fetchall()
-            for old in old_rows:
-                if old["role"] == role and old["kind"] == kind:
-                    continue
-                keep = kind == "trainee" and old["kind"] == "responsible"
-                if keep:
-                    continue
-                c.execute("DELETE FROM deferred_questions WHERE assignment_id = ?", (old["id"],))
-                c.execute(
-                    "UPDATE assignments SET person_id = NULL, status = 'vacant' WHERE id = ?",
-                    (old["id"],),
-                )
-                displaced.append(dict(old))
+        prev = dict(row) if row else None
         if row is None:
             cur = c.execute(
                 "INSERT INTO assignments (schedule_id, role, slot, person_id, status, reserved, kind, source) "
@@ -2039,19 +2076,18 @@ def place_person(
             aid = row["id"]
             same_person = row["person_id"] == person_id
             c.execute(
-                """UPDATE assignments SET person_id = ?, status = ?,
-                       reserved = CASE WHEN ? THEN reserved ELSE ? END, source = ?,
+                """UPDATE assignments SET person_id = ?, status = ?, reserved = ?, source = ?,
                        asked_at = CASE WHEN ? THEN asked_at ELSE NULL END,
                        reminded_at = CASE WHEN ? THEN reminded_at ELSE NULL END,
                        remind_count = CASE WHEN ? THEN remind_count ELSE 0 END,
                        message_id = CASE WHEN ? THEN message_id ELSE NULL END,
                        escalated_at = CASE WHEN ? THEN escalated_at ELSE NULL END
                    WHERE id = ?""",
-                (person_id, status, 1 if reserved is None else 0, int(bool(reserved)), source,
+                (person_id, status, int(reserved), source,
                  same_person, same_person, same_person, same_person, same_person, aid),
             )
         c.execute("DELETE FROM deferred_questions WHERE assignment_id = ?", (aid,))
-    return {"id": aid, "displaced": displaced}
+    return {"id": aid, "previous_person_id": prev["person_id"] if prev else None, "previous": prev}
 
 
 def next_free_slot(schedule_id: int, role: str, kind: str = "responsible") -> int:
@@ -2156,19 +2192,22 @@ def assignments_of(schedule_id: int) -> list[sqlite3.Row]:
                FROM assignments a
                JOIN schedules s ON s.id = a.schedule_id
                LEFT JOIN people p ON p.id = a.person_id
-               WHERE a.schedule_id = ? ORDER BY a.role, a.slot, a.kind""",
+               WHERE a.schedule_id = ? ORDER BY
+                 COALESCE((SELECT sort_order FROM roles r
+                           WHERE r.team_id = s.team_id AND r.key = a.role), 9999),
+                 a.kind, a.slot""",
             (schedule_id,),
         ).fetchall()
 
 
 def busy_people(schedule_id: int) -> set[int]:
-    """Кто уже занят в этот день (назначен или подтвердил)."""
+    """Кто уже занят на самом служении (без уборки: уборка после служения)."""
     with conn() as c:
         rows = c.execute(
             """SELECT person_id FROM assignments
                WHERE schedule_id = ? AND person_id IS NOT NULL
-                 AND status IN ('pending', 'confirmed')""",
-            (schedule_id,),
+                 AND role != ? AND status IN ('pending', 'confirmed')""",
+            (schedule_id, CLEAN_ROLE_KEY),
         ).fetchall()
         return {r["person_id"] for r in rows}
 
