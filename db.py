@@ -791,7 +791,7 @@ def _slugify(text: str) -> str:
 def roles_for_team(team_id: int) -> list[Role]:
     with conn() as c:
         rows = c.execute(
-            "SELECT * FROM roles WHERE team_id = ? ORDER BY sort_order, id", (team_id,)
+            "SELECT * FROM roles WHERE team_id = ? ORDER BY (CASE WHEN key = 'clean' THEN 1 ELSE 0 END), sort_order, id", (team_id,)
         ).fetchall()
     return [
         Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["combine"]))
@@ -2016,6 +2016,14 @@ def sync_draft_assignments(schedule_id: int, desired: list[dict]) -> list[dict]:
             if key not in wanted and not r["reserved"]
         ]
         _delete_assignments_by_ids(c, [r["id"] for r in deleted_rows])
+        for d in desired:
+            old = existing.get((d["role"], d["kind"], d["slot"]))
+            if (old and old["person_id"] and old["person_id"] != d.get("person_id")
+                    and d.get("status") == "confirmed"):
+                c.execute(
+                    "UPDATE polls SET status = 'closed' WHERE assignment_id = ? AND status = 'pending' AND person_id != ?",
+                    (old["id"], d.get("person_id")),
+                )
         removed_people.extend(dict(r) for r in deleted_rows if r["person_id"])
         for d in desired:
             key = (d["role"], d["kind"], d["slot"])
@@ -2065,6 +2073,17 @@ def place_person(
             (schedule_id, role, kind, slot),
         ).fetchone()
         prev = dict(row) if row else None
+        closed_polls = []
+        if person_id is not None and status == "confirmed" and prev and prev["person_id"] != person_id:
+            for cp in c.execute(
+                "SELECT * FROM polls WHERE assignment_id = ? AND status = 'pending' AND person_id != ?",
+                (row["id"], person_id),
+            ).fetchall():
+                closed_polls.append(dict(cp))
+            c.execute(
+                "UPDATE polls SET status = 'closed' WHERE assignment_id = ? AND status = 'pending' AND person_id != ?",
+                (row["id"], person_id),
+            )
         if row is None:
             cur = c.execute(
                 "INSERT INTO assignments (schedule_id, role, slot, person_id, status, reserved, kind, source) "
@@ -2087,7 +2106,27 @@ def place_person(
                  same_person, same_person, same_person, same_person, same_person, aid),
             )
         c.execute("DELETE FROM deferred_questions WHERE assignment_id = ?", (aid,))
-    return {"id": aid, "previous_person_id": prev["person_id"] if prev else None, "previous": prev}
+    return {"id": aid, "previous_person_id": prev["person_id"] if prev else None, "previous": prev, "closed_polls": closed_polls}
+
+
+def update_published_snapshot(schedule_id: int, snapshot: str):
+    with conn() as c:
+        c.execute(
+            "UPDATE schedules SET published_snapshot = ? WHERE id = ?",
+            (snapshot, schedule_id),
+        )
+
+
+def vacate_assignment(assignment_id: int):
+    with conn() as c:
+        row = c.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+        if row:
+            c.execute(
+                "UPDATE assignments SET person_id = NULL, status = 'vacant', reserved = 0 WHERE id = ?",
+                (assignment_id,),
+            )
+        c.execute("DELETE FROM deferred_questions WHERE assignment_id = ?", (assignment_id,))
+    return dict(row) if row else None
 
 
 def next_free_slot(schedule_id: int, role: str, kind: str = "responsible") -> int:
@@ -2193,6 +2232,7 @@ def assignments_of(schedule_id: int) -> list[sqlite3.Row]:
                JOIN schedules s ON s.id = a.schedule_id
                LEFT JOIN people p ON p.id = a.person_id
                WHERE a.schedule_id = ? ORDER BY
+                 (CASE WHEN a.kind = 'clean' THEN 1 ELSE 0 END),
                  COALESCE((SELECT sort_order FROM roles r
                            WHERE r.team_id = s.team_id AND r.key = a.role), 9999),
                  a.kind, a.slot""",

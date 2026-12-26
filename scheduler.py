@@ -399,50 +399,6 @@ def _next_free_slot_int(used_slots: set[int]) -> int:
     return slot
 
 
-def _clean_desired_rows(
-    team_id: int, schedule_id: int, iso_date: str, existing: list,
-    keep_confirmed: bool, serving_today: set[int],
-) -> list[dict]:
-    clean_role = db.role_by_key(team_id, CLEAN_KEY)
-    if not clean_role:
-        return []
-    clean_existing = [a for a in existing if a["kind"] == "clean" and a["role"] == CLEAN_KEY]
-    clean_declined = db.declined_people(schedule_id, CLEAN_KEY)
-    used_slots = {a["slot"] for a in clean_existing}
-    kept_people = set()
-    rows: list[dict] = []
-    for a in clean_existing:
-        protect = a["reserved"] or a["status"] == "confirmed" or (
-            keep_confirmed and a["asked_at"] is not None
-        )
-        if protect:
-            rows.append({
-                "role": CLEAN_KEY, "kind": "clean", "slot": a["slot"],
-                "person_id": a["person_id"], "status": a["status"],
-                "reserved": bool(a["reserved"]), "source": a["source"],
-            })
-            if a["person_id"]:
-                kept_people.add(a["person_id"])
-    clean_gaps = db.clean_gaps(team_id, iso_date)
-    pool = [
-        p for p in db.all_people(team_id)
-        if p["active"] and p["id"] not in kept_people and p["id"] not in clean_declined
-    ]
-    pool.sort(key=lambda p: (
-        0 if p["id"] in serving_today else 1,
-        -clean_gaps.get(p["id"], 0),
-        p["id"],
-    ))
-    need = max(0, clean_role.slots - len(kept_people))
-    for p in pool[:need]:
-        rows.append({
-            "role": CLEAN_KEY, "kind": "clean", "slot": _next_free_slot_int(used_slots),
-            "person_id": p["id"], "status": "pending",
-            "reserved": False, "source": "auto",
-        })
-    return rows
-
-
 def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> int:
     """Собрать/пересобрать назначения одной транзакцией, сохраняя id и вопросы людей.
 
@@ -492,7 +448,7 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     declined_all = db.declined_people(schedule_id)
     busy_noncombine = {
         pid for (rk, _sl), pid in slot_owner.items() if not role_map[rk].combine
-    }
+    } | {a["person_id"] for a in protected_trainee if a["person_id"] and a["status"] in {"pending", "confirmed"}}
 
     normal_slots = [
         ((role.key, slot), role.key)
@@ -555,17 +511,13 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     )
     for key, role_key in trainee_specs:
         pid = matched_t.get(key)
-        put(role_key, "trainee", key[1], pid, "pending" if pid else "vacant", False, "auto")
-        if pid:
+        if pid is not None:
+            put(role_key, "trainee", key[1], pid, "pending", False, "auto")
             busy_trainee.add(pid)
 
-    serving_today = {
-        d["person_id"] for d in desired
-        if d["kind"] != "clean" and d["person_id"] and d["status"] in {"pending", "confirmed"}
-    }
-    desired.extend(_clean_desired_rows(
-        team_id, schedule_id, iso_date, existing, keep_confirmed, serving_today
-    ))
+    for a in existing:
+        if a["kind"] == "clean" and a["role"] == CLEAN_KEY:
+            put(CLEAN_KEY, "clean", a["slot"], a["person_id"], a["status"], bool(a["reserved"]), a["source"])
     db.sync_draft_assignments(schedule_id, desired)
     return schedule_id
 
@@ -578,12 +530,12 @@ def _set_desired_person(desired_by_key: dict, role_key: str, slot: int, pid, sta
 
 
 def auto_assign_responsible(schedule_id: int) -> list[str]:
-    """Перед публикацией закрыть пустые роли ответственными или стажёрами этой роли.
+    """Перед публикацией закрыть незакрытые роли: ответственными, затем повышением стажёров.
 
-    Подтверждённые, бронь и люди на уже предложенных pending-слотах остаются на
-    своих местах и получают confirmed (их уведомляет publish_schedule). Пустые
-    слоты сначала добираются ответственными по навыку, затем свободными стажёрами
-    этой роли. Уборка добирается приглашёнными pending, не подтверждая её за людей.
+    Бронь и уже confirmed фиксированы. Остальные responsible-слоты добираются
+    глобальным min-cost max-flow (без жадного тупика, когда все способные люди
+    заняты не теми ролями). Смена человека на слоте закрывает чужие опросы этого
+    слота в той же транзакции БД. Строки уборки не меняются.
     """
     sched = db.get_schedule_by_id(schedule_id)
     if not sched:
@@ -605,26 +557,32 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                 None,
             )
             pid = row["person_id"] if row else None
-            keep_pid = (
-                pid is not None
-                and (row["status"] in {"pending", "confirmed"} or row["reserved"])
-                and pid in active_person_ids and pid not in declined_all
-            )
-            if keep_pid:
-                _set_desired_person(desired_by_key, role.key, slot, pid, "confirmed", bool(row["reserved"]), row["source"])
+            if pid is not None and row and (row["status"] == "confirmed" or row["reserved"]) and pid in active_person_ids and pid not in declined_all:
+                desired_by_key[(role.key, "responsible", slot)] = {
+                    "role": role.key, "kind": "responsible", "slot": slot,
+                    "person_id": pid, "status": "confirmed",
+                    "reserved": bool(row["reserved"]), "source": row["source"],
+                }
             elif row and row["reserved"]:
-                _set_desired_person(desired_by_key, role.key, slot, None, "vacant", True, row["source"])
-            else:
-                _set_desired_person(desired_by_key, role.key, slot, None, "vacant", False, row["source"] if row else "auto")
+                desired_by_key[(role.key, "responsible", slot)] = {
+                    "role": role.key, "kind": "responsible", "slot": slot,
+                    "person_id": None, "status": "vacant",
+                    "reserved": True, "source": row["source"],
+                }
 
     for row in existing:
         r_obj = role_map.get(row["role"])
-        if row["kind"] == "responsible" and r_obj and row["slot"] >= r_obj.slots and (row["reserved"] or row["status"] == "confirmed"):
-            _set_desired_person(desired_by_key, row["role"], row["slot"], row["person_id"], "confirmed", bool(row["reserved"]), row["source"])
+        if (row["kind"] == "responsible" and r_obj and row["slot"] >= r_obj.slots
+                and (row["reserved"] or row["status"] == "confirmed") and row["person_id"]):
+            desired_by_key[(row["role"], "responsible", row["slot"])] = {
+                "role": row["role"], "kind": "responsible", "slot": row["slot"],
+                "person_id": row["person_id"], "status": "confirmed",
+                "reserved": bool(row["reserved"]), "source": row["source"],
+            }
 
     trainee_work: dict = {}
     for a in existing:
-        if a["kind"] == "trainee" and a["role"] != CLEAN_KEY and a["role"] in role_map:
+        if a["kind"] == "trainee" and a["role"] in role_map:
             trainee_work[(a["role"], "trainee", a["slot"])] = {
                 "role": a["role"], "kind": "trainee", "slot": a["slot"],
                 "person_id": a["person_id"], "status": a["status"],
@@ -641,30 +599,29 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
         ((role.key, slot), role.key)
         for role in roles if not role.combine
         for slot in range(role.slots)
-        if desired_by_key[(role.key, "responsible", slot)]["person_id"] is None
-        and not desired_by_key[(role.key, "responsible", slot)]["reserved"]
+        if (role.key, "responsible", slot) not in desired_by_key
     ]
-    busy_nc = noncombine_busy()
     matched = _match_slots(
-        team_id, normal_open, iso_date, busy_nc, declined_all, "responsible",
+        team_id, normal_open, iso_date, noncombine_busy(), declined_all, "responsible",
         ctx=ctx, learned_cache=learned_cache,
     )
     for key, role_key in normal_open:
         pid = matched.get(key)
-        if pid:
-            _set_desired_person(desired_by_key, role_key, key[1], pid, "confirmed", False, "auto")
-            busy_nc.add(pid)
+        desired_by_key[(role_key, "responsible", key[1])] = {
+            "role": role_key, "kind": "responsible", "slot": key[1],
+            "person_id": pid, "status": "confirmed" if pid else "vacant",
+            "reserved": False, "source": "auto",
+        }
 
     for role in roles:
         if not role.combine:
             continue
         used_here = {
-            d["person_id"] for d in desired_by_key.values()
-            if d["role"] == role.key and d["person_id"]
+            d["person_id"] for d in desired_by_key.values() if d["role"] == role.key and d["person_id"]
         }
         for slot in range(role.slots):
-            entry = desired_by_key[(role.key, "responsible", slot)]
-            if entry["person_id"] or entry["reserved"]:
+            entry = desired_by_key.get((role.key, "responsible", slot))
+            if entry and (entry["person_id"] or entry["reserved"]):
                 continue
             cache_learned = learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date))
             cands = _ranked_candidates(
@@ -672,34 +629,37 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                 ctx=ctx, learned=cache_learned,
             )
             pid = cands[0][0]["id"] if cands else None
-            _set_desired_person(desired_by_key, role.key, slot, pid, "confirmed" if pid else "vacant", False, "auto")
+            desired_by_key[(role.key, "responsible", slot)] = {
+                "role": role.key, "kind": "responsible", "slot": slot,
+                "person_id": pid, "status": "confirmed" if pid else "vacant",
+                "reserved": False, "source": "auto",
+            }
             if pid:
                 used_here.add(pid)
 
     # Повышение свободных небронированных стажёров этой роли на оставшиеся пустые места
     for role in roles:
         for slot in range(role.slots):
-            entry = desired_by_key[(role.key, "responsible", slot)]
-            if entry["person_id"] is not None or entry["reserved"]:
+            entry = desired_by_key.get((role.key, "responsible", slot))
+            if not entry or entry["person_id"] is not None or entry["reserved"]:
                 continue
             trainee_busy = noncombine_busy() - {
                 a["person_id"] for a in existing
                 if a["kind"] == "trainee" and a["role"] == role.key
                 and not a["reserved"] and a["person_id"]
             }
-            if not role.combine:
-                cands = _ranked_candidates(
-                    team_id, role.key, iso_date, trainee_busy, declined_all, "trainee",
-                    ctx=ctx, learned=learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date)),
-                )
-            else:
-                cands = _ranked_candidates(
-                    team_id, role.key, iso_date, set(), declined_all, "trainee",
-                    ctx=ctx, learned=learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date)),
-                )
+            cands = _ranked_candidates(
+                team_id, role.key, iso_date, trainee_busy if not role.combine else set(),
+                declined_all, "trainee", ctx=ctx,
+                learned=learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date)),
+            )
+            used_on_role_trainee = {
+                d["person_id"] for d in trainee_work.values()
+                if d["role"] == role.key and d["person_id"]
+            }
             chosen = next(
                 (p["id"] for p, _ in cands
-                 if not (role.combine and p["id"] in {d["person_id"] for d in trainee_work.values() if d["role"] == role.key and d["person_id"]})),
+                 if not (role.combine and p["id"] in used_on_role_trainee)),
                 None,
             )
             if not chosen:
@@ -708,21 +668,26 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                 t_entry = trainee_work[tkey]
                 if t_entry["person_id"] == chosen and not t_entry["reserved"]:
                     del trainee_work[tkey]
-            _set_desired_person(desired_by_key, role.key, slot, chosen, "confirmed", False, "auto")
+            entry["person_id"] = chosen
+            entry["status"] = "confirmed"
+            trainee_busy.add(chosen)
 
-    desired = list(desired_by_key.values()) + list(trainee_work.values())
+    clean_pass = [
+        {
+            "role": CLEAN_KEY, "kind": "clean", "slot": a["slot"],
+            "person_id": a["person_id"], "status": a["status"],
+            "reserved": bool(a["reserved"]), "source": a["source"],
+        }
+        for a in existing if a["kind"] == "clean" and a["role"] == CLEAN_KEY
+    ]
+    desired = list(desired_by_key.values()) + list(trainee_work.values()) + clean_pass
     missing = [
         role.key for role in roles
         if any(
-            desired_by_key[(role.key, "responsible", slot)]["person_id"] is None
+            (desired_by_key.get((role.key, "responsible", slot)) or {}).get("person_id") is None
             for slot in range(role.slots)
         )
     ]
-    serving_today = {
-        d["person_id"] for d in desired
-        if d["kind"] != "clean" and d["person_id"] and d["status"] in {"pending", "confirmed"}
-    }
-    desired.extend(_clean_desired_rows(team_id, schedule_id, iso_date, existing, True, serving_today))
     db.sync_draft_assignments(schedule_id, desired)
     return missing
 

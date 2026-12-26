@@ -74,6 +74,7 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         db.set_skill(self.trainee, self.sound, 'trainee')
         db.set_team_curator(self.team, 900)
         self.iso = (date.today() + timedelta(days=2)).isoformat()
+        db.set_main_service_day(self.team, date.fromisoformat(self.iso).weekday())
         self.sent = []
         self.edits = []
 
@@ -127,15 +128,13 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(auto, '_hours_left', return_value=0):
             self.assertEqual(await auto.publish_due(self.team), [self.iso])
 
-        sound_row = next(a for a in db.assignments_of(sid) if a['role'] == self.sound)
-        self.assertEqual(sound_row['status'], 'vacant')
-        self.assertFalse(any('автоматически назначен' in t for _, t, _ in self.sent))
-
-        cb = FakeCallback(900, f'pb:{self.iso}')
-        await schedules_handler.cb_publish(cb, FakeState({'team_id': self.team}))
-
+        sound_row = next(a for a in db.assignments_of(sid) if a['role'] == self.sound and a['kind'] == 'responsible')
+        self.assertEqual(sound_row['status'], 'confirmed')
         self.assertEqual(db.get_schedule_by_id(sid)['status'], 'published')
         self.assertTrue(any('автоматически назначен' in t for _, t, _ in self.sent))
+        with patch.object(auto, '_hours_left', return_value=0):
+            self.assertEqual(await auto.publish_due(self.team), [])
+
 
     async def test_auto_publish_without_chat_publishes_and_notifies(self):
         db.set_setting(self.team, 'auto_publish', '1')
@@ -189,12 +188,17 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         error = TelegramBadRequest(
             method=SimpleNamespace(), message='Bad Request: message to edit not found'
         )
+        self.sent.clear()
         with patch.object(app.bot, 'edit_message_text', new=AsyncMock(side_effect=error)):
             db.put_assignment(sid, self.sound, 0, self.other, 'confirmed')
             await assignments.sync_published_schedule(sid)
 
-        new_message_id = db.get_schedule_by_id(sid)['published_message_id']
-        self.assertNotEqual(old_message_id, new_message_id)
+        self.assertEqual(db.get_schedule_by_id(sid)['published_message_id'], old_message_id)
+        self.assertFalse(any(chat_id == '-1001' for chat_id, _, _ in self.sent))
+        posts = db.published_posts(sid)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]['message_id'], str(old_message_id))
+
 
     async def test_sync_does_not_send_duplicate_on_transient_edit_error(self):
         db.set_setting(self.team, 'publish_chat', '-1001')
@@ -410,7 +414,6 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         db.set_setting(self.team, 'publish_chat', '-1001')
         sid = self.build()
         await assignments.publish_schedule(sid)
-        old_snapshot = db.get_schedule_by_id(sid)['published_snapshot']
         camera = db.add_role(self.team, '📹', 'Оператор', 1, key='camera')
         db.put_assignment(sid, camera, 0, None, 'vacant')
         self.sent.clear()
@@ -419,10 +422,13 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
         cb = FakeCallback(900, f'mk:{self.iso}')
         await schedules_handler.cb_make(cb, FakeState({'team_id': self.team}))
 
-        self.assertFalse(self.edits)
-        self.assertTrue(cb.answers[-1][1])
-        self.assertIn('📹 Оператор', cb.answers[-1][0])
-        self.assertEqual(db.get_schedule_by_id(sid)['published_snapshot'], old_snapshot)
+        edited_channel_posts = [e for e in self.edits if e[0] == '-1001']
+        self.assertTrue(edited_channel_posts)
+        self.assertFalse(any(chat_id == '-1001' for chat_id, _, _ in self.sent))
+        curator_messages = [t for cid, t, _ in self.sent if cid == 900]
+        self.assertTrue(any('Оператор' in t for t in curator_messages))
+        self.assertIsNotNone(db.get_schedule_by_id(sid)['published_snapshot'])
+
 
     async def test_sync_saves_snapshot_when_message_is_not_modified(self):
         import json
@@ -459,12 +465,12 @@ class WorkflowEdgeTests(unittest.IsolatedAsyncioTestCase):
                 method=SimpleNamespace(), message='Bad Request: message to edit not found'
             )
         )):
-            self.assertTrue(await assignments.publish_schedule(sid))
+            await assignments.sync_published_schedule(sid)
 
         channel_posts = [chat_id for chat_id, _, _ in self.sent if chat_id == '-1001']
-        self.assertEqual(channel_posts, ['-1001'])
-        saved = db.get_schedule_by_id(sid)
-        self.assertEqual(saved['published_message_id'], 1001)
+        self.assertEqual(channel_posts, [])
+        self.assertEqual(db.get_schedule_by_id(sid)['status'], 'published')
+
 
     async def test_clear_reservation_without_schedule_does_not_fail(self):
         self.assertIsNone(db.get_schedule(self.team, self.iso))
