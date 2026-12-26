@@ -80,8 +80,8 @@ handlers/* или assignments.py: aiogram-роутер
 
 - `teams`, `roles`, `role_curators` — команды и их роли;
 - `people`, `skills` — ростер и уровень навыка: ответственный или стажёр;
-- `schedules`, `assignments`, `declines` — расписание, назначения (`responsible`, `trainee` и `clean` для уборки), отказы;
-- `published_posts` — все копии поста расписания по площадкам (`platform` = `tg` или `max`, `chat_id`, `message_id`), которые бот правит на месте; поля `sheet_chat_id`/`sheet_message_id` в `schedules` — единственный автообновляемый лист служения;
+- `schedules`, `assignments`, `declines` — расписание, назначения (`kind` = `responsible` или `trainee`), отказы;
+- `published_posts` — все копии поста расписания по площадкам (`platform` = `tg` или `max`, `chat_id`, `message_id`), которые бот правит на месте; поля `sheet_chat_id`/`sheet_message_id` в `schedules` — единственный автообновляемый лист расписания;
 - `polls`, `deferred_questions` — дополнительные предложения кандидатам и отложенные сообщения;
 - `signals` — ручные правки, подтверждения и отказы для обучения;
 - `settings`, `app_settings` — настройки команды и приложения;
@@ -90,9 +90,8 @@ handlers/* или assignments.py: aiogram-роутер
 ## Расписание, назначения и публикация
 
 Жизненный цикл `schedules.status`: `reserved` → `draft` → `polling` → `ready` → `published`.
-Слоты: `UNIQUE(schedule_id, role, kind, slot)` с независимой нумерацией `responsible` и `trainee`;
-уборка хранится в тех же `assignments` со `role = 'clean'` и `kind = 'clean'` (зарезервированный ключ `db.CLEAN_ROLE_KEY`).
-Уборка после служения совместима с любыми ролями и не входит в серию пропусков основных служений (`service_gaps`).
+Слоты: `UNIQUE(schedule_id, role, kind, slot)` с независимой нумерацией `responsible` и `trainee`.
+Тип совмещения роли задаётся флагом `roles.combine` (0 — обычная основная, 1 — совмещаемая дополнительная). Никаких специальных ключей ролей или `kind` нет: любая роль, включая роль с названием «Уборка», может быть `combine = 1`. Совмещаемые роли не конфликтуют в `busy_conflict` и `busy_people`, не требуют навыка, не имеют стажёров, не сбрасываются `_clear_provisional`, не входят в `service_gaps`/`service_streaks` основных ролей и не считаются в `missing` `auto_assign_responsible` (публикация не блокируется пустой совмещаемой ролью). Для combine-ролей `slots` — начальное число мест при сборке, а записаться дополнительно можно и сверх него.
 
 **Один ближайший день.** `scheduler.nearest_service_date()` возвращает одну ближайшую дату из `service_days`
 (включая сегодня). `auto.py` работает только с этой датой; будущие расписания, брони и их статусы автопилот не меняет.
@@ -101,9 +100,10 @@ handlers/* или assignments.py: aiogram-роутер
 **Приоритет.** Балл кандидата: `gap·100 − 350·streak − 250 (при gap=0) + LEARN_INFLUENCE·learned·20`.
 Серия пропусков и серия подряд считаются функциями `db.service_gaps` и `db.service_streaks` по опубликованным
 расписаниям. `learned_scores` учитывает только сигналы с датой `<= дата служения`; `add_signal` дедуплицирует
-сигналы по ключу даты и смене `confirm`/`decline`. Кандидаты для куратора (`manual_candidates`) дополнительно
-включают стажёров роли и остальных свободных активных людей команды. Приоритет уборки (`clean_candidates`) —
-два корзинных слоя: сначала служащие сегодня по `clean_gaps`, затем остальные по `clean_gaps`.
+сигналы по ключу даты и смене `confirm`/`decline`. Кандидаты для куратора (`manual_candidates`) для основных ролей дополнительно
+включают стажёров роли и остальных свободных активных людей команды. Для совмещаемых ролей (`combine = 1`)
+пул — все активные люди команды без требования навыка, а порядок — по `db.role_gaps(team_id, role_key, iso_date)`
+(сколько опубликованных дат прошло с последнего участия именно в этой роли).
 
 **Атомарная сборка.** `build_draft()` считает целевой набор в памяти и применяет его одной транзакцией
 `db.sync_draft_assignments()` (`BEGIN IMMEDIATE` + `INSERT ... ON CONFLICT DO UPDATE`), сохраняя `id`, `asked_at` и `message_id`

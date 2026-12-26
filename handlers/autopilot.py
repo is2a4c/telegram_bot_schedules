@@ -24,17 +24,16 @@ def auto_text(team_id: int) -> str:
     lead = db.get_int(team_id, "lead_days")
     hours = db.get_int(team_id, "publish_hours")
     chat = db.get_setting(team_id, "publish_chat_title") or db.get_setting(team_id, "publish_chat") or "не задан"
-    clean_role = db.role_by_key(team_id, db.CLEAN_ROLE_KEY)
-    clean_slots = clean_role.slots if clean_role else 0
     return (
-        "<b>⚙️ Настройки служения</b>\n\n"
+        "<b>⚙️ Настройки расписания</b>\n\n"
         "🤖 Автопилот и автопубликация <b>всегда включены</b> — бот сам ведёт "
-        f"<b>только ближайшее служение ({kb.WEEKDAYS_FULL[day]})</b> и обновляет уже вышедший пост.\n"
+        f"<b>только ближайшее событие ({kb.WEEKDAYS_FULL[day]})</b> и обновляет уже вышедший пост.\n"
         f"⏱ Начало: {start_text}. Брони на будущие даты хранятся и не пересобираются.\n"
         f"⏳ Собирать и спрашивать за {lead} дн. · Публиковать за {hours} ч.\n"
-        f"🧹 Подсказка по местам уборки: {clean_slots} чел. (столько ещё желающих показывает пост; записаться можно и больше).\n"
         f"📢 Чат публикации: {chat}."
     )
+
+
 
 
 @router.callback_query(F.data == "auto")
@@ -47,6 +46,7 @@ async def cb_auto(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
+@router.callback_query(F.data.startswith("a:"))
 @router.callback_query(F.data.startswith("a:"))
 async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
     team_id = await require_team(cb, state)
@@ -71,13 +71,13 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
     if what in ("toggle", "pub"):
         db.set_setting(team_id, "auto_enabled", "1")
         db.set_setting(team_id, "auto_publish", "1")
-        await render_settings("Автопилот и автопубликация всегда включены — выключать не нужно")
+        await render_settings("Автопилот и автопубликация всегда включены")
         return
 
     if what == "days" and value is None:
         await safe_edit(
             cb,
-            "<b>День основного служения</b>\nВыбери день недели — бот собирает расписание только на ближайшее такое служение.",
+            "<b>День события</b>\nВыбери день недели — бот собирает расписание только на ближайшую такую дату.",
             kb.days_menu(team_id),
         )
         await cb.answer()
@@ -94,38 +94,13 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
             return
         db.set_main_service_day(team_id, weekday)
         db.set_setting(team_id, "auto_enabled", "1")
-        await render_settings(f"День основного служения: {kb.WEEKDAYS_FULL[weekday]}")
-        return
-
-    if what == "clean_slots":
-        if value is None:
-            clean_role = db.role_by_key(team_id, db.CLEAN_ROLE_KEY)
-            cur = clean_role.slots if clean_role else 4
-            await safe_edit(
-                cb,
-                "<b>Сколько человек показывать как норму уборки</b>\n"
-                "Пост показывает, сколько ещё желающих нужно на уборку. Записаться можно и большему числу людей — кнопкой под постом или через куратора.",
-                kb.choice_menu("clean_slots", [2, 4, 6, 8, 10, 12], cur, "чел."),
-            )
-            await cb.answer()
-            return
-        try:
-            count = int(value)
-        except ValueError:
-            await cb.answer("Некорректное число", show_alert=True)
-            return
-        if not 1 <= count <= 30:
-            await cb.answer("Допустимо от 1 до 30", show_alert=True)
-            return
-        if db.role_by_key(team_id, db.CLEAN_ROLE_KEY):
-            db.update_role(team_id, db.CLEAN_ROLE_KEY, slots=count)
-        await render_settings(f"Цель по уборке: {count} чел.")
+        await render_settings(f"День события: {kb.WEEKDAYS_FULL[weekday]}")
         return
 
     if what == "lead" and value is None:
         await safe_edit(
             cb,
-            "<b>За сколько дней собирать ближайшее служение</b>\nЧем раньше начнём — тем больше времени найти замену.",
+            "<b>За сколько дней собирать ближайшее событие</b>\nЧем раньше начнём — тем больше времени найти замену.",
             kb.choice_menu("lead", [1, 2, 3, 4, 5, 7, 10], db.get_int(team_id, "lead_days"), "дн."),
         )
         await cb.answer()
@@ -205,4 +180,6 @@ async def cb_auto_set(cb: CallbackQuery, state: FSMContext):
         return
 
     await cb.answer()
+
+
 

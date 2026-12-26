@@ -57,7 +57,9 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
         msg = FakeMessage(42, text='Молодёжное')
         await teams_handler.on_team_name(msg, state)
         new_team = next(t for t in db.all_teams() if t['name'] == 'Молодёжное')
-        self.assertTrue(db.roles_for_team(new_team['id']))
+        self.assertEqual(db.roles_for_team(new_team['id']), [])
+        db.add_role(new_team['id'], '📹', 'Оператор', 1, key='cam')
+        self.assertEqual(len(db.roles_for_team(new_team['id'])), 1)
 
         db.add_person_by_tg_id(self.team, 555)
         db.add_role_curator(self.team, self.sound, 555)
@@ -197,11 +199,11 @@ class TeamsAndCommonHandlerTests(unittest.IsolatedAsyncioTestCase):
 
         help_msg = FakeMessage(700)
         await common_handler.cmd_help(help_msg)
-        self.assertIn('послужить', help_msg.answers[-1][0])
+        self.assertIn('откликнуться', help_msg.answers[-1][0])
 
         admin_msg = FakeMessage(900)
         await common_handler.cmd_start(admin_msg, FakeState())
-        self.assertIn('Медиа-расписание', admin_msg.answers[-1][0])
+        self.assertIn('Расписания команды', admin_msg.answers[-1][0])
 
         stale = FakeCallback(900, 'menu')
         not_modified = FakeCallback(900, 'menu')

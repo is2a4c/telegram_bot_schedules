@@ -14,7 +14,6 @@ from config import (
 )
 from notifications import local_now
 
-CLEAN_KEY = db.CLEAN_ROLE_KEY
 _WEEKDAY_NAMES = [
     "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
 ]
@@ -47,18 +46,22 @@ def human_date(iso: str) -> str:
 def services_word(count: int) -> str:
     mod10, mod100 = count % 10, count % 100
     if 11 <= mod100 <= 14 or mod10 == 0 or mod10 >= 5:
-        return "служений"
+        return "событий"
     if mod10 == 1:
-        return "служение"
-    return "служения"
+        return "событие"
+    return "события"
+
+
 
 
 def missed_services_text(gap: int) -> str:
     if gap <= 0:
         return ""
     if gap == 1:
-        return "Ты не служил последнее служение."
-    return f"Ты не служил последние {gap} {services_word(gap)}."
+        return "Прошлое событие — без тебя."
+    return f"Последние {gap} {services_word(gap)} — без тебя."
+
+
 
 
 def nearest_service_date(team_id: int, today: Optional[date_cls] = None) -> str:
@@ -116,8 +119,9 @@ def _context(team_id: int, iso_date: str) -> dict:
     return {
         "gaps": db.service_gaps(team_id, iso_date),
         "streaks": db.service_streaks(team_id, iso_date),
-        "clean_gaps": db.clean_gaps(team_id, iso_date),
     }
+
+
 
 
 def _ranked_candidates(
@@ -130,88 +134,57 @@ def _ranked_candidates(
     ctx = ctx or _context(team_id, iso_date)
     if learned is None:
         learned = learned_scores(team_id, role, iso_date)
-    allow_busy = bool(role_obj.combine and mastery == "responsible")
-    gaps, streaks = ctx["gaps"], ctx["streaks"]
+    influence = LEARN_INFLUENCE if math.isfinite(LEARN_INFLUENCE) else 0.7
     candidates = []
-    for p in db.people_for_role(team_id, role, mastery):
-        pid = p["id"]
-        if pid in declined or (pid in busy and not allow_busy):
-            continue
-        cost = _soft_cost(gaps.get(pid, 0), learned.get(pid, 0.0), streaks.get(pid, 0))
-        candidates.append((p, cost))
+    if role_obj.combine and mastery == "responsible":
+        # Совмещаемая дополнительная роль: навык не обязателен, приоритет — кто давно не стоял в этой роли.
+        r_gaps = db.role_gaps(team_id, role, iso_date)
+        for p in db.all_people(team_id):
+            pid = p["id"]
+            if not p["active"] or pid in declined or pid in busy:
+                continue
+            cost = -(r_gaps.get(pid, 0) * 100.0 + influence * learned.get(pid, 0.0) * 5.0)
+            candidates.append((p, cost))
+    else:
+        allow_busy = bool(role_obj.combine and mastery == "responsible")
+        gaps, streaks = ctx["gaps"], ctx["streaks"]
+        for p in db.people_for_role(team_id, role, mastery):
+            pid = p["id"]
+            if pid in declined or (pid in busy and not allow_busy):
+                continue
+            cost = _soft_cost(gaps.get(pid, 0), learned.get(pid, 0.0), streaks.get(pid, 0))
+            candidates.append((p, cost))
     candidates.sort(key=lambda item: (item[1], item[0]["id"]))
     return candidates
+
+
 
 
 def rank_candidates(
     team_id: int, role: str, iso_date: str, busy: set, declined: set = frozenset(),
     mastery: str = "responsible",
 ) -> list:
-    """Кандидаты по навыку: от самого давно не служившего к часто служащим."""
-    if role == CLEAN_KEY:
-        declined_ids = declined or set()
-        rows = [p for p in db.all_people(team_id) if p["active"] and p["id"] not in (set(busy) | set(declined_ids))]
-        gaps = db.clean_gaps(team_id, iso_date)
-        rows.sort(key=lambda p: (-gaps.get(p["id"], 0), p["id"]))
-        return rows
+    """Кандидаты: для основных ролей по отдыху, для совмещаемых — кто давно не стоял в этой роли."""
     rnd = random.Random(f"{iso_date}:{role}:{mastery}")
     ranked = _ranked_candidates(team_id, role, iso_date, busy, declined, mastery)
     return [p for p, _ in sorted(ranked, key=lambda item: (item[1] + rnd.random() * 0.01, item[0]["id"]))]
 
 
-def clean_candidates(
-    team_id: int, schedule_id: int, iso_date: str, exclude: Optional[set] = None
-) -> list:
-    """Кандидаты на уборку: сначала служащие сегодня (давно не убирал), потом остальные."""
-    exclude = exclude or set()
-    declined = db.declined_people(schedule_id, CLEAN_KEY)
-    rows = db.assignments_of(schedule_id)
-    serving_today = {
-        r["person_id"] for r in rows
-        if r["person_id"] and r["kind"] != "clean"
-        and r["status"] in {"pending", "confirmed"}
-    }
-    clean_gaps = db.clean_gaps(team_id, iso_date)
-    already_clean = {r["person_id"] for r in rows if r["kind"] == "clean" and r["person_id"]}
-    pool = [
-        p for p in db.all_people(team_id)
-        if p["active"] and p["id"] not in exclude and p["id"] not in already_clean
-        and p["id"] not in declined
-    ]
-    pool.sort(key=lambda p: (
-        0 if p["id"] in serving_today else 1,
-        -clean_gaps.get(p["id"], 0),
-        p["id"],
-    ))
-    return pool
+
+
 
 
 def manual_candidates(
     team_id: int, role: str, kind: str, iso_date: str, schedule_id: int,
     slot: int, limit: int = 30,
 ) -> list[tuple]:
-    """Для куратора: свободные люди с навыком, стажёры роли и остальные свободные.
+    """Кандидаты для куратора: навык, стажёры роли и остальные свободные; для combine — по давности роли.
 
-    Возвращает (person_row, значок). Любого свободного человека можно поставить
-    вручную, стажёра — повысить в ответственные. Отказ не скрывает кандидата
-    (помечается «отказ» и снимается явным решением куратора).
-    Для уборки порядок строго по правилам уборки (`clean_candidates`).
+    Любого свободного человека можно поставить вручную. Отказ помечается и перекрывается куратором.
     """
-    if role == CLEAN_KEY:
-        rows_all = db.assignments_of(schedule_id)
-        exclude_ids = {a["person_id"] for a in rows_all if a["kind"] == "clean" and a["slot"] != slot and a["person_id"]}
-        pool = clean_candidates(team_id, schedule_id, iso_date, exclude=exclude_ids)
-        out_clean = [(p, "") for p in pool]
-        present = {p["id"] for p in pool}
-        declined_clean = db.declined_people(schedule_id, CLEAN_KEY)
-        for p in db.all_people(team_id):
-            if p["active"] and p["id"] in declined_clean and p["id"] not in present and p["id"] not in exclude_ids:
-                out_clean.append((p, " · отказ"))
-        return out_clean[:limit]
-
     rows = db.assignments_of(schedule_id)
     role_obj = db.role_by_key(team_id, role)
-    combine = bool(role_obj and role_obj.combine) or role == CLEAN_KEY
+    combine = bool(role_obj and role_obj.combine)
     busy = set()
     same_role_people = set()
     declined = db.declined_people(schedule_id)
@@ -219,7 +192,7 @@ def manual_candidates(
         if not a["person_id"] or a["status"] not in {"pending", "confirmed"}:
             continue
         other = db.role_by_key(team_id, a["role"])
-        other_combine = bool(other and other.combine) or a["kind"] == "clean"
+        other_combine = bool(other and other.combine)
         if a["role"] == role and a["kind"] == kind:
             if a["slot"] == slot:
                 continue
@@ -229,10 +202,11 @@ def manual_candidates(
 
     skilled = (
         {p["id"] for p in db.people_for_role(team_id, role, kind)}
-        if kind in {"responsible", "trainee"} else set()
+        if kind in {"responsible", "trainee"} and not combine else set()
     )
-    trainees = {p["id"] for p in db.people_for_role(team_id, role, "trainee")} if role != CLEAN_KEY else set()
+    trainees = {p["id"] for p in db.people_for_role(team_id, role, "trainee")} if not combine else set()
     ctx = _context(team_id, iso_date)
+    r_gaps = db.role_gaps(team_id, role, iso_date) if combine else {}
 
     out = []
     for p in db.all_people(team_id):
@@ -240,22 +214,27 @@ def manual_candidates(
             continue
         pid = p["id"]
         gap, streak = ctx["gaps"].get(pid, 0), ctx["streaks"].get(pid, 0)
-        if role == CLEAN_KEY:
+        if combine:
             tier, badge = 0, ""
+            order_score = -r_gaps.get(pid, 0) * 100
         elif pid in skilled:
             tier, badge = 0, ""
+            order_score = -_priority_score(gap, streak)
         elif kind == "responsible" and pid in trainees:
             tier, badge = 1, " · 🌱 повысить"
+            order_score = -_priority_score(gap, streak)
         else:
             tier, badge = 2, " · без навыка"
-        score = _priority_score(gap, streak)
-        out.append((tier, 0 if pid not in declined else 1, -score, p["name"], p, badge, pid in declined))
+            order_score = -_priority_score(gap, streak)
+        out.append((tier, 0 if pid not in declined else 1, order_score, p["name"], p, badge, pid in declined))
     out.sort(key=lambda item: (item[0], item[1], item[2], item[3].lower()))
     result = []
     for _t, _d, _s, _n, p, badge, is_declined in out[:limit]:
-        tag = badge + (" · отказ" if is_declined and role != CLEAN_KEY else "")
+        tag = badge + (" · отказ" if is_declined else "")
         result.append((p, tag))
     return result
+
+
 
 
 def role_display(team_id: int, role_key: str) -> str:
@@ -415,12 +394,11 @@ def _next_free_slot_int(used_slots: set[int]) -> int:
 def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> int:
     """Собрать/пересобрать назначения одной транзакцией, сохраняя id и вопросы людей.
 
-    Статус расписания не меняет: его задаёт вызывающий. Подтверждённые,
-    забронированные, ручные и уже заданные вопросы (при keep_confirmed) остаются
-    на своих местах с прежними id и кнопками.
+    Статус расписания не меняет. Защищены бронь, confirmed, ручные строки и уже
+    спрошенные назначения (при keep_confirmed). Совмещаемые роли собираются последними.
     """
     schedule_id = db.create_schedule(team_id, iso_date)
-    roles = [r for r in db.roles_for_team(team_id) if r.key != CLEAN_KEY]
+    roles = db.roles_for_team(team_id)
     role_map = {r.key: r for r in roles}
     existing = db.assignments_of(schedule_id)
     ctx = _context(team_id, iso_date)
@@ -439,8 +417,6 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     protected_resp = []
     protected_trainee = []
     for a in existing:
-        if a["kind"] == "clean":
-            continue
         if _is_protected(a, keep_confirmed):
             if a["kind"] == "responsible":
                 protected_resp.append(a)
@@ -459,9 +435,11 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
             put(a["role"], "responsible", a["slot"], None, "vacant", True, a["source"])
 
     declined_all = db.declined_people(schedule_id)
-    busy_noncombine = {
-        pid for (rk, _sl), pid in slot_owner.items() if not role_map[rk].combine
-    } | {a["person_id"] for a in protected_trainee if a["person_id"] and a["status"] in {"pending", "confirmed"}}
+    combine_keys = {r.key for r in roles if r.combine}
+    busy_noncombine = (
+        {pid for (rk, _sl), pid in slot_owner.items() if rk not in combine_keys}
+        | {a["person_id"] for a in protected_trainee if a["person_id"] and a["status"] in {"pending", "confirmed"}}
+    )
 
     normal_slots = [
         ((role.key, slot), role.key)
@@ -484,23 +462,23 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
         for slot in range(role.slots):
             if (role.key, slot) in slot_owner or (role.key, slot) in blocked_empty:
                 continue
-            candidates = rank_candidates(
-                team_id, role.key, iso_date, set(), declined_all | used, mastery="responsible"
+            candidates = _ranked_candidates(
+                team_id, role.key, iso_date, used, declined_all, "responsible", ctx=ctx
             )
-            pid = candidates[0]["id"] if candidates else None
+            pid = candidates[0][0]["id"] if candidates else None
             if pid:
                 used.add(pid)
             put(role.key, "responsible", slot, pid, "pending" if pid else "vacant", False, "auto")
 
-    leads_by_role: dict[str, int] = {r.key: 0 for r in roles}
+    leads_by_role: dict[str, int] = {r.key: 0 for r in roles if not r.combine}
     used_trainee_slots: dict[str, set[int]] = {r.key: set() for r in roles}
-    kept_trainees_by_role: dict[str, int] = {r.key: 0 for r in roles}
+    kept_trainees_by_role: dict[str, int] = dict.fromkeys(leads_by_role, 0)
     busy_trainee = {
         d["person_id"] for d in desired
-        if d["kind"] == "responsible" and d["person_id"] and not role_map[d["role"]].combine
+        if d["kind"] == "responsible" and d["person_id"] and d["role"] in leads_by_role and not role_map[d["role"]].combine
     }
     for a in protected_trainee:
-        if a["role"] not in role_map:
+        if a["role"] not in leads_by_role:
             continue
         used_trainee_slots[a["role"]].add(a["slot"])
         put(a["role"], "trainee", a["slot"], a["person_id"], a["status"], bool(a["reserved"]), a["source"])
@@ -509,11 +487,13 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
             busy_trainee.add(a["person_id"])
 
     for d in desired:
-        if d["kind"] == "responsible" and d["person_id"]:
-            leads_by_role[d["role"]] = leads_by_role.get(d["role"], 0) + 1
+        if d["kind"] == "responsible" and d["person_id"] and d["role"] in leads_by_role:
+            leads_by_role[d["role"]] += 1
 
     trainee_specs = []
     for role in roles:
+        if role.combine:
+            continue
         missing_n = max(0, leads_by_role.get(role.key, 0) - kept_trainees_by_role.get(role.key, 0))
         for _ in range(missing_n):
             slot = _next_free_slot_int(used_trainee_slots[role.key])
@@ -528,11 +508,10 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
             put(role_key, "trainee", key[1], pid, "pending", False, "auto")
             busy_trainee.add(pid)
 
-    for a in existing:
-        if a["kind"] == "clean" and a["role"] == CLEAN_KEY:
-            put(CLEAN_KEY, "clean", a["slot"], a["person_id"], a["status"], bool(a["reserved"]), a["source"])
     db.sync_draft_assignments(schedule_id, desired)
     return schedule_id
+
+
 
 
 
@@ -540,16 +519,14 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
 def auto_assign_responsible(schedule_id: int) -> list[str]:
     """Перед публикацией закрыть незакрытые роли: ответственными, затем повышением стажёров.
 
-    Бронь и уже confirmed фиксированы. Остальные responsible-слоты добираются
-    глобальным min-cost max-flow (без жадного тупика, когда все способные люди
-    заняты не теми ролями). Смена человека на слоте закрывает чужие опросы этого
-    слота в той же транзакции БД. Строки уборки не меняются.
+    Бронь и confirmed фиксированы. Остальные слоты (включая совмещаемые) добираются
+    подбором; для обычных пустых ролей после ответственных применяется повышение стажёров.
     """
     sched = db.get_schedule_by_id(schedule_id)
     if not sched:
         return []
     team_id, iso_date = sched["team_id"], sched["date"]
-    roles = [r for r in db.roles_for_team(team_id) if r.key != CLEAN_KEY]
+    roles = db.roles_for_team(team_id)
     role_map = {r.key: r for r in roles}
     existing = db.assignments_of(schedule_id)
     ctx = _context(team_id, iso_date)
@@ -597,10 +574,12 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                 "reserved": bool(a["reserved"]), "source": a["source"],
             }
 
+    combine_keys = {r.key for r in roles if r.combine}
+
     def noncombine_busy() -> set[int]:
         return {
             d["person_id"] for d in list(desired_by_key.values()) + list(trainee_work.values())
-            if d["person_id"] and d["role"] in role_map and not role_map[d["role"]].combine
+            if d["person_id"] and d["role"] in role_map and d["role"] not in combine_keys
         }
 
     normal_open = [
@@ -633,7 +612,7 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                 continue
             cache_learned = learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date))
             cands = _ranked_candidates(
-                team_id, role.key, iso_date, set(), declined_all | used_here, "responsible",
+                team_id, role.key, iso_date, used_here, declined_all, "responsible",
                 ctx=ctx, learned=cache_learned,
             )
             pid = cands[0][0]["id"] if cands else None
@@ -645,8 +624,9 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
             if pid:
                 used_here.add(pid)
 
-    # Повышение свободных небронированных стажёров этой роли на оставшиеся пустые места
     for role in roles:
+        if role.combine:
+            continue
         for slot in range(role.slots):
             entry = desired_by_key.get((role.key, "responsible", slot))
             if not entry or entry["person_id"] is not None or entry["reserved"]:
@@ -657,19 +637,10 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                 and not a["reserved"] and a["person_id"]
             }
             cands = _ranked_candidates(
-                team_id, role.key, iso_date, trainee_busy if not role.combine else set(),
-                declined_all, "trainee", ctx=ctx,
-                learned=learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date)),
+                team_id, role.key, iso_date, trainee_busy, declined_all, "trainee",
+                ctx=ctx, learned=learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date)),
             )
-            used_on_role_trainee = {
-                d["person_id"] for d in trainee_work.values()
-                if d["role"] == role.key and d["person_id"]
-            }
-            chosen = next(
-                (p["id"] for p, _ in cands
-                 if not (role.combine and p["id"] in used_on_role_trainee)),
-                None,
-            )
+            chosen = cands[0][0]["id"] if cands else None
             if not chosen:
                 continue
             for tkey in list(trainee_work):
@@ -678,20 +649,11 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
                     del trainee_work[tkey]
             entry["person_id"] = chosen
             entry["status"] = "confirmed"
-            trainee_busy.add(chosen)
 
-    clean_pass = [
-        {
-            "role": CLEAN_KEY, "kind": "clean", "slot": a["slot"],
-            "person_id": a["person_id"], "status": a["status"],
-            "reserved": bool(a["reserved"]), "source": a["source"],
-        }
-        for a in existing if a["kind"] == "clean" and a["role"] == CLEAN_KEY
-    ]
-    desired = list(desired_by_key.values()) + list(trainee_work.values()) + clean_pass
+    desired = list(desired_by_key.values()) + list(trainee_work.values())
     missing = [
         role.key for role in roles
-        if any(
+        if not role.combine and any(
             (desired_by_key.get((role.key, "responsible", slot)) or {}).get("person_id") is None
             for slot in range(role.slots)
         )
@@ -700,12 +662,14 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
     return missing
 
 
+
+
 def open_slots(schedule_id: int, role: str) -> list[int]:
     sched = db.get_schedule_by_id(schedule_id)
     if not sched:
         return []
     role_obj = db.role_by_key(sched["team_id"], role)
-    if not role_obj or role == CLEAN_KEY:
+    if not role_obj:
         return []
     rows = {
         a["slot"]: a for a in db.assignments_of(schedule_id)
@@ -716,6 +680,8 @@ def open_slots(schedule_id: int, role: str) -> list[int]:
         if slot not in rows
         or (rows[slot]["status"] != "confirmed" and not rows[slot]["reserved"])
     ]
+
+
 
 
 def _mention(row) -> str:
@@ -732,12 +698,8 @@ def render(schedule_id: int, draft: bool = False) -> str:
     sched = db.get_schedule_by_id(schedule_id)
     rows = db.assignments_of(schedule_id)
     by_role: dict = {}
-    clean_rows: list = []
     for row in rows:
-        if row["kind"] == "clean" or row["role"] == CLEAN_KEY:
-            clean_rows.append(row)
-        else:
-            by_role.setdefault(row["role"], []).append(row)
+        by_role.setdefault(row["role"], []).append(row)
 
     start = db.service_start_for(sched["team_id"], sched["date"])
     header = f"РАСПИСАНИЕ НА {human_date(sched['date'])}"
@@ -745,8 +707,6 @@ def render(schedule_id: int, draft: bool = False) -> str:
         header += f" · {start}"
     lines = [header, ""]
     for role in db.roles_for_team(sched["team_id"]):
-        if role.key == CLEAN_KEY:
-            continue
         items = sorted(
             by_role.get(role.key, []), key=lambda r: (r["kind"] != "responsible", r["slot"])
         )
@@ -767,29 +727,12 @@ def render(schedule_id: int, draft: bool = False) -> str:
             lines.append(f"    ↳ стажёр: {_who(a)}{_status_mark(a, draft)}")
         lines.append("")
 
-    clean_role = db.role_by_key(sched["team_id"], CLEAN_KEY)
-    if clean_role:
-        shown_clean = [
-            a for a in clean_rows
-            if a["person_id"] and (draft or a["status"] == "confirmed")
-        ]
-        if draft or shown_clean or clean_role.slots > 0:
-            lines.append("🧹 Уборка после служения:")
-            if shown_clean:
-                for a in sorted(shown_clean, key=lambda r: r["slot"]):
-                    lines.append(f"    • {_mention(a)}{_status_mark(a, draft) if draft else ''}")
-            elif not draft:
-                lines.append("    • пока никто не записался — нажми кнопку «🧹 Могу на уборку» ниже")
-            if not draft and clean_role.slots > 0:
-                left = max(0, clean_role.slots - len(shown_clean))
-                if left:
-                    lines.append(f"    Нужно ещё желающих: {left} — кнопка «🧹 Могу на уборку» ниже")
-            lines.append("")
-
     if sched["description"]:
         lines.extend(["", sched["description"]])
     text = "\n".join(lines).rstrip()
     return text[:4050].rstrip()
+
+
 
 
 def _status_mark(a, draft: bool) -> str:
@@ -806,7 +749,7 @@ def _status_mark(a, draft: bool) -> str:
 def promotion_hints(team_id: int) -> list:
     hints = []
     for role in db.roles_for_team(team_id):
-        if role.key == CLEAN_KEY:
+        if role.combine:
             continue
         counts: dict = {}
         names: dict = {}
@@ -819,6 +762,8 @@ def promotion_hints(team_id: int) -> list:
             if n >= 2 and db.skill_level(pid, role.key) == "trainee":
                 hints.append((role, names[pid], n))
     return hints
+
+
 
 
 def learned_summary(team_id: int) -> list:
@@ -843,7 +788,7 @@ def learned_summary(team_id: int) -> list:
 
 
 def service_sheet_text(schedule_id: int) -> str:
-    """Лист служения: кто занят/свободен сегодня, отдых, серия подряд и нагрузка за месяц."""
+    """Лист расписания: кто занят/свободен, отдых, серия подряд и нагрузка за месяц."""
     from access import esc
 
     sched = db.get_schedule_by_id(schedule_id)
@@ -857,31 +802,25 @@ def service_sheet_text(schedule_id: int) -> str:
     roles = {r.key: r for r in db.roles_for_team(team_id)}
     declined_ids = db.declined_people(schedule_id)
 
-    media_by_person: dict[int, list] = {}
-    clean_by_person: dict[int, list] = {}
+    by_person: dict[int, list] = {}
     for a in rows:
-        if not a["person_id"] or a["status"] not in {"pending", "confirmed"}:
-            continue
-        if a["kind"] == "clean" or a["role"] == CLEAN_KEY:
-            clean_by_person.setdefault(a["person_id"], []).append(a)
-        else:
-            media_by_person.setdefault(a["person_id"], []).append(a)
+        if a["person_id"] and a["status"] in {"pending", "confirmed"} and a["role"] in roles and not roles[a["role"]].combine:
+            by_person.setdefault(a["person_id"], []).append(a)
 
     people = [p for p in db.all_people(team_id) if p["active"]]
-    busy_count = sum(1 for p in people if p["id"] in media_by_person)
-    free_count = sum(1 for p in people if p["id"] not in media_by_person and p["id"] not in declined_ids)
-    dec_count = sum(1 for p in people if p["id"] in declined_ids and p["id"] not in media_by_person)
-    c_clean = sum(1 for a in rows if a["kind"] == "clean" and a["status"] == "confirmed" and a["person_id"])
+    busy_count = sum(1 for p in people if p["id"] in by_person)
+    free_count = sum(1 for p in people if p["id"] not in by_person and p["id"] not in declined_ids)
+    dec_count = sum(1 for p in people if p["id"] in declined_ids and p["id"] not in by_person)
 
     lines = [
-        f"📊 Лист служения · {human_date(iso)} ({_WEEKDAY_NAMES[today_dt.weekday()]})",
-        f"Служит в ролях: {busy_count} из {len(people)} · Свободны: {free_count} · Отказались: {dec_count}",
+        f"📊 Лист расписания · {human_date(iso)} ({_WEEKDAY_NAMES[today_dt.weekday()]})",
+        f"Занято основных ролей: {busy_count} чел. из {len(people)} · Свободны: {free_count} · Отказались: {dec_count}",
         "",
     ]
     ordered = sorted(
         people,
         key=lambda p: (
-            0 if p["id"] in media_by_person else 1,
+            0 if p["id"] in by_person else 1,
             -gaps.get(p["id"], 0),
             p["name"].lower(),
         ),
@@ -889,9 +828,7 @@ def service_sheet_text(schedule_id: int) -> str:
     for p in ordered:
         pid = p["id"]
         name = esc(p["name"])
-        m_list = media_by_person.get(pid, [])
-        c_list = clean_by_person.get(pid, [])
-        clean_suffix = " + 🧹" if c_list else ""
+        m_list = by_person.get(pid, [])
         if m_list:
             parts = []
             for a in m_list:
@@ -900,23 +837,25 @@ def service_sheet_text(schedule_id: int) -> str:
                 mark = "✅" if a["status"] == "confirmed" else "⏳"
                 kind_note = "🌱" if a["kind"] == "trainee" else ""
                 parts.append(f"{kind_note}{title} {mark}")
-            lines.append(f"🔵 {name} — {', '.join(parts)}{clean_suffix}")
+            lines.append(f"🔵 {name} — {', '.join(parts)}")
         elif pid in declined_ids:
-            lines.append(f"⛔ {name} — отказался сегодня{clean_suffix}")
+            lines.append(f"⛔ {name} — отказался в этот день")
         else:
-            lines.append(f"🟢 {name} — свободен, можно ставить{clean_suffix}")
+            lines.append(f"🟢 {name} — свободен, можно ставить")
         st = stats.get(pid)
         month_n = st["served_month"] if st else 0
-        clean_m = st["clean_month"] if st else 0
+        extra_n = st["clean_month"] if st else 0
+        extra_part = f" · доп. ролей в мес.: {extra_n}" if extra_n else ""
         lines.append(
-            f"   не служил {gaps.get(pid, 0)} {services_word(gaps.get(pid, 0))} · "
-            f"подряд {streaks.get(pid, 0)} · в мес. {month_n} · уборок {clean_m}"
+            f"   не участвовал {gaps.get(pid, 0)} {services_word(gaps.get(pid, 0))} · "
+            f"подряд {streaks.get(pid, 0)} · в мес. {month_n}{extra_part}"
         )
 
     lines += [
         "",
         "🟢 можно ставить на свободную роль (стажёра можно повысить)",
-        "«не служил» — сколько служений пропустил; «подряд» — сколько подряд уже служит.",
-        f"Уборку подтвердили: {c_clean}.",
+        "«не участвовал» — сколько событий пропустил в основных ролях; «подряд» — сколько событий подряд участвует.",
     ]
     return "\n".join(lines)
+
+

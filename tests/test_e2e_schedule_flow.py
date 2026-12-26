@@ -120,7 +120,8 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(team['name'], 'Молодёжка')
         db.set_team_curator(team['id'], 900)
         db.set_setting(team['id'], 'publish_chat', '-100777')
-        sound_role = db.role_by_key(team['id'], 'sound')
+        sound_key = db.add_role(team['id'], '🎧', 'Звук', 1, key='sound')
+        sound_role = db.role_by_key(team['id'], sound_key)
         db.update_role(team['id'], sound_role.key, slots=1)
         # Оставляем одну роль, чтобы сценарий был компактным.
         for role in db.roles_for_team(team['id']):

@@ -130,28 +130,32 @@ class ReviewDbAndLogicTests(unittest.IsolatedAsyncioTestCase):
         curator_texts = [t for c, t, _ in self.sent if c == 900] + [t for t, _ in cb.message.answers]
         self.assertTrue(any('РАСПИСАНИЕ НА' in t for t in curator_texts), curator_texts)
 
-    async def test_curator_clean_candidates_menu_uses_cleaning_priority_order(self):
-        # p1 служит сегодня, p2 — нет; у p2 максимальная медийная серия пропусков, но он в последней очереди уборки
-        db.put_assignment(self.sid, self.sound, 0, self.p1, 'confirmed')
-        # Уберём второй слот/человека из роли звука, чтобы p1 был единственным на слоте, а p2 оставался свободным в чистке
-        cand = scheduler.manual_candidates(self.team, db.CLEAN_ROLE_KEY, 'clean', self.iso, self.sid, slot=99)
-        ids = [p['id'] for p, _tag in cand]
-        # Оба недавно не убирались (clean_gaps равны) — служащий сегодня p1 обязан идти раньше p2
-        self.assertEqual(ids[:2], [self.p1, self.p2], ids)
+    async def test_curator_combine_candidates_menu_uses_role_gap_order(self):
+            clean_key = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
+            db.toggle_role_combine(self.team, clean_key)
+            past_iso = (local_now().date() - timedelta(days=4)).isoformat()
+            past_sid = db.create_schedule(self.team, past_iso)
+            db.put_assignment(past_sid, clean_key, 0, self.p1, 'confirmed', kind='responsible')
+            db.set_schedule_status(past_sid, 'published')
 
-        # Через меню слота уборки — та же очерёдность
-        clean_row = db.next_free_slot(self.sid, db.CLEAN_ROLE_KEY, kind='clean')
-        db.place_person(self.sid, db.CLEAN_ROLE_KEY, clean_row, None, 'vacant', kind='clean')
-        cb = FakeCallback(900, f'cs:{self.iso}:clean:c:{clean_row}:{self.team}')
-        cb.message = FakeMessage(900, message_id=78)
-        state = FakeState({'team_id': self.team})
-        db.set_team_curator(self.team, 900)
-        await schedules_handler.cb_change_slot(cb, state)
-        markup = cb.message.edit_text.await_args.kwargs.get('reply_markup') or cb.message.edit_text.await_args.args[1]
-        btn_texts = [b.text for row in markup.inline_keyboard for b in row]
-        p1_idx = next(i for i, t in enumerate(btn_texts) if 'Аня' in t)
-        p2_idx = next(i for i, t in enumerate(btn_texts) if 'Боря' in t)
-        self.assertLess(p1_idx, p2_idx)
+            # p1 служит сегодня на основной роли И недавно стоял в уборке; p2 свободен и стоял давно
+            db.put_assignment(self.sid, self.sound, 0, self.p1, 'confirmed')
+            cand = scheduler.manual_candidates(self.team, clean_key, 'responsible', self.iso, self.sid, slot=0)
+            ids = [p['id'] for p, _tag in cand]
+            self.assertEqual(ids[:2], [self.p2, self.p1], ids)
+
+            db.place_person(self.sid, clean_key, 0, None, 'vacant', kind='responsible')
+            cb = FakeCallback(900, f'cs:{self.iso}:{clean_key}:r:0:{self.team}')
+            cb.message = FakeMessage(900, message_id=78)
+            state = FakeState({'team_id': self.team})
+            db.set_team_curator(self.team, 900)
+            await schedules_handler.cb_change_slot(cb, state)
+            markup = cb.message.edit_text.await_args.kwargs.get('reply_markup') or cb.message.edit_text.await_args.args[1]
+            btn_texts = [b.text for row in markup.inline_keyboard for b in row]
+            p1_idx = next(i for i, t in enumerate(btn_texts) if 'Аня' in t)
+            p2_idx = next(i for i, t in enumerate(btn_texts) if 'Боря' in t)
+            self.assertLess(p2_idx, p1_idx)
+
 
 
 class RecoverInterruptedRebuildTests(unittest.TestCase):
