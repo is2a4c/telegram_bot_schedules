@@ -522,11 +522,6 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
     return schedule_id
 
 
-def _set_desired_person(desired_by_key: dict, role_key: str, slot: int, pid, status: str, reserved: bool, source: str):
-    desired_by_key[(role_key, "responsible", slot)] = {
-        "role": role_key, "kind": "responsible", "slot": slot,
-        "person_id": pid, "status": status, "reserved": reserved, "source": source,
-    }
 
 
 def auto_assign_responsible(schedule_id: int) -> list[str]:
