@@ -54,6 +54,11 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(rest, 'смотри')
         self.assertEqual(unknown, ['https://example.com/live'])
 
+    def test_multiline_text_keeps_newlines(self):
+        text = 'Первая   строка\nhttps://youtu.be/abc\nВторая\t\tстрока'
+        _, rest, _ = max_post.split_message(text)
+        self.assertEqual(rest, 'Первая строка\n\nВторая строка')
+
 
 class KeyboardTests(unittest.TestCase):
     def test_three_links_match_channel_layout(self):
