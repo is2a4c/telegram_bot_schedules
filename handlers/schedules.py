@@ -493,24 +493,6 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
         return
 
     retire_polls = []
-    async with answer_lock:
-        rows_now = db.assignments_of(s["id"])
-        current_assignment = next(
-            (a for a in rows_now if a["role"] == role_key and a["kind"] == kind and a["slot"] == slot),
-            None,
-        )
-        if pid:
-            person = db.get_person(pid)
-            if not person or person["team_id"] != team_id or not person["active"]:
-                invalid_reason = "Человек выключен из расписания или больше не в команде"
-            else:
-                invalid_reason = None
-            if invalid_reason:
-                pass
-        else:
-            person = None
-            invalid_reason = None
-
     # Все проверки и запись — одним синхронным блоком под локом (без сети внутри)
     async with answer_lock:
         rows_now = db.assignments_of(s["id"])

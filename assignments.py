@@ -594,18 +594,6 @@ async def _close_stale_polls(schedule_id: int):
         await _close_poll(p)
 
 
-async def _close_losing_polls(
-    sched, role_key: str, winner_id: int,
-    winner_poll_id: Optional[int] = None, target_assignment_id: Optional[int] = None,
-):
-    for p in db.polls_of_schedule(sched["id"]):
-        if p["status"] != "pending" or p["id"] == winner_poll_id:
-            continue
-        if (p["person_id"] == winner_id
-                or (target_assignment_id is not None and p["assignment_id"] == target_assignment_id)
-                or (target_assignment_id is None and p["role"] == role_key)):
-            db.set_poll_status(p["id"], "closed")
-            await _retire_poll_messages(p)
 
 
 async def ask_next_replacement(
@@ -1031,17 +1019,6 @@ def _pick_poll_target(poll):
     return None
 
 
-async def _apply_poll_yes(poll, cb: CallbackQuery):
-    """Вызов общей логики ответа «да» на опрос."""
-    original = cb.data
-    try:
-        cb.data = f"bq:{poll['id']}:yes"
-        await on_poll_answer(cb)
-    finally:
-        try:
-            cb.data = original
-        except Exception:
-            pass
 
 
 # ---------- кнопки в посте расписания («Могу служить» / «Могу на уборку») ----------
