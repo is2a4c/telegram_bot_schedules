@@ -81,7 +81,7 @@ def card_text(team_id: int, iso: str, full: bool = True) -> str:
             "Места можно и забронировать заранее."
         )
     body = esc(scheduler.render(s["id"], draft=True))
-    rows = [a for a in db.assignments_of(s["id"]) if a["kind"] != "clean"]
+    rows = [a for a in db.assignments_of(s["id"]) if a["kind"] in {"responsible", "trainee"}]
     people_rows = [a for a in rows if a["person_id"]]
     confirmed = sum(1 for a in people_rows if a["status"] == "confirmed")
     vacant = sum(1 for a in rows if a["status"] == "vacant")
@@ -97,7 +97,7 @@ def card_text(team_id: int, iso: str, full: bool = True) -> str:
     legend = (
         f"\nСтатус: {status_label}. Подтвердили: <b>{confirmed}</b>, ждут ответа: {waiting}, пусто: {vacant}.\n"
         "<i>✅ подтвердил · ⏳ ждёт · ⚠️ пусто · 🔒 бронь. Люди без лички с ботом видят себя в посте "
-        "и могут подтвердить кнопкой «🙋 Могу служить» под ним.</i>"
+        "и могут откликнуться кнопкой «🙋 Могу участвовать» под ним.</i>"
     )
     return f"{head}\n<pre>{body}</pre>{legend}"
 
@@ -143,7 +143,7 @@ async def cb_edit_description(cb: CallbackQuery, state: FSMContext):
     await state.update_data(team_id=team_id, iso=iso)
     await safe_edit(
         cb,
-        "Пришли описание к расписанию (например детали для служащих, до 1500 знаков). «очистить» — убрать.",
+        "Пришли описание к расписанию (например детали организации, до 1500 знаков). «очистить» — убрать.",
         kb.cancel_to(f"sc:{iso}:{team_id}"),
     )
     await cb.answer()
@@ -171,9 +171,9 @@ async def on_schedule_description(message: Message, state: FSMContext):
 
 
 def _parse_kind(raw: str):
-    return {"r": "responsible", "t": "trainee", "c": "clean"}.get(
-        raw, raw if raw in {"responsible", "trainee", "clean"} else None
-    )
+    return {"r": "responsible", "t": "trainee"}.get(raw, raw if raw in {"responsible", "trainee"} else None)
+
+
 
 
 @router.callback_query(F.data.startswith("mk:"))
@@ -196,7 +196,7 @@ async def cb_make(cb: CallbackQuery, state: FSMContext):
         await sync_published_schedule(sid)
         vacant_titles = [
             r.title for r in db.roles_for_team(team_id)
-            if r.key != db.CLEAN_ROLE_KEY and any(
+            if not r.combine and any(
                 a["role"] == r.key and a["kind"] == "responsible" and a["status"] == "vacant"
                 for a in db.assignments_of(sid)
             )
@@ -304,7 +304,7 @@ async def open_sheet(cb: CallbackQuery, team_id: int, iso: str):
     if sched["sheet_message_id"] and sched["sheet_chat_id"]:
         ok = await sync_service_sheet(sid)
         if ok:
-            await _notify_cb_user(cb, "Лист служения уже открыт ниже — он обновляется сам при каждом изменении.")
+            await _notify_cb_user(cb, "Лист уже открыт ниже — он обновляется сам при каждом изменении.")
             return
     text = scheduler.service_sheet_text(sid)
     target_chat = getattr(getattr(cb.message, "chat", None), "id", None) or cb.from_user.id
@@ -333,7 +333,7 @@ async def cb_delete(cb: CallbackQuery, state: FSMContext):
             cb,
             f"Удалить расписание на <b>{scheduler.human_date(iso)}</b>?\n\n"
             "Ответы людей будут сброшены, а опубликованный пост в чате — удалён. "
-            "Автопилот соберёт это служение заново, пока оно ближайшее.",
+            "Автопилот соберёт расписание на эту дату заново, пока она ближайшая.",
             kb.schedule_delete_confirm(team_id, iso),
         )
         await cb.answer()
@@ -493,8 +493,8 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
         return
 
     retire_polls = []
-    # Все проверки и запись — одним синхронным блоком под локом (без сети внутри)
     async with answer_lock:
+        combine_keys = {r.key for r in db.roles_for_team(team_id) if r.combine}
         rows_now = db.assignments_of(s["id"])
         current_assignment = next(
             (a for a in rows_now if a["role"] == role_key and a["kind"] == kind and a["slot"] == slot),
@@ -506,12 +506,10 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
             person = db.get_person(pid)
             if not person or person["team_id"] != team_id or not person["active"]:
                 error = "Этого человека нет в активном ростере команды"
-        if error is None and pid and pid != was:
+        if error is None and pid and pid != was and role_key not in combine_keys:
             conflict = busy_conflict(s, role_key, pid, except_id=current_assignment["id"] if current_assignment else None)
             if conflict:
                 error = conflict
-        if error is None and pid == 0 and current_assignment is None:
-            error = None
 
         if error:
             action_kind = "error"
@@ -522,7 +520,6 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
             action_kind = "empty"
             payload = None
         elif pid == was:
-            # Тот же человек: статус и бронь не сбрасываем, повторный вопрос не шлём
             action_kind = "same"
             payload = current_assignment
         else:
@@ -531,19 +528,15 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
                 db.add_signal("manual_remove", was, role_key, iso)
             db.add_signal("manual_add", pid, role_key, iso)
             db.remove_decline(s["id"], pid, role_key)
-            # Снимаем человека с других pending-слотов этой даты и его стажёрской строки при повышении
-            for old in rows_now:
-                if old["person_id"] == pid and old["id"] != (current_assignment["id"] if current_assignment else -1):
-                    other_combine = old["kind"] == "clean"
-                    if kind == "responsible" and old["kind"] == "trainee":
-                        other_combine = False
-                    if (old["status"] == "pending" and not other_combine) or (kind == "responsible" and old["kind"] == "trainee"):
-                        db.vacate_assignment(old["id"])
+            if role_key not in combine_keys:
+                for old in rows_now:
+                    if old["person_id"] == pid and old["role"] not in combine_keys and old["id"] != (current_assignment["id"] if current_assignment else -1):
+                        if old["status"] == "pending" or (kind == "responsible" and old["kind"] == "trainee"):
+                            db.vacate_assignment(old["id"])
             placed = db.place_person(
                 s["id"], role_key, slot, pid, "pending",
                 kind=kind, reserved=keep_reserved, source="curator",
             )
-            # Закрываем чужие открытые предложения на этот слот
             for p in db.polls_of_schedule(s["id"]):
                 if p["status"] == "pending" and current_assignment and p["assignment_id"] == current_assignment["id"] and p["person_id"] != pid:
                     db.set_poll_status(p["id"], "closed")
@@ -556,7 +549,6 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
         return
 
     await cb.answer("Готово")
-    # После ответа на callback — сеть, вопросы, синхронизация поста
     for p in retire_polls:
         await _retire_poll_messages(p)
 
@@ -575,7 +567,7 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
     aid = payload[0]
     await close_person_poll(s["id"], role_key, pid, kind)
     ok = await ask_person(aid)
-    if role_key != db.CLEAN_ROLE_KEY and kind != "clean":
+    if role_key not in combine_keys:
         await close_role_polls_if_staffed(s["id"], role_key)
     await sync_published_schedule(s["id"])
     await sync_service_sheet(s["id"])
@@ -583,11 +575,14 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
     if ok:
         await _notify_cb_user(cb, f"Поставил {esc(person['name'])} и отправил вопрос в личку — пост обновлён.")
     else:
-        await _notify_cb_user(cb, 
+        await _notify_cb_user(
+            cb,
             f"Поставил {esc(person['name'])} в слот — человек уже виден в посте расписания. "
-            "В личку написать не удалось: пусть нажмёт «🙋 Могу служить» под постом или подтверди его "
+            "В личку написать не удалось: пусть нажмёт «🙋 Могу участвовать» под постом или подтверди его "
             "кнопкой «✅ Подтвердить текущего человека» в этом слоте."
         )
+
+
 
 
 def can_add_trainee(team_id: int, role_key: str, schedule_id: int, user_id: int) -> bool:
@@ -601,6 +596,7 @@ def can_add_trainee(team_id: int, role_key: str, schedule_id: int, user_id: int)
 
 
 @router.callback_query(F.data.startswith("ta:"))
+@router.callback_query(F.data.startswith("ta:"))
 async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
     _, iso, role_key = parts[:3]
@@ -610,8 +606,12 @@ async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
     )
     if team_id is None:
         return
-    if not db.role_by_key(team_id, role_key) or role_key == db.CLEAN_ROLE_KEY:
-        await cb.answer("Этой роли больше нет или это уборка", show_alert=True)
+    role = db.role_by_key(team_id, role_key)
+    if not role:
+        await cb.answer("Этой роли больше нет", show_alert=True)
+        return
+    if role.combine:
+        await cb.answer("У совмещаемой роли нет стажёров — добавь участника обычной заменой", show_alert=True)
         return
     s = db.get_schedule(team_id, iso)
     if not s or date_cls.fromisoformat(s["date"]) < local_now().date():
@@ -620,7 +620,7 @@ async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
     if not can_add_trainee(team_id, role_key, s["id"], cb.from_user.id):
         await cb.answer("Добавлять стажёров может ответственный или куратор", show_alert=True)
         return
-    busy = {a["person_id"] for a in db.assignments_of(s["id"]) if a["person_id"] and a["kind"] != "clean" and a["status"] in {"pending", "confirmed"}}
+    busy = db.busy_people(s["id"])
     candidates = scheduler.rank_candidates(
         team_id, role_key, s["date"], busy, db.declined_people(s["id"]), mastery="trainee",
     )
@@ -633,6 +633,9 @@ async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
+
+
+@router.callback_query(F.data.startswith("tp:"))
 @router.callback_query(F.data.startswith("tp:"))
 async def cb_add_trainee_person(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
@@ -648,43 +651,46 @@ async def cb_add_trainee_person(cb: CallbackQuery, state: FSMContext):
     except ValueError:
         await cb.answer("Некорректный человек", show_alert=True)
         return
+    role = db.role_by_key(team_id, role_key)
     s = db.get_schedule(team_id, iso)
-    if not s or not db.role_by_key(team_id, role_key) or date_cls.fromisoformat(s["date"]) < local_now().date():
-        await cb.answer("Этого расписания уже нет или дата прошла", show_alert=True)
+    if not s or not role or role.combine or date_cls.fromisoformat(s["date"]) < local_now().date():
+        await cb.answer("Этого расписания уже нет, дата прошла или роль не принимает стажёров", show_alert=True)
         return
     if not can_add_trainee(team_id, role_key, s["id"], cb.from_user.id):
         await cb.answer("Нет доступа", show_alert=True)
         return
     person = db.get_person(pid)
-    busy = {a["person_id"] for a in db.assignments_of(s["id"]) if a["person_id"] and a["kind"] != "clean" and a["status"] in {"pending", "confirmed"}}
+    busy = db.busy_people(s["id"])
     if not person or person["team_id"] != team_id or pid in busy:
-        await cb.answer("Этот человек уже занят на служении или не из команды", show_alert=True)
+        await cb.answer("Этот человек уже занят на этот день или не из команды", show_alert=True)
         return
     async with answer_lock:
         slot = db.next_free_slot(s["id"], role_key, kind="trainee")
-        db.place_person(
+        placed = db.place_person(
             s["id"], role_key, slot, pid, "pending",
             kind="trainee", reserved=False, source="curator",
         )
-        row = next(
-            a for a in db.assignments_of(s["id"])
-            if a["role"] == role_key and a["kind"] == "trainee" and a["slot"] == slot
-        )
-    await ask_person(row["id"])
+        row_id = placed["id"]
+    await ask_person(row_id)
     await sync_published_schedule(s["id"])
     await sync_service_sheet(s["id"])
     await show_card(cb, team_id, iso)
-    await cb.answer("Добавил стажёра (защищён от автоочистки)")
+    await cb.answer("Добавил стажёра")
+
+
 
 
 def reservation_candidates(team_id: int, iso: str, role_key: str, slot: int) -> list:
     s = db.get_schedule(team_id, iso)
     rows = db.assignments_of(s["id"]) if s else []
     others = [a for a in rows if not (a["role"] == role_key and a["kind"] == "responsible" and a["slot"] == slot)]
+    combine_keys = {r.key for r in db.roles_for_team(team_id) if r.combine}
     busy = {a["person_id"] for a in others
-            if a["person_id"] and a["kind"] != "clean" and a["status"] in {"pending", "confirmed"}}
+            if a["person_id"] and a["role"] not in combine_keys and a["status"] in {"pending", "confirmed"}}
     same_role = {a["person_id"] for a in others if a["role"] == role_key and a["person_id"]}
     return scheduler.rank_candidates(team_id, role_key, iso, busy, same_role)
+
+
 
 
 @router.callback_query(F.data.startswith("brm:"))
@@ -702,13 +708,14 @@ async def cb_booking_menu(cb: CallbackQuery, state: FSMContext):
     await safe_edit(
         cb,
         "<b>🔒 Бронь мест на будущее</b>\n"
-        "Выбери служение — бронь сохранится и попадёт в сборку, когда этот день станет ближайшим. "
+        "Выбери дату — бронь сохранится и попадёт в сборку, когда этот день станет ближайшим. "
         "Сам бот будущие даты не пересобирает.",
         kb.booking_dates_menu(team_id),
     )
     await cb.answer()
 
 
+@router.callback_query(F.data.startswith("br:") | F.data.startswith("bs:") | F.data.startswith("bp:"))
 @router.callback_query(F.data.startswith("br:") | F.data.startswith("bs:") | F.data.startswith("bp:"))
 async def cb_reservation(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
@@ -748,8 +755,8 @@ async def cb_reservation(cb: CallbackQuery, state: FSMContext):
     if not await require_role(cb, team_id, role_key):
         return
     role = db.role_by_key(team_id, role_key)
-    if not role or role.key == db.CLEAN_ROLE_KEY or not 0 <= slot < role.slots:
-        await cb.answer("Этого места уже нет", show_alert=True)
+    if not role or role.combine or not 0 <= slot < role.slots:
+        await cb.answer("Этого места уже нет или роль совмещаемая", show_alert=True)
         return
     candidates = reservation_candidates(team_id, iso, role_key, slot)
     if action == "bs":
@@ -762,7 +769,6 @@ async def cb_reservation(cb: CallbackQuery, state: FSMContext):
         await cb.answer()
         return
 
-    # action == "bp"
     s = db.get_schedule(team_id, iso)
     current = next(
         (a for a in db.assignments_of(s["id"])
@@ -795,8 +801,9 @@ async def cb_reservation(cb: CallbackQuery, state: FSMContext):
     await close_person_poll(sid, role_key, pid)
     if s and s["status"] not in {"draft", "reserved"} and status == "pending":
         await ask_person(aid)
-    if role_key != db.CLEAN_ROLE_KEY:
-        await close_role_polls_if_staffed(sid, role_key)
+    await close_role_polls_if_staffed(sid, role_key)
     await show_card(cb, team_id, iso)
     await sync_published_schedule(sid)
     await cb.answer("Место забронировано")
+
+

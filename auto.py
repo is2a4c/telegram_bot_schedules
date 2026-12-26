@@ -129,16 +129,16 @@ def _previous_month(today) -> tuple[str, str, str, int]:
 def _report_text(stats: dict, month: int, team_name: str) -> str:
     lines = [
         f"📊 <b>{esc(team_name)}</b> — итоги за {MONTHS_NOM[month - 1]}",
-        f"Служений: {stats['schedules']} · вакансий: {stats['vacant']}",
+        f"Событий: {stats['schedules']} · незакрытых мест: {stats['vacant']}",
     ]
     if stats["served"]:
-        lines += ["", "<b>Служили:</b>"]
+        lines += ["", "<b>Участвовали в основных ролях:</b>"]
         for row in stats["served"][:15]:
             lines.append(f"• {esc(row['name'])} — {row['n']}")
         if len(stats["served"]) > 15:
             lines.append(f"… и ещё {len(stats['served']) - 15}")
     else:
-        lines += ["", "Подтверждённых служений за месяц нет."]
+        lines += ["", "Подтверждённых участий за месяц нет."]
     if stats["declined"]:
         lines += ["", "<b>Отказы:</b>"]
         for row in stats["declined"][:8]:
@@ -149,10 +149,10 @@ def _report_text(stats: dict, month: int, team_name: str) -> str:
         names = ", ".join(esc(n) for n in stats["unserved"][:10])
         tail = (f" и ещё {len(stats['unserved']) - 10}"
                 if len(stats["unserved"]) > 10 else "")
-        lines += ["", f"Без служений: {len(stats['unserved'])} — {names}{tail}"]
+        lines += ["", f"Не участвовали: {len(stats['unserved'])} — {names}{tail}"]
     if stats["served"]:
         counts = [row["n"] for row in stats["served"]]
-        lines.append(f"\nРазброс нагрузки: {min(counts)}–{max(counts)} служений.")
+        lines.append(f"\nРазброс нагрузки: {min(counts)}–{max(counts)} событий.")
     return "\n".join(lines)
 
 

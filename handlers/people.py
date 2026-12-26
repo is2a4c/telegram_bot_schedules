@@ -42,7 +42,7 @@ WHO_HELP = (
 
 ROSTER_TEXT = (
     "<b>Кто в команде</b>\nВыбери человека, чтобы назначить роли.\n"
-    "<i>🌱 — стажёр · ⏳ N — не служил N последних служений (выше в приоритете)</i>"
+    "<i>🌱 — стажёр · ⏳ N — не участвовал N последних событий (выше в приоритете)</i>"
 )
 
 
@@ -81,15 +81,15 @@ def person_text(person_id: int) -> str:
     status = "" if p["active"] else "\n🚫 Временно не ставим в расписание."
     gap = db.service_gaps(p["team_id"], local_now().date().isoformat()).get(person_id, 0)
     rest = (
-        f"⏳ Не служил: <b>{gap}</b> {scheduler.services_word(gap)} подряд"
-        if gap else "⏳ В очереди после тех, кто не служил дольше."
+        f"⏳ Не участвовал: <b>{gap}</b> {scheduler.services_word(gap)} подряд"
+        if gap else "⏳ В очереди после тех, кто не участвовал дольше."
     )
     return (
         f"<b>{esc(kb.label(p))}</b>\n<code>{p['tg_id'] or 'нет tg id'}</code>{status}\n\n"
         f"{rest}\n\n"
-        "Жми на служение, чтобы переключить: <b>—</b> → <b>ответственный</b> → "
+        "Жми на роль, чтобы переключить: <b>—</b> → <b>ответственный</b> → "
         "<b>стажёр</b> → <b>—</b>.\n"
-        "<i>Стажёр прикрепляется к ответственному и не назначается самостоятельно. "
+        "<i>Стажёр учится у ответственного и повышается, когда не хватает ответственных. "
         "Одновременно человек может обучаться только в одной роли.</i>"
     )
 
@@ -289,7 +289,7 @@ async def on_add_input(message: Message, state: FSMContext):
             "пока он не нажмёт «Старт» у бота."
         )
     await message.answer(
-        f"Добавил: <b>{esc(p['name'])}</b>{hint}\n\nТеперь отметь служения.",
+        f"Добавил: <b>{esc(p['name'])}</b>{hint}\n\nТеперь отметь роли.",
         reply_markup=person_kb(pid, team_id, message.from_user.id),
     )
 
@@ -312,7 +312,7 @@ async def cb_delete_person(cb: CallbackQuery):
         return
     await cb.message.edit_text(
         f"Удалить <b>{esc(p['name'])}</b> из команды?\n\n"
-        "Он исчезнет из будущих расписаний вместе со своими служениями.\n"
+        "Он исчезнет из будущих расписаний вместе со своими назначениями.\n"
         "<i>Если это временно — лучше «🚫 Выключить», тогда история сохранится.</i>",
         reply_markup=kb.delete_confirm(pid),
     )

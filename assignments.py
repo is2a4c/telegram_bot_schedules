@@ -42,15 +42,12 @@ answer_lock = asyncio.Lock()
 _poll_lock = asyncio.Lock()
 _send_poll_lock = asyncio.Lock()
 _publish_lock = asyncio.Lock()
-CLEAN_KEY = db.CLEAN_ROLE_KEY
 
 _POSITIVE_WORDS = {
     "да", "+", "подтверждаю", "смогу", "ок", "ok", "хорошо", "могу", "подтверждаю✅", "👍", "✅",
 }
 
 
-def _is_clean_row(a) -> bool:
-    return a["kind"] == "clean" or a["role"] == CLEAN_KEY
 
 
 def _role_title(team_id: int, role_key: str) -> str:
@@ -59,9 +56,9 @@ def _role_title(team_id: int, role_key: str) -> str:
 
 
 def _question_title(a) -> str:
-    if _is_clean_row(a):
-        return "Уборка после служения"
     return _role_title(a["team_id"], a["role"])
+
+
 
 
 async def _cb_answer(cb: CallbackQuery, text: Optional[str] = None, show_alert: bool = False):
@@ -116,15 +113,13 @@ def _cancel_only_markup(assignment_id: int) -> InlineKeyboardMarkup:
 
 def published_schedule_markup(schedule_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🙋 Могу служить", callback_data=f"pub:join:{schedule_id}"),
-        InlineKeyboardButton(text="🧹 Могу на уборку", callback_data=f"pub:clean:{schedule_id}"),
+        InlineKeyboardButton(text="🙋 Могу участвовать", callback_data=f"pub:join:{schedule_id}"),
     ]])
 
 
 def _max_schedule_buttons(schedule_id: int) -> list:
     return [[
-        {"type": "callback", "text": "🙋 Могу служить", "payload": f"pub:join:{schedule_id}"},
-        {"type": "callback", "text": "🧹 Могу на уборку", "payload": f"pub:clean:{schedule_id}"},
+        {"type": "callback", "text": "🙋 Могу участвовать", "payload": f"pub:join:{schedule_id}"},
     ]]
 
 
@@ -195,7 +190,9 @@ async def _ask_person(assignment_id: int) -> bool:
     if (not a or not a["person_id"] or a["status"] != "pending"
             or a["asked_at"] or a["date"] < today_iso()):
         return False
-    if (a["kind"] == "trainee" and not a["reserved"]
+    role_obj = db.role_by_key(a["team_id"], a["role"])
+    is_combine = bool(role_obj and role_obj.combine)
+    if (a["kind"] == "trainee" and not a["reserved"] and not is_combine
             and _needs_responsible_backup(a["schedule_id"], a["person_id"])):
         return False
     if not sending_allowed():
@@ -208,7 +205,6 @@ async def _ask_person(assignment_id: int) -> bool:
             db.mark_asked(assignment_id, local_now().isoformat(timespec="seconds"), existing_poll["message_id"])
             db.forget_deferred_question(assignment_id)
             return True
-        # Опрос создан ночью и ещё не ушёл: пробуем отправить его, не выставляя ложный asked_at
         if await send_poll(existing_poll["id"]):
             poll_now = db.get_poll(existing_poll["id"])
             db.mark_asked(assignment_id, local_now().isoformat(timespec="seconds"), poll_now["message_id"])
@@ -222,10 +218,10 @@ async def _ask_person(assignment_id: int) -> bool:
         _warn_curator_once(
             f"no_tg_warn:{assignment_id}:{a['person_id']}",
             a["team_id"],
-            f"ℹ️ {esc(a['name'])} назначен на «{_question_title(a)}» ({scheduler.human_date(a['date'])}), "
-            "но Telegram у бота для него не привязан — в личку я не пишу. "
-            "Он может откликнуться кнопкой «🙋 Могу служить» прямо под постом расписания.",
-            role=a["role"] if a["kind"] != "clean" else None,
+            f"ℹ️ {esc(a['name'])} добавлен(а) в расписание на «{_question_title(a)}» ({scheduler.human_date(a['date'])}), "
+            "но Telegram у бота для него не привязан — в личку написать не могу. "
+            "Откликнуться можно кнопкой «🙋 Могу участвовать» прямо под постом расписания.",
+            role=None if is_combine else a["role"],
         )
         return False
 
@@ -239,8 +235,8 @@ async def _ask_person(assignment_id: int) -> bool:
             f"blocked_dm:{assignment_id}:{a['person_id']}",
             a["team_id"],
             f"⚠️ {esc(a['name'])} закрыл(а) бота в личке — вопрос в личку не дошёл. "
-            "Он может ответить кнопкой под постом расписания в чате или напиши ему лично.",
-            role=a["role"] if a["kind"] != "clean" else None,
+            "Можно ответить кнопкой под постом расписания в чате.",
+            role=None if is_combine else a["role"],
         )
         return False
     except Exception as e:
@@ -253,6 +249,8 @@ async def _ask_person(assignment_id: int) -> bool:
     return True
 
 
+
+
 async def ask_person(assignment_id: int) -> bool:
     async with _question_lock:
         return await _ask_person(assignment_id)
@@ -260,21 +258,21 @@ async def ask_person(assignment_id: int) -> bool:
 
 def _invitation_text(team_id: int, role_key: str, kind: str, iso_date: str, person_id: int) -> str:
     human = scheduler.human_date(iso_date)
-    if kind == "clean" or role_key == CLEAN_KEY:
-        return (
-            f"Приглашаю тебя помочь на уборку после служения {human}. "
-            "Уборка после основного служения — получится помочь? Ответь кнопкой:"
-        )
     role = db.role_by_key(team_id, role_key)
     title = role.title if role else role_key
-    role_name = title[:1].lower() + title[1:]
-    who = "стажёром" if kind == "trainee" else "ответственным"
-    text = (
-        f"Ты назначен {who} за {esc(role_name)} на {human}. "
-        "Подтверди участие, если сможешь."
-    )
-    gap_text = scheduler.missed_services_text(db.service_gaps(team_id, iso_date).get(person_id, 0))
-    return f"{text} {gap_text}" if gap_text else text
+    if role and role.combine:
+        text = f"Приглашаю на «{esc(title)}» {human} — дополнительная роль, совместимая с другими. Сможешь?"
+    else:
+        if kind == "trainee":
+            text = f"Ты назначен стажёром на «{esc(title)}» ({human}). Подтверди участие, если сможешь."
+        else:
+            text = f"Ты назначен ответственным за {esc(title.lower())} на {human}. Подтверди участие, если сможешь."
+    if not (role and role.combine):
+        gap_text = scheduler.missed_services_text(db.service_gaps(team_id, iso_date).get(person_id, 0))
+        return f"{text} {gap_text}" if gap_text else text
+    return text
+
+
 
 
 def poll_keyboard(poll_id: int) -> InlineKeyboardMarkup:
@@ -285,8 +283,6 @@ def poll_keyboard(poll_id: int) -> InlineKeyboardMarkup:
 
 
 def _poll_target_open(poll) -> bool:
-    if poll["kind"] == "clean" or poll["role"] == CLEAN_KEY:
-        return True
     if poll["assignment_id"]:
         target = db.get_assignment(poll["assignment_id"])
         return bool(
@@ -299,6 +295,8 @@ def _poll_target_open(poll) -> bool:
         a["role"] == poll["role"] and a["kind"] == "trainee" and a["status"] == "pending"
         for a in db.assignments_of(poll["schedule_id"])
     )
+
+
 
 
 async def _send_poll_inner(poll_id: int) -> bool:
@@ -382,7 +380,8 @@ async def offer_candidate(
         sched = db.get_schedule_by_id(schedule_id)
         if not sched or sched["date"] < today_iso():
             return False
-        if role_key != CLEAN_KEY and kind != "clean" and person_id in db.declined_people(schedule_id):
+        role = db.role_by_key(sched["team_id"], role_key)
+        if person_id in db.declined_people(schedule_id) and not (role and role.combine):
             return False
         rows = db.assignments_of(schedule_id)
         target = (
@@ -396,12 +395,9 @@ async def offer_candidate(
         )
         if not target or target["status"] not in {"pending", "vacant"}:
             return False
-        role = db.role_by_key(sched["team_id"], role_key)
         for a in rows:
             if not (a["person_id"] == person_id and a["id"] != target["id"]
                     and (a["status"] == "confirmed" or a["reserved"])):
-                continue
-            if a["kind"] == "clean" or kind == "clean":
                 continue
             if a["role"] == role_key:
                 return False
@@ -432,6 +428,8 @@ async def offer_candidate(
         return bool(fresh_poll and fresh_poll["status"] == "pending")
 
 
+
+
 async def escalate_silent_assignments(
     now: Optional[datetime] = None, schedule_id: Optional[int] = None
 ) -> int:
@@ -442,10 +440,12 @@ async def escalate_silent_assignments(
     rows = db.pending_escalations(silent_before, today_iso(), schedule_id)
     sent = 0
     for a in rows:
+        role_obj = db.role_by_key(a["team_id"], a["role"])
+        is_combine = bool(role_obj and role_obj.combine)
         try:
             await send_with_retry(
                 a["tg_id"],
-                f"Напоминаю: ты назначен на {scheduler.human_date(a['date'])}. "
+                f"Напоминаю про расписание на {scheduler.human_date(a['date'])} — «{esc(_role_title(a['team_id'], a['role']))}». "
                 "Подтверди участие, если сможешь.",
                 reply_markup=kb.ask_keyboard(a["id"]),
             )
@@ -453,10 +453,11 @@ async def escalate_silent_assignments(
             log.warning("не отправил эскалацию %s: %s", a["id"], e)
             continue
         db.mark_escalated(a["id"], now.isoformat(timespec="seconds"))
+        combine_keys = {r.key for r in db.roles_for_team(a["team_id"]) if r.combine}
         busy = {
             row["person_id"] for row in db.assignments_of(a["schedule_id"])
             if row["person_id"] and row["id"] != a["id"]
-            and row["status"] in {"pending", "confirmed"} and row["kind"] != "clean"
+            and row["status"] in {"pending", "confirmed"} and row["role"] not in combine_keys
         }
         candidates = scheduler.rank_candidates(
             a["team_id"], a["role"], a["date"], busy,
@@ -472,10 +473,12 @@ async def escalate_silent_assignments(
             markup=kb.offer_candidates(
                 a["id"], a["role"], a["kind"], candidates, a["date"], a["team_id"]
             ),
-            role=a["role"] if a["kind"] != "clean" else None,
+            role=None if is_combine else a["role"],
         )
         sent += 1
     return sent
+
+
 
 
 @router.callback_query(F.data.startswith("of:"))
@@ -504,10 +507,14 @@ async def cb_offer_candidate(cb: CallbackQuery):
 
 
 def _clear_provisional(sched, person_id: int, keep_assignment_id: int) -> list:
+    target = db.get_assignment(keep_assignment_id)
+    target_role = db.role_by_key(sched["team_id"], target["role"]) if target else None
+    if target_role and target_role.combine:
+        return []
     cleared = []
     for a in db.assignments_of(sched["id"]):
         if (a["id"] != keep_assignment_id and a["person_id"] == person_id
-                and a["status"] == "pending" and not a["reserved"] and not _is_clean_row(a)):
+                and a["status"] == "pending" and not a["reserved"]):
             role = db.role_by_key(sched["team_id"], a["role"])
             if role and role.combine:
                 continue
@@ -518,25 +525,28 @@ def _clear_provisional(sched, person_id: int, keep_assignment_id: int) -> list:
     return cleared
 
 
+
+
 def busy_conflict(sched, role_key: str, person_id: int,
                   except_id: Optional[int] = None) -> Optional[str]:
-    if role_key == CLEAN_KEY:
-        return None
     target_role = db.role_by_key(sched["team_id"], role_key)
+    if target_role and target_role.combine:
+        return None
+    combine_keys = {r.key for r in db.roles_for_team(sched["team_id"]) if r.combine}
     for a in db.assignments_of(sched["id"]):
-        if _is_clean_row(a) or a["person_id"] != person_id or a["id"] == except_id:
+        if a["role"] in combine_keys or a["person_id"] != person_id or a["id"] == except_id:
             continue
         if a["status"] != "confirmed" and not a["reserved"]:
             continue
         if a["role"] == role_key:
-            return "Ты уже занят(а) другим служением в этот день."
-        if target_role and target_role.combine:
-            continue
+            return "Ты уже занят(а) в другом слоте этой даты."
         other_role = db.role_by_key(sched["team_id"], a["role"])
         if other_role and other_role.combine:
             continue
-        return "Ты уже занят(а) другим служением в этот день."
+        return "Ты уже занят(а) в другом слоте этой даты."
     return None
+
+
 
 
 async def _retire_poll_messages_except(poll, keep_mid=None):
@@ -573,13 +583,13 @@ async def close_person_poll(schedule_id: int, role_key: str, person_id: int, kin
 
 
 async def close_role_polls_if_staffed(schedule_id: int, role_key: str):
-    if role_key == CLEAN_KEY:
-        return
     if scheduler.open_slots(schedule_id, role_key):
         return
     for p in db.polls_of_schedule(schedule_id):
         if p["role"] == role_key and p["kind"] == "responsible" and p["status"] == "pending":
             await _close_poll(p)
+
+
 
 
 async def _close_stale_polls(schedule_id: int):
@@ -599,20 +609,21 @@ async def _close_stale_polls(schedule_id: int):
 async def ask_next_replacement(
     schedule_id: int, role_key: str, slot: int, kind: str = "responsible"
 ) -> bool:
-    if role_key == CLEAN_KEY or kind == "clean":
-        return False
     sched = db.get_schedule_by_id(schedule_id)
     if not sched or sched["date"] < today_iso():
         return False
+    role_obj = db.role_by_key(sched["team_id"], role_key)
+    is_combine = bool(role_obj and role_obj.combine)
     title = _role_title(sched["team_id"], role_key)
     human = scheduler.human_date(sched["date"])
     slot_row = db.place_person(
         schedule_id, role_key, slot, None, "vacant", kind=kind, reserved=False, source="auto"
     )
     slot_id = slot_row["id"]
+    combine_keys = {r.key for r in db.roles_for_team(sched["team_id"]) if r.combine}
     busy = {
         a["person_id"] for a in db.assignments_of(schedule_id)
-        if a["person_id"] and a["status"] in {"pending", "confirmed"} and not _is_clean_row(a)
+        if a["person_id"] and a["status"] in {"pending", "confirmed"} and a["role"] not in combine_keys
     }
     same_role = {
         a["person_id"] for a in db.assignments_of(schedule_id)
@@ -622,13 +633,14 @@ async def ask_next_replacement(
     candidates = []
     if kind == "responsible":
         candidates.extend(scheduler.rank_candidates(
-            sched["team_id"], role_key, sched["date"], busy, declined | same_role, mastery="responsible"
+            sched["team_id"], role_key, sched["date"], busy if not is_combine else same_role, declined | same_role, mastery="responsible"
         ))
-        for t in scheduler.rank_candidates(
-            sched["team_id"], role_key, sched["date"], busy, declined | same_role, mastery="trainee"
-        ):
-            if all(p["id"] != t["id"] for p in candidates):
-                candidates.append(t)
+        if not is_combine:
+            for t in scheduler.rank_candidates(
+                sched["team_id"], role_key, sched["date"], busy, declined | same_role, mastery="trainee"
+            ):
+                if all(p["id"] != t["id"] for p in candidates):
+                    candidates.append(t)
     else:
         for t in scheduler.rank_candidates(
             sched["team_id"], role_key, sched["date"], busy, declined | same_role, mastery="trainee"
@@ -648,7 +660,7 @@ async def ask_next_replacement(
             await notify_team(
                 sched["team_id"],
                 f"🔄 Ищу замену на «{esc(title)}» {human}: спрашиваю {esc(person['name'])}.",
-                role=role_key,
+                role=None if is_combine else role_key,
             )
             await sync_published_schedule(schedule_id)
             await sync_service_sheet(schedule_id)
@@ -665,19 +677,21 @@ async def ask_next_replacement(
     await notify_team(
         sched["team_id"],
         f"🚨 На «{esc(title)}» {human} больше некого спросить автоматически. "
-        "Можно поставить любого свободного человека в карточке служения.",
+        "Можно поставить любого свободного человека в карточке расписания.",
         markup=kb.open_schedule(sched["team_id"], sched["date"]),
-        role=role_key,
+        role=None if is_combine else role_key,
     )
     return False
 
 
+
+
 def _confirm_text(a, title: Optional[str] = None) -> str:
     human = scheduler.human_date(a["date"])
-    if _is_clean_row(a):
-        return f"✅ Записал: уборка после служения {human}. Спасибо!"
     role_title = title or _question_title(a)
-    return f"✅ Записал: ты служишь <b>{esc(role_title)}</b> {human}. Спасибо!"
+    return f"✅ Записал тебя: {esc(role_title)} на {human}. Спасибо!"
+
+
 
 
 def _confirm_sync_db(a: dict) -> tuple[list, list, Optional[dict]]:
@@ -704,6 +718,11 @@ def _confirm_sync_db(a: dict) -> tuple[list, list, Optional[dict]]:
     return cleared, retire, own_poll_dict
 
 
+def _is_combine_row(a) -> bool:
+    role = db.role_by_key(a["team_id"], a["role"])
+    return bool(role and role.combine)
+
+
 async def _run_confirm_tasks(assignment_id: int, cleared: list, retire_polls: list,
                              own_poll: Optional[dict], skip_message_id: Optional[int] = None):
     """Побочные действия подтверждения — выполняются уже ПОСЛЕ cb.answer()."""
@@ -722,16 +741,16 @@ async def _run_confirm_tasks(assignment_id: int, cleared: list, retire_polls: li
     await notify_team(
         fresh["team_id"],
         f"✅ {esc(fresh['name'])} подтвердил(а) «{esc(title)}» на {scheduler.human_date(fresh['date'])}.",
-        role=fresh["role"] if not _is_clean_row(fresh) else None,
+        role=fresh["role"] if not _is_combine_row(fresh) else None,
     )
-    if not _is_clean_row(fresh) and fresh["kind"] == "responsible":
+    if not _is_combine_row(fresh) and fresh["kind"] == "responsible":
         await close_role_polls_if_staffed(schedule_id, fresh["role"])
         await _ask_ready_trainees(schedule_id)
     for old in cleared:
         old_title = _role_title(old["team_id"], old["role"])
         await notify_team(
             old["team_id"],
-            f"↩️ {esc(fresh['name'])} подтвердил(а) другое служение — освободилось место "
+            f"↩️ {esc(fresh['name'])} подтвердил(а) другую роль — освободилось место "
             f"«{esc(old_title)}». Ищу замену.",
             role=old["role"],
         )
@@ -759,12 +778,12 @@ async def _run_decline_tasks(a: dict, poll: Optional[dict], skip_message_id: Opt
     await sync_published_schedule(schedule_id)
     await sync_service_sheet(schedule_id)
     title = _question_title(a)
-    await notify_team(
-        a["team_id"],
-        f"🔄 {esc(a['name'])} не может на «{esc(title)}» ({scheduler.human_date(a['date'])}). Ищу замену.",
-        role=a["role"] if not _is_clean_row(a) else None,
-    )
-    if not _is_clean_row(a):
+    if not _is_combine_row(a):
+        await notify_team(
+            a["team_id"],
+            f"🔄 {esc(a['name'])} не может на «{esc(title)}» ({scheduler.human_date(a['date'])}). Ищу замену.",
+            role=a["role"],
+        )
         await ask_next_replacement(schedule_id, a["role"], a["slot"], a["kind"])
 
 
@@ -823,12 +842,12 @@ async def on_answer(cb: CallbackQuery):
                         data_pack = (a, cleared, retire, own_poll)
         else:
             if a["status"] in {"vacant", "declined"}:
-                alert_text = "Ты уже не стоишь на этом служении"
+                alert_text = "Ты уже не стоишь в этом слоте"
                 markup_value = None
             else:
                 poll = _decline_sync_db(a)
                 human = scheduler.human_date(a["date"])
-                base_text = getattr(cb.message, "html_text", None) or "Служение"
+                base_text = getattr(cb.message, "html_text", None) or "Расписание"
                 edit_text_value = f"{base_text}\n\n❌ Понял, {human} тебя не ставим."
                 markup_value = None
                 alert_text = "Понял, снял тебя"
@@ -856,7 +875,7 @@ async def on_answer(cb: CallbackQuery):
             a = data_pack
             await sync_published_schedule(a["schedule_id"])
             await sync_service_sheet(a["schedule_id"])
-            if not _is_clean_row(a):
+            if not _is_combine_row(a):
                 await ask_next_replacement(a["schedule_id"], a["role"], a["slot"], a["kind"])
     except Exception:
         log.exception("ошибка в побочных действиях ответа на назначение %s", aid)
@@ -922,12 +941,12 @@ async def on_poll_answer(cb: CallbackQuery):
                 alert_text = "Ты уже отказался(ась) на этот вопрос"
         elif poll["date"] < today_iso():
             db.set_poll_status(poll_id, "closed")
-            alert_text = "Это служение уже прошло"
-            edit_text_value = "Это служение уже прошло."
+            alert_text = "Эта дата уже прошла"
+            edit_text_value = "Эта дата уже прошла."
         else:
             role = db.role_by_key(poll["team_id"], poll["role"])
             person = db.get_person(poll["person_id"])
-            if not role and poll["role"] != CLEAN_KEY:
+            if not role:
                 db.set_poll_status(poll_id, "closed")
                 alert_text = "Этой роли больше нет"
                 edit_text_value = "Этой роли больше нет."
@@ -989,13 +1008,13 @@ async def on_poll_answer(cb: CallbackQuery):
                         sched["team_id"],
                         f"🔄 {esc(poll_d['name'])} не может «{esc(_role_title(poll_d['team_id'], poll_d['role']))}» "
                         f"на {scheduler.human_date(poll_d['date'])}.",
-                        role=poll_d["role"] if poll_d["kind"] != "clean" else None,
+                        role=poll_d["role"],
                     )
-                    if poll_d["kind"] != "clean" and poll_d["role"] != CLEAN_KEY:
+                    if poll_d["kind"] == "responsible":
                         await ask_next_replacement(sched["id"], poll_d["role"], affected["slot"], poll_d["kind"])
                 elif not db.pending_polls_for_role(sched["id"], poll_d["role"], poll_d["kind"]):
                     for a in db.assignments_of(sched["id"]):
-                        if a["role"] == poll_d["role"] and a["kind"] == poll_d["kind"] and a["status"] == "vacant" and poll_d["kind"] != "clean":
+                        if a["role"] == poll_d["role"] and a["kind"] == poll_d["kind"] and a["status"] == "vacant" :
                             await ask_next_replacement(sched["id"], poll_d["role"], a["slot"], poll_d["kind"])
                             break
     except Exception:
@@ -1019,16 +1038,18 @@ def _pick_poll_target(poll):
     if free:
         free.sort(key=lambda a: a["slot"])
         return dict(free[0])
-    if poll["kind"] == "trainee" or poll["kind"] == "clean":
+    if poll["kind"] == "trainee":
         role_key = poll["role"]
-        next_slot = db.next_free_slot(poll["schedule_id"], role_key, kind=poll["kind"])
+        next_slot = db.next_free_slot(poll["schedule_id"], role_key, kind="trainee")
         return {"id": None, "slot": next_slot, "reserved": 0, "source": "auto"}
     return None
 
 
 
 
-# ---------- кнопки в посте расписания («Могу служить» / «Могу на уборку») ----------
+
+
+# ---------- кнопки в посте расписания ----------
 
 async def handle_schedule_callback(
     action: str,
@@ -1059,7 +1080,7 @@ def _volunteer_db(
     team_id = sched["team_id"]
     iso = sched["date"]
     if iso < today_iso():
-        return "Это служение уже прошло — подожди следующий пост расписания.", None
+        return "Эта дата уже прошла — подожди следующий пост расписания.", None
 
     person = None
     if platform == "tg" and tg_id is not None:
@@ -1078,7 +1099,6 @@ def _volunteer_db(
                 db.update_identity(person["id"], full_name, username)
                 person = db.get_person(person["id"])
     else:
-        # MAX: сопоставляем по @username или единственному точному имени в команде (tg_id TG не трогаем)
         uname = (username or "").lstrip("@").lower()
         people = db.all_people(team_id)
         if uname:
@@ -1094,73 +1114,95 @@ def _volunteer_db(
             "после этого эта кнопка сразу поставит тебя в расписание."
         ), None
     if not person["active"]:
-        return "Ты сейчас отмечен как неактивный(ая) в ростере — уточни у куратора.", None
+        return "Ты сейчас выключен(а) из активного ростера — уточни у куратора.", None
 
     human = scheduler.human_date(iso)
     if action == "clean":
-        return _clean_join_db(sched, person, human)
+        return _combine_join_db(sched, person, human)
     return _media_join_db(sched, person, human)
 
 
-def _clean_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
-    team_id, schedule_id, iso = sched["team_id"], sched["id"], sched["date"]
-    rows = db.assignments_of(schedule_id)
-    existing = next(
-        (a for a in rows if a["kind"] == "clean" and a["person_id"] == person["id"]), None
-    )
-    already = bool(existing and existing["status"] == "confirmed")
-    aid = None
-    old_message_id = None
-    if not already:
-        if existing:
-            db.place_person(schedule_id, CLEAN_KEY, existing["slot"], person["id"], "confirmed", kind="clean", reserved=bool(existing["reserved"]), source="curator")
-            aid = existing["id"]
-            old_message_id = existing["message_id"]
-        else:
-            vacant_slot = next(
-                (a["slot"] for a in rows if a["kind"] == "clean" and not a["person_id"]), None
-            )
-            slot = vacant_slot if vacant_slot is not None else db.next_free_slot(schedule_id, CLEAN_KEY, kind="clean")
-            placed = db.place_person(schedule_id, CLEAN_KEY, slot, person["id"], "confirmed", kind="clean", reserved=False, source="curator")
-            aid = placed["id"]
-        db.add_signal("confirm", person["id"], CLEAN_KEY, iso)
-        db.remove_decline(schedule_id, person["id"], CLEAN_KEY)
-        db.forget_deferred_question(aid)
-        db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
-        reply = f"🧹 Записал тебя на уборку после служения {human} — уже в посте!"
-    else:
-        clean_row = existing
-        aid = clean_row["id"] if clean_row else None
-        reply = "🧹 Ты уже в списке уборки на это служение — спасибо!"
 
+
+def _combine_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
+    """Поддержка старых кнопок pub:clean: ставит или подтверждает человека на свободную combine-роль."""
+    team_id, schedule_id = sched["team_id"], sched["id"]
+    combine_roles = [r for r in db.roles_for_team(team_id) if r.combine]
+    if not combine_roles:
+        return _media_join_db(sched, person, human)
+    combine_keys = {r.key for r in combine_roles}
+    rows = db.assignments_of(schedule_id)
+    mine = [
+        a for a in rows
+        if a["person_id"] == person["id"] and a["role"] in combine_keys and a["status"] in {"pending", "confirmed"}
+    ]
+    already_row = next((a for a in mine if a["status"] == "confirmed"), None)
+    if already_row:
+        return f"Ты уже записан(а) на «{esc(_role_title(team_id, already_row['role']))}» ✅", {
+            "schedule_id": schedule_id, "already": True,
+        }
+    target_role = None
+    slot_int = None
+    for role in combine_roles:
+        free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
+        if free:
+            target_role, slot_int = role, free[0]
+            break
+    if target_role is None and mine:
+        pending_row = mine[0]
+        target_role = next(r for r in combine_roles if r.key == pending_row["role"])
+        slot_int = pending_row["slot"]
+    if target_role is None:
+        for role in combine_roles:
+            used_slots = [a["slot"] for a in rows if a["role"] == role.key and a["kind"] == "responsible"]
+            target_role = role
+            slot_int = max(used_slots, default=-1) + 1
+            break
+
+    placed = db.place_person(
+        schedule_id, target_role.key, slot_int, person["id"], "confirmed",
+        kind="responsible", reserved=False, source="curator",
+    )
+    aid = placed["id"]
+    db.remove_decline(schedule_id, person["id"], target_role.key)
+    if not placed["previous"] or not placed["previous"].get("asked_at"):
+        db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
     plan = {
         "schedule_id": schedule_id, "person_id": person["id"], "tg_id": person["tg_id"],
-        "name": person["name"], "team_id": team_id, "human": human, "already": already,
-        "is_clean": True, "aid": aid, "old_dm_mid": old_message_id,
-        "curator_text": f"🧹 {esc(person['name'])} записался(ась) на уборку после служения {human}." if not already else None,
+        "name": person["name"], "team_id": team_id, "human": human, "already": False,
+        "title": target_role.title, "kind_note": "", "aid": aid,
+        "old_dm_mid": placed["previous"].get("message_id") if placed.get("previous") else None,
+        "closed_polls": placed.get("closed_polls", []),
+        "curator_text": f"🙋 {esc(person['name'])} записался(ась) на «{esc(target_role.title)}» {human}.",
+        "curator_role": None,
     }
-    return reply, plan
+    return f"✅ Записал тебя: {target_role.title} на {human}! Уже добавил в пост.", plan
+
+
+
+
 
 
 def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
     team_id, schedule_id, iso = sched["team_id"], sched["id"], sched["date"]
     pid = person["id"]
     rows = db.assignments_of(schedule_id)
-    mine_media = [
+    combine_keys = {r.key for r in db.roles_for_team(team_id) if r.combine}
+    mine_main = [
         a for a in rows
-        if a["person_id"] == pid and not _is_clean_row(a) and a["status"] in {"pending", "confirmed"}
+        if a["person_id"] == pid and a["role"] not in combine_keys and a["status"] in {"pending", "confirmed"}
     ]
-    confirmed = next((a for a in mine_media if a["status"] == "confirmed"), None)
+    confirmed = next((a for a in mine_main if a["status"] == "confirmed"), None)
     if confirmed:
         title = _role_title(team_id, confirmed["role"])
         kind_note = " (стажёр)" if confirmed["kind"] == "trainee" else ""
         plan = {
-            "schedule_id": schedule_id, "already": True, "is_clean": False,
+            "schedule_id": schedule_id, "already": True,
             "curator_text": None,
         }
-        return f"Ты уже в расписании: {title}{kind_note} на {human} ✅", plan
+        return f"Ты уже записан(а): {title}{kind_note} на {human} ✅", plan
 
-    pending_mine = next((a for a in mine_media if a["status"] == "pending"), None)
+    pending_mine = next((a for a in mine_main if a["status"] == "pending"), None)
     if pending_mine:
         chosen_role, chosen_kind, chosen_slot = pending_mine["role"], pending_mine["kind"], pending_mine["slot"]
         chosen_reserved = bool(pending_mine["reserved"])
@@ -1175,7 +1217,7 @@ def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]
 
     conflict = busy_conflict(sched, chosen_role, pid, except_id=pending_mine["id"] if pending_mine else None)
     if conflict:
-        return f"{conflict} Нажми «🧹 Могу на уборку», если можешь помочь после служения.", None
+        return f"{conflict} Обратись к куратору, если хочешь другую роль.", None
 
     placed = db.place_person(
         schedule_id, chosen_role, chosen_slot, pid, "confirmed",
@@ -1191,17 +1233,21 @@ def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]
     if not (a_now and a_now["asked_at"]):
         db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
 
+    role_obj = db.role_by_key(team_id, chosen_role)
+    is_combine = bool(role_obj and role_obj.combine)
     role_title = _role_title(team_id, chosen_role)
     kind_note = " (стажёр)" if chosen_kind == "trainee" else ""
     plan = {
         "schedule_id": schedule_id, "person_id": pid, "tg_id": person["tg_id"],
         "name": person["name"], "team_id": team_id, "human": human, "already": False,
-        "is_clean": False, "aid": aid, "old_dm_mid": a_now["message_id"] if a_now else None,
+        "aid": aid, "old_dm_mid": a_now["message_id"] if a_now else None, "closed_polls": placed.get("closed_polls", []),
         "title": role_title, "kind_note": kind_note,
         "curator_text": f"🙋 {esc(person['name'])} откликнулся(ась) и записан(а) на «{esc(role_title)}» {human}.",
-        "curator_role": chosen_role if chosen_kind == "responsible" else None,
+        "curator_role": None if (is_combine or chosen_kind != "responsible") else chosen_role,
     }
     return f"✅ Записал тебя: {role_title}{kind_note} на {human}! Уже добавил в пост.", plan
+
+
 
 
 async def _run_volunteer_plan(plan: Optional[dict]):
@@ -1209,28 +1255,22 @@ async def _run_volunteer_plan(plan: Optional[dict]):
     if not plan:
         return
     try:
+        for p in plan.get("closed_polls", []):
+            await _retire_poll_messages(p)
         await sync_published_schedule(plan["schedule_id"])
         await sync_service_sheet(plan["schedule_id"])
         if plan.get("already"):
             return
-        if plan.get("is_clean"):
-            if plan.get("old_dm_mid") and plan.get("tg_id"):
-                await _safe_edit_dm(plan["tg_id"], plan["old_dm_mid"], "✅ Записал: уборка после служения.", _cancel_only_markup(plan["aid"]))
-            await _notify_person(
-                plan["person_id"],
-                f"🧹 Записал тебя на уборку после служения {plan['human']}. Спасибо!",
-                reply_markup=_cancel_only_markup(plan["aid"]) if plan.get("aid") else None,
-            )
-            await _notify_team_safe(plan["team_id"], plan["curator_text"])
-        else:
-            await _notify_person(
-                plan["person_id"],
-                f"✅ Записал тебя на {plan['human']}: {plan['title']}{plan['kind_note']}. Спасибо!",
-                reply_markup=_cancel_only_markup(plan["aid"]),
-            )
-            await _notify_team_safe(plan["team_id"], plan["curator_text"], role=plan.get("curator_role"))
+        await _notify_person(
+            plan["person_id"],
+            f"✅ Записал тебя на {plan['human']}: {plan['title']}{plan['kind_note']}. Спасибо!",
+            reply_markup=_cancel_only_markup(plan["aid"]),
+        )
+        await _notify_team_safe(plan["team_id"], plan["curator_text"], role=plan.get("curator_role"))
     except Exception:
-        log.exception("ошибка в уведомлениях отклика на служение")
+        log.exception("ошибка в уведомлениях отклика на расписание")
+
+
 
 
 def _open_untouched_slots(schedule_id: int, role_key: str, kind: str, role_slots: int, rows: list) -> list[int]:
@@ -1249,25 +1289,24 @@ def _open_untouched_slots(schedule_id: int, role_key: str, kind: str, role_slots
 
 
 def _pick_volunteer_slot(team_id: int, schedule_id: int, iso: str, person_id: int, rows: list):
-    roles = [r for r in db.roles_for_team(team_id) if r.key != CLEAN_KEY]
+    roles = db.roles_for_team(team_id)
     levels = {s["role"]: s["mastery"] for s in db.skills_of(person_id)}
     declined = db.declined_people(schedule_id)
+    busy_main = _busy_noncombine_ids(rows)
 
-    # 1) Ответственный слот в роли, которую человек умеет как ответственный
+    # 1) Свободный ответственный слот в основной роли, которую человек умеет
     for role in roles:
-        if levels.get(role.key) != "responsible":
+        if role.combine or levels.get(role.key) != "responsible":
             continue
         free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-        if free and (role.combine or person_id not in _busy_noncombine_ids(rows)):
+        if free and person_id not in busy_main and person_id not in declined:
             slot = free[0]
             cur = next((a for a in rows if a["role"] == role.key and a["kind"] == "responsible" and a["slot"] == slot), None)
             return role.key, "responsible", slot, bool(cur["reserved"]) if cur else False
 
-    # 2) Человек — стажёр этой роли: свободный стажёрский слот или ответственный её роли
+    # 2) Стажёрский слот его стажёрской роли
     for role in roles:
-        if levels.get(role.key) != "trainee" or person_id in declined:
-            continue
-        if not role.combine and person_id in _busy_noncombine_ids(rows):
+        if role.combine or levels.get(role.key) != "trainee" or person_id in declined or person_id in busy_main:
             continue
         free_t = [
             a["slot"] for a in rows
@@ -1276,41 +1315,43 @@ def _pick_volunteer_slot(team_id: int, schedule_id: int, iso: str, person_id: in
         ]
         if free_t:
             return role.key, "trainee", min(free_t), False
-        free_r = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-        if free_r:
-            slot = free_r[0]
-            cur = next((a for a in rows if a["role"] == role.key and a["kind"] == "responsible" and a["slot"] == slot), None)
-            return role.key, "responsible", slot, bool(cur["reserved"]) if cur else False
 
-    # 3) Первый свободный ответственный слот любой роли — человек сам откликнулся
+    # 3) Первый свободный слот любой основной роли — человек сам откликнулся
     for role in roles:
+        if role.combine:
+            continue
         free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
-        if free and (role.combine or person_id not in _busy_noncombine_ids(rows)):
+        if free and person_id not in busy_main:
             slot = free[0]
             cur = next((a for a in rows if a["role"] == role.key and a["kind"] == "responsible" and a["slot"] == slot), None)
             return role.key, "responsible", slot, bool(cur["reserved"]) if cur else False
 
-    # 4) Строкой vacant стажёрский слот
+    # 4) Свободное место на совмещаемой роли — всегда доступно дополнительно
     for role in roles:
-        vacant_t = [
-            a for a in rows
-            if a["role"] == role.key and a["kind"] == "trainee" and a["status"] == "vacant"
-            and not a["reserved"] and a["person_id"] is None
-        ]
-        if vacant_t and (role.combine or person_id not in _busy_noncombine_ids(rows)):
-            return role.key, "trainee", vacant_t[0]["slot"], False
+        if not role.combine:
+            continue
+        free = _open_untouched_slots(schedule_id, role.key, "responsible", role.slots, rows)
+        if free and person_id not in declined:
+            slot = free[0]
+            return role.key, "responsible", slot, False
     return None
 
 
+
+
 def _busy_noncombine_ids(rows: list, except_role: Optional[str] = None) -> set[int]:
+    team_id = rows[0]["team_id"] if rows else None
+    combine_keys = {r.key for r in db.roles_for_team(team_id) if r.combine} if team_id else set()
     out = set()
     for a in rows:
-        if not a["person_id"] or a["kind"] == "clean" or a["status"] not in {"pending", "confirmed"}:
+        if not a["person_id"] or a["role"] in combine_keys or a["status"] not in {"pending", "confirmed"}:
             continue
         if except_role and a["role"] == except_role:
             continue
         out.add(a["person_id"])
     return out
+
+
 
 
 @router.callback_query(F.data.startswith("pub:join:") | F.data.startswith("pub:clean:"))
@@ -1426,7 +1467,7 @@ async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
                 sched["team_id"],
                 f"⚠️ Не могу опубликовать расписание на {scheduler.human_date(sched['date'])}: "
                 f"не закрыты роли {', '.join(scheduler.role_display(sched['team_id'], r) for r in missing)}. "
-                "Поставь любого свободного человека вручную в карточке служения.",
+                "Поставь любого свободного человека вручную в карточке расписания.",
                 markup=kb.open_schedule(sched["team_id"], sched["date"]),
             )
             db.set_publish_notice_sent(schedule_id, True)
@@ -1464,19 +1505,19 @@ async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
 
 
 async def notify_auto_assigned(schedule_id: int, unconfirmed: set[int]):
-    """Отдельная функция уведомления об автоназначении (для ручного вызова)."""
+    """Уведомление об автоназначении (совместимая функция)."""
     for a in db.assignments_of(schedule_id):
         if a["id"] in unconfirmed and a["status"] == "confirmed":
-            kind_label = (
-                "на уборку после служения" if _is_clean_row(a)
-                else f"ответственным за {scheduler.role_display(a['team_id'], a['role'])}"
-            )
+            role_obj = db.role_by_key(a["team_id"], a["role"])
+            label = _role_title(a["team_id"], a["role"]) if (role_obj and role_obj.combine) else f"{scheduler.role_display(a['team_id'], a['role'])}"
             await _notify_person(
                 a["person_id"],
-                f"Ты автоматически назначен {kind_label} на {scheduler.human_date(a['date'])}, "
-                "так как не успел ответить. Если не сможешь — отмени кнопкой ниже.",
+                f"Ты автоматически назначен(а) на «{label}» на {scheduler.human_date(a['date'])}, "
+                "так как не успел(а) ответить. Если не сможешь — отмени кнопкой ниже.",
                 reply_markup=_cancel_only_markup(a["id"]),
             )
+
+
 
 
 async def sync_published_schedule(schedule_id: int) -> bool:
@@ -1647,7 +1688,7 @@ async def _clear_removed_dm_questions(before_rows: list, after_rows: list):
 # ---------- напоминания, эскалация, отложенные вопросы ----------
 
 async def _send_reminder_batch(rows, callback_prefix: str):
-    lines = [f"{esc(rows[0]['name'])}, напоминаю про служение 🙏", ""]
+    lines = [f"{esc(rows[0]['name'])}, напоминаю про расписание 🙏", ""]
     buttons = []
     for row in rows:
         role = db.role_by_key(row["team_id"], row["role"])
@@ -1772,16 +1813,11 @@ async def flush_deferred_questions():
 
 def _schedule_snapshot(schedule_id: int) -> dict:
     sched = db.get_schedule_by_id(schedule_id)
-    participants = []
-    for a in db.assignments_of(schedule_id):
-        if not a["person_id"]:
-            continue
-        if _is_clean_row(a):
-            if a["status"] != "confirmed":
-                continue
-            participants.append({"person_id": a["person_id"], "role": CLEAN_KEY, "kind": "clean", "slot": a["slot"]})
-        elif a["status"] in {"pending", "confirmed"}:
-            participants.append({"person_id": a["person_id"], "role": a["role"], "kind": a["kind"], "slot": a["slot"]})
+    participants = [
+        {"person_id": a["person_id"], "role": a["role"], "kind": a["kind"], "slot": a["slot"]}
+        for a in db.assignments_of(schedule_id)
+        if a["person_id"] and a["status"] in {"pending", "confirmed"}
+    ]
     return {
         "participants": participants,
         "description": sched["description"],
@@ -1790,11 +1826,13 @@ def _schedule_snapshot(schedule_id: int) -> dict:
     }
 
 
+
+
 def _participant_title(team_id: int, entry: dict) -> str:
-    if entry.get("kind") == "clean":
-        return "🧹 Уборка после служения"
-    kind = "стажёр" if entry["kind"] == "trainee" else "ответственный"
+    kind = "стажёр" if entry["kind"] == "trainee" else "роль"
     return f"{scheduler.role_display(team_id, entry['role'])} ({kind})"
+
+
 
 
 async def _notify_role_trainee_change(sched, entry: dict, added: bool):
@@ -1834,7 +1872,10 @@ async def _notify_initial_participants(sched, snapshot: dict, auto_ids: Optional
         titles = [_participant_title(sched["team_id"], e) for e in entries]
         roles_joined = ", ".join(dict.fromkeys(titles))
         human = scheduler.human_date(sched["date"])
-        text = f"Ты включён в расписание на {human}: {esc(roles_joined)}."
+        if all(e["kind"] == "trainee" for e in entries):
+            text = f"Ты назначен стажёром — включён в расписание на {human}: {esc(roles_joined)}."
+        else:
+            text = f"Ты включён в расписание на {human}: {esc(roles_joined)}."
         if person_id in auto_person_ids:
             text += (
                 "\nПричина: автоматически назначен, так как не успел(а) ответить. "
@@ -1858,27 +1899,18 @@ async def _notify_schedule_diff(sched, old: dict, new: dict):
     prev_by_person: dict = {}
     curr_by_person: dict = {}
     for p in old.get("participants", []):
-        if p.get("kind") != "clean":
-            prev_by_person.setdefault(p["person_id"], p)
+        prev_by_person.setdefault(p["person_id"], p)
     for p in new["participants"]:
-        if p.get("kind") != "clean":
-            curr_by_person.setdefault(p["person_id"], p)
+        curr_by_person.setdefault(p["person_id"], p)
     human = scheduler.human_date(sched["date"])
     for key, entry in previous.items():
         if key not in current:
-            if entry.get("kind") == "clean":
-                await _notify_person(entry["person_id"], f"🧹 Тебя сняли с уборки после служения {human}.")
-            else:
-                await _notify_person(
-                    entry["person_id"],
-                    f"Тебя сняли с расписания на {human}: {_participant_title(sched['team_id'], entry)}.",
-                )
+            await _notify_person(
+                entry["person_id"],
+                f"Тебя сняли с расписания на {human}: {_participant_title(sched['team_id'], entry)}.",
+            )
             await _notify_role_trainee_change(sched, entry, added=False)
     for key, entry in current.items():
-        if entry.get("kind") == "clean":
-            if key not in previous:
-                await _notify_person(entry["person_id"], f"🧹 Ты в списке на уборку после служения {human}.")
-            continue
         before = prev_by_person.get(entry["person_id"])
         if before is None:
             await _notify_person(
@@ -1889,7 +1921,7 @@ async def _notify_schedule_diff(sched, old: dict, new: dict):
         elif key not in previous or ("slot" in before and before["slot"] != entry["slot"]):
             await _notify_person(
                 entry["person_id"],
-                f"Тебя перевели на {human}: {_participant_title(sched['team_id'], entry)}.",
+                f"Тебя перевели в расписании на {human}: {_participant_title(sched['team_id'], entry)}.",
             )
     if (old.get("description") != new.get("description")
             or old.get("service_start") != new.get("service_start")):
@@ -1897,6 +1929,8 @@ async def _notify_schedule_diff(sched, old: dict, new: dict):
             await _notify_person(
                 person_id, f"Расписание на {human} обновлено. Проверь актуальную версию."
             )
+
+
 
 
 # ---------- отмена участия через «Не смогу» (pending и confirmed) ----------
@@ -1929,6 +1963,7 @@ async def _cancel_item_by_id(item_kind: str, item_id: int, tg_id: int) -> Option
 
 
 @router.callback_query(F.data.startswith("cans:"))
+@router.callback_query(F.data.startswith("cans:"))
 async def on_cant_pick(cb: CallbackQuery):
     parts = cb.data.split(":")
     if len(parts) < 3 or parts[1] not in {"a", "p"} or not parts[2].isdigit():
@@ -1942,7 +1977,7 @@ async def on_cant_pick(cb: CallbackQuery):
     row, poll, role_key, kind = data
     sched_id = row["schedule_id"]
     human = scheduler.human_date(row["date"])
-    title = "Уборка после служения" if kind == "clean" else _role_title(row["team_id"], role_key)
+    title = _role_title(row["team_id"], role_key)
     await _cb_answer(cb, f"Снял тебя: {title}, {human}")
     await _safe_edit_message(
         cb.message,
@@ -1958,10 +1993,12 @@ async def on_cant_pick(cb: CallbackQuery):
     await _notify_team_safe(
         row["team_id"],
         f"🔄 {esc(row['name'])} отменил(а) участие на «{title}» {human}. Слот свободен.",
-        role=role_key if kind != "clean" else None,
+        role=role_key if kind == "responsible" else None,
     )
-    if kind != "clean" and role_key != CLEAN_KEY and "slot" in row.keys():
+    if kind in ("responsible", "trainee") and "slot" in row.keys():
         await ask_next_replacement(sched_id, role_key, row["slot"], kind)
+
+
 
 
 async def _handle_cant_serve(message: Message):
@@ -1978,9 +2015,8 @@ async def _handle_cant_serve(message: Message):
 
     items: list[tuple[str, int, str]] = []
     for a in assignments_rows:
-        kind_note = "🧹 " if _is_clean_row(a) else ""
         mark = "✅ " if a["status"] == "confirmed" else ""
-        items.append(("a", a["id"], f"❌ {kind_note}{mark}{scheduler.human_date(a['date'])} · {_question_title(a)}"))
+        items.append(("a", a["id"], f"❌ {mark}{scheduler.human_date(a['date'])} · {_question_title(a)}"))
     existing_a_keys = {(a["schedule_id"], a["role"], a["kind"]) for a in assignments_rows}
     for p in polls:
         if (p["schedule_id"], p["role"], p["kind"]) in existing_a_keys:
@@ -1988,7 +2024,7 @@ async def _handle_cant_serve(message: Message):
         items.append(("p", p["id"], f"❌ {scheduler.human_date(p['date'])} · {_role_title(p['team_id'], p['role'])} (предложение)"))
 
     if not items:
-        await message.answer("Сейчас у тебя нет подтверждённых или ожидающих служений — отменять нечего.")
+        await message.answer("Сейчас у тебя нет подтверждённых или ожидающих назначений — отменять нечего.")
         return
     if len(items) == 1:
         data = await _cancel_item_by_id(items[0][0], items[0][1], message.from_user.id)
@@ -2000,15 +2036,15 @@ async def _handle_cant_serve(message: Message):
             await _retire_poll_messages(poll)
         await sync_published_schedule(row["schedule_id"])
         await sync_service_sheet(row["schedule_id"])
-        title = "Уборка после служения" if kind == "clean" else _role_title(row["team_id"], role_key)
+        title = _role_title(row["team_id"], role_key)
         human = scheduler.human_date(row["date"])
         await message.answer(f"Понял, {human} тебя не ставим на «{title}». Пост расписания обновил.")
         await _notify_team_safe(
             row["team_id"],
             f"🔄 {esc(row['name'])} не может на «{esc(title)}» {human}. Слот освобождён.",
-            role=role_key if kind != "clean" else None,
+            role=role_key if kind == "responsible" else None,
         )
-        if kind != "clean" and role_key != CLEAN_KEY and "slot" in row.keys():
+        if kind in ("responsible", "trainee") and "slot" in row.keys():
             await ask_next_replacement(row["schedule_id"], role_key, row["slot"], kind)
         return
 
@@ -2017,9 +2053,11 @@ async def _handle_cant_serve(message: Message):
         for code, item_id, label in items[:15]
     ]
     await message.answer(
-        "Выбери, какое именно служение отменить — сниму сразу и обновлю пост:",
+        "Выбери, что именно отменить — сниму сразу и обновлю пост:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_kb),
     )
+
+
 
 
 @router.message(F.chat.type == "private", F.text == CANT_SERVE)
@@ -2062,7 +2100,7 @@ async def try_text_confirmation(message: Message) -> bool:
                 callback_data=f"{prefix}:{obj['id']}:yes",
             )])
         await message.answer(
-            "У тебя несколько открытых вопросов — выбери, на какое служение отвечаешь «да»:",
+            "У тебя несколько открытых вопросов — выбери, на какой вопрос отвечаешь «да»:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
         return True

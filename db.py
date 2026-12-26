@@ -192,8 +192,6 @@ CREATE TABLE IF NOT EXISTS published_posts (
 CREATE INDEX IF NOT EXISTS idx_published_posts_schedule ON published_posts(schedule_id);
 """
 
-CLEAN_ROLE_KEY = "clean"
-CLEAN_ROLE_DEFAULT_SLOTS = 4
 
 
 @contextmanager
@@ -392,66 +390,40 @@ def _recover_interrupted_rebuilds():
         _check_foreign_keys()
 
 
-def ensure_clean_role(team_id: int):
-    """Добавить роль уборки команде, если её нет (не переопределяет решение удалить)."""
-    with conn() as c:
-        _ensure_clean_role_in(c, team_id)
 
 
-def _ensure_clean_role_in(c, team_id: int):
-    exists = c.execute(
-        "SELECT 1 FROM roles WHERE team_id = ? AND key = ?", (team_id, CLEAN_ROLE_KEY)
-    ).fetchone()
-    if exists:
-        return
-    max_order = c.execute(
-        "SELECT COALESCE(MAX(sort_order), -1) FROM roles WHERE team_id = ?", (team_id,)
-    ).fetchone()[0]
-    c.execute(
-        """INSERT INTO roles (team_id, key, emoji, title, slots, plural, sort_order, combine)
-           VALUES (?, ?, '🧹', 'Уборка', ?, 'Уборка', ?, 1)""",
-        (team_id, CLEAN_ROLE_KEY, CLEAN_ROLE_DEFAULT_SLOTS, max(100, max_order + 1)),
-    )
 
 
 def _seed_special_roles_once():
-    """Разовые досевы ролей: маркеры не дают воскрешать удалённые куратором роли."""
+    """Однократный перенос исторической роли worship для старых баз; удалённую не воскрешает."""
     worship = next((r for r in DEFAULT_ROLES if r.key == "worship"), None)
+    if not worship:
+        return
     with conn() as c:
-        worship_done = c.execute(
-            "SELECT 1 FROM app_settings WHERE key = 'worship_seeded_v1'"
-        ).fetchone()
-        clean_done = c.execute(
-            "SELECT 1 FROM app_settings WHERE key = 'clean_role_seeded_v1'"
-        ).fetchone()
-        team_ids = [r["id"] for r in c.execute("SELECT id FROM teams")]
-        for team_id in team_ids:
-            if worship and not worship_done:
-                exists = c.execute(
-                    "SELECT 1 FROM roles WHERE team_id = ? AND key = ?", (team_id, worship.key)
-                ).fetchone()
-                if not exists:
-                    max_order = c.execute(
-                        "SELECT COALESCE(MAX(sort_order), -1) FROM roles WHERE team_id = ?",
-                        (team_id,),
-                    ).fetchone()[0]
-                    c.execute(
-                        """INSERT INTO roles
-                               (team_id, key, emoji, title, slots, plural, sort_order)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (team_id, worship.key, worship.emoji, worship.title, worship.slots,
-                         worship.plural, max_order + 1),
-                    )
-            if not clean_done:
-                _ensure_clean_role_in(c, team_id)
-        if not worship_done:
-            c.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('worship_seeded_v1', '1')"
-            )
-        if not clean_done:
-            c.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('clean_role_seeded_v1', '1')"
-            )
+        if c.execute("SELECT 1 FROM app_settings WHERE key = 'worship_seeded_v1'").fetchone():
+            return
+        for team in c.execute("SELECT id FROM teams").fetchall():
+            team_id = team["id"]
+            exists = c.execute(
+                "SELECT 1 FROM roles WHERE team_id = ? AND key = ?", (team_id, worship.key)
+            ).fetchone()
+            if not exists:
+                max_order = c.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) FROM roles WHERE team_id = ?",
+                    (team_id,),
+                ).fetchone()[0]
+                c.execute(
+                    """INSERT INTO roles
+                           (team_id, key, emoji, title, slots, plural, sort_order)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (team_id, worship.key, worship.emoji, worship.title, worship.slots,
+                     worship.plural, max_order + 1),
+                )
+        c.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('worship_seeded_v1', '1')"
+        )
+
+
 
 
 # ---------- миграция с одиночной схемы (одна команда на весь бот) ----------
@@ -722,7 +694,6 @@ def create_team(name: str) -> int:
             "INSERT INTO teams (name, created_at) VALUES (?, ?)",
             (name, local_now().isoformat(timespec="seconds")),
         )
-        _ensure_clean_role_in(c, cur.lastrowid)
         return cur.lastrowid
 
 
@@ -798,12 +769,14 @@ def _slugify(text: str) -> str:
 def roles_for_team(team_id: int) -> list[Role]:
     with conn() as c:
         rows = c.execute(
-            "SELECT * FROM roles WHERE team_id = ? ORDER BY (CASE WHEN key = 'clean' THEN 1 ELSE 0 END), sort_order, id", (team_id,)
+            "SELECT * FROM roles WHERE team_id = ? ORDER BY sort_order, id", (team_id,)
         ).fetchall()
     return [
         Role(r["key"], r["emoji"], r["title"], r["slots"], r["plural"], bool(r["combine"]))
         for r in rows
     ]
+
+
 
 
 def role_by_key(team_id: int, key: str) -> Optional[Role]:
@@ -1441,14 +1414,12 @@ def skill_level(person_id: int, role: str) -> Optional[str]:
         return row["mastery"] if row else None
 
 
-def service_gaps(team_id: int, before_date: str, role: Optional[str] = None) -> dict[int, int]:
-    """Сколько опубликованных служений команды до before_date прошло после последнего участия.
+def service_gaps(team_id: int, before_date: str) -> dict[int, int]:
+    """Сколько опубликованных дат прошло после последнего подтверждённого участия в основной роли.
 
-    Уборка (role='clean') в общий приоритет основных служений не входит: для неё
-    считается отдельная серия через clean_gaps().
+    Совмещаемые роли (combine=1, например уборка после) не обнуляют отдых по основным ролям.
     """
     before = before_date[:10]
-    excluded = CLEAN_ROLE_KEY if role is None else role
     with conn() as c:
         rows = c.execute(
             """WITH last_served AS (
@@ -1457,7 +1428,7 @@ def service_gaps(team_id: int, before_date: str, role: Optional[str] = None) -> 
                    JOIN schedules s ON s.id = a.schedule_id
                    WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
                      AND a.status = 'confirmed' AND a.person_id IS NOT NULL
-                     AND a.role != ?
+                     AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                )
                SELECT p.id, COUNT(s.id) AS missed
@@ -1468,40 +1439,43 @@ def service_gaps(team_id: int, before_date: str, role: Optional[str] = None) -> 
                 AND s.date < ? AND s.date > COALESCE(ls.last_date, '')
                WHERE p.team_id = ? AND p.active = 1
                GROUP BY p.id""",
-            (team_id, before, excluded, before, team_id),
+            (team_id, before, before, team_id),
         ).fetchall()
         return {r["id"]: r["missed"] for r in rows}
 
 
-def clean_gaps(team_id: int, before_date: str) -> dict[int, int]:
-    """Сколько опубликованных служений прошло с последней уборки человека."""
+
+
+def role_gaps(team_id: int, role_key: str, before_date: str) -> dict[int, int]:
+    """Сколько опубликованных дат прошло с последнего участия человека именно в этой роли (для combine-приоритета)."""
     before = before_date[:10]
     with conn() as c:
         rows = c.execute(
-            """WITH last_clean AS (
+            """WITH last_in_role AS (
                    SELECT a.person_id, MAX(s.date) AS last_date
                    FROM assignments a
                    JOIN schedules s ON s.id = a.schedule_id
                    WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
-                     AND a.status = 'confirmed' AND a.person_id IS NOT NULL
-                     AND a.role = ?
+                     AND a.status = 'confirmed' AND a.person_id IS NOT NULL AND a.role = ?
                    GROUP BY a.person_id
                )
                SELECT p.id, COUNT(s.id) AS missed
                FROM people p
-               LEFT JOIN last_clean lc ON lc.person_id = p.id
+               LEFT JOIN last_in_role lr ON lr.person_id = p.id
                LEFT JOIN schedules s
                  ON s.team_id = p.team_id AND s.status = 'published'
-                AND s.date < ? AND s.date > COALESCE(lc.last_date, '')
+                AND s.date < ? AND s.date > COALESCE(lr.last_date, '')
                WHERE p.team_id = ? AND p.active = 1
                GROUP BY p.id""",
-            (team_id, before, CLEAN_ROLE_KEY, before, team_id),
+            (team_id, before, role_key, before, team_id),
         ).fetchall()
         return {r["id"]: r["missed"] for r in rows}
 
 
+
+
 def service_streaks(team_id: int, before_date: str) -> dict[int, int]:
-    """Сколько последних опубликованных служений подряд человек уже служил (без уборки)."""
+    """Сколько последних опубликованных дат подряд человек участвовал в основных (не combine) ролях."""
     before = before_date[:10]
     with conn() as c:
         dates = [
@@ -1515,8 +1489,9 @@ def service_streaks(team_id: int, before_date: str) -> dict[int, int]:
             """SELECT DISTINCT s.date, a.person_id
                FROM assignments a JOIN schedules s ON s.id = a.schedule_id
                WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
-                 AND a.status = 'confirmed' AND a.person_id IS NOT NULL AND a.role != ?""",
-            (team_id, before, CLEAN_ROLE_KEY),
+                 AND a.status = 'confirmed' AND a.person_id IS NOT NULL
+                 AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)""",
+            (team_id, before),
         ).fetchall()
     served_dates: dict[int, set[str]] = {}
     for r in rows:
@@ -1533,53 +1508,51 @@ def service_streaks(team_id: int, before_date: str) -> dict[int, int]:
     return streaks
 
 
+
+
 def people_service_stats(team_id: int, iso_date: str, month_first: str) -> list[sqlite3.Row]:
-    """Сводка по каждому активному человеку для листа служения."""
+    """Сводка по каждому активному человеку для листа расписания."""
     before = iso_date[:10]
     with conn() as c:
         return c.execute(
             """SELECT p.id, p.name, p.username, p.tg_id,
                    COALESCE(m.served_month, 0) AS served_month,
-                   COALESCE(cl.clean_month, 0) AS clean_month,
-                   ls.last_date AS last_date,
-                   lc.last_clean AS last_clean
+                   COALESCE(cl.other_month, 0) AS clean_month,
+                   ls.last_date AS last_date
                FROM people p
                LEFT JOIN (
                    SELECT a.person_id, COUNT(DISTINCT s.id) AS served_month
                    FROM assignments a JOIN schedules s ON s.id = a.schedule_id
                    WHERE s.team_id = ? AND s.status = 'published' AND s.date BETWEEN ? AND ?
-                     AND a.status = 'confirmed' AND a.role != ?
+                     AND a.status = 'confirmed'
+                     AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                ) m ON m.person_id = p.id
                LEFT JOIN (
-                   SELECT a.person_id, COUNT(DISTINCT s.id) AS clean_month
+                   SELECT a.person_id, COUNT(DISTINCT s.id) AS other_month
                    FROM assignments a JOIN schedules s ON s.id = a.schedule_id
                    WHERE s.team_id = ? AND s.status = 'published' AND s.date BETWEEN ? AND ?
-                     AND a.status = 'confirmed' AND a.role = ?
+                     AND a.status = 'confirmed'
+                     AND a.role IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                ) cl ON cl.person_id = p.id
                LEFT JOIN (
                    SELECT a.person_id, MAX(s.date) AS last_date
                    FROM assignments a JOIN schedules s ON s.id = a.schedule_id
                    WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
-                     AND a.status = 'confirmed' AND a.role != ?
+                     AND a.status = 'confirmed'
+                     AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                    GROUP BY a.person_id
                ) ls ON ls.person_id = p.id
-               LEFT JOIN (
-                   SELECT a.person_id, MAX(s.date) AS last_clean
-                   FROM assignments a JOIN schedules s ON s.id = a.schedule_id
-                   WHERE s.team_id = ? AND s.status = 'published' AND s.date < ?
-                     AND a.status = 'confirmed' AND a.role = ?
-                   GROUP BY a.person_id
-               ) lc ON lc.person_id = p.id
                WHERE p.team_id = ? AND p.active = 1
                ORDER BY p.name""",
-            (team_id, month_first, before, CLEAN_ROLE_KEY,
-             team_id, month_first, before, CLEAN_ROLE_KEY,
-             team_id, before, CLEAN_ROLE_KEY,
-             team_id, before, CLEAN_ROLE_KEY,
+            (team_id, month_first, before,
+             team_id, month_first, before,
+             team_id, before,
              team_id),
         ).fetchall()
+
+
 
 
 def drop_skill(person_id: int, role: str):
@@ -2239,7 +2212,6 @@ def assignments_of(schedule_id: int) -> list[sqlite3.Row]:
                JOIN schedules s ON s.id = a.schedule_id
                LEFT JOIN people p ON p.id = a.person_id
                WHERE a.schedule_id = ? ORDER BY
-                 (CASE WHEN a.kind = 'clean' THEN 1 ELSE 0 END),
                  COALESCE((SELECT sort_order FROM roles r
                            WHERE r.team_id = s.team_id AND r.key = a.role), 9999),
                  a.kind, a.slot""",
@@ -2248,15 +2220,19 @@ def assignments_of(schedule_id: int) -> list[sqlite3.Row]:
 
 
 def busy_people(schedule_id: int) -> set[int]:
-    """Кто уже занят на самом служении (без уборки: уборка после служения)."""
+    """Кто уже занят в основных (не combine) ролях на эту дату."""
     with conn() as c:
         rows = c.execute(
-            """SELECT person_id FROM assignments
+            """SELECT person_id FROM assignments a
                WHERE schedule_id = ? AND person_id IS NOT NULL
-                 AND role != ? AND status IN ('pending', 'confirmed')""",
-            (schedule_id, CLEAN_ROLE_KEY),
+                 AND status IN ('pending', 'confirmed')
+                 AND a.role NOT IN (SELECT r.key FROM roles r JOIN schedules s ON s.team_id = r.team_id
+                                    WHERE s.id = ? AND r.key = a.role AND r.combine = 1)""",
+            (schedule_id, schedule_id),
         ).fetchall()
         return {r["person_id"] for r in rows}
+
+
 
 
 def add_decline(schedule_id: int, person_id: int, role: str):
@@ -2309,7 +2285,7 @@ def declined_people(schedule_id: int, role: Optional[str] = None) -> set:
 
 
 def monthly_stats(team_id: int, first: str, last: str) -> dict:
-    """Итоги команды за период: только опубликованные расписания, без учёта уборки как медиа-роли."""
+    """Итоги команды за период: только опубликованные расписания и основные (не combine) роли."""
     with conn() as c:
         schedules = c.execute(
             "SELECT COUNT(*) AS n FROM schedules "
@@ -2322,11 +2298,12 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
                JOIN schedules s ON s.id = a.schedule_id
                JOIN people p ON p.id = a.person_id
                WHERE s.team_id = ? AND s.date BETWEEN ? AND ?
-                 AND s.status = 'published' AND a.role != ?
+                 AND s.status = 'published'
+                 AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
                  AND a.status = 'confirmed' AND a.person_id IS NOT NULL
                GROUP BY a.person_id
                ORDER BY n DESC, p.name""",
-            (team_id, first, last, CLEAN_ROLE_KEY),
+            (team_id, first, last),
         ).fetchall()
         declined = c.execute(
             """SELECT d.person_id, p.name, COUNT(*) AS n
@@ -2343,8 +2320,10 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
                FROM assignments a
                JOIN schedules s ON s.id = a.schedule_id
                WHERE s.team_id = ? AND s.date BETWEEN ? AND ?
-                 AND s.status = 'published' AND a.role != ? AND a.status = 'vacant'""",
-            (team_id, first, last, CLEAN_ROLE_KEY),
+                 AND s.status = 'published'
+                 AND a.role NOT IN (SELECT r.key FROM roles r WHERE r.team_id = s.team_id AND r.combine = 1)
+                 AND a.status = 'vacant'""",
+            (team_id, first, last),
         ).fetchone()["n"]
         active = c.execute(
             "SELECT id, name FROM people WHERE team_id = ? AND active = 1 ORDER BY name",
@@ -2358,6 +2337,8 @@ def monthly_stats(team_id: int, first: str, last: str) -> dict:
         "vacant": vacant,
         "unserved": [r["name"] for r in active if r["id"] not in served_ids],
     }
+
+
 
 
 def defer_question(assignment_id: int, person_id: int):

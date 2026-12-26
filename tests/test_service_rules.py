@@ -86,52 +86,65 @@ class PriorityAndCleaningTests(DbPathTestCase):
         self.assertEqual(len(rows_after), 1)
         self.assertEqual(rows_after[0]['kind'], 'confirm')
 
-    def test_cleaning_priority_groups_and_order_within_groups(self):
-        t = self.team
-        serving_long = db.add_person(t, 'Служит и давно не убирал', None, [])
-        serving_recent = db.add_person(t, 'Служит и недавно убирал', None, [])
-        outside_mid = db.add_person(t, 'Не служит, чистил в позапрошлый раз', None, [])
-        outside_recent = db.add_person(t, 'Не служит, чистил в прошлый раз', None, [])
-        base = date.fromisoformat('2027-03-07')
-        target = (base + timedelta(days=7)).isoformat()
+    def test_combine_role_priority_uses_role_gaps(self):
+            t = self.team
+            clean_key = db.add_role(t, '🧹', 'Уборка', 4, key='clean')
+            db.toggle_role_combine(t, clean_key)
+            long_ago = db.add_person(t, 'Давно убирал', None, [])
+            recent = db.add_person(t, 'Недавно убирал', None, [])
+            never_1 = db.add_person(t, 'Ни разу 1', None, [])
+            never_2 = db.add_person(t, 'Ни разу 2', None, [])
+            base = date.fromisoformat('2027-03-07')
+            target = (base + timedelta(days=7)).isoformat()
 
-        d1 = publish_service(t, '2027-02-07')
-        db.put_assignment(d1, db.CLEAN_ROLE_KEY, 0, outside_mid, 'confirmed', kind='clean')
-        d2 = publish_service(t, base.isoformat())
-        db.put_assignment(d2, db.CLEAN_ROLE_KEY, 0, serving_recent, 'confirmed', kind='clean')
-        db.put_assignment(d2, db.CLEAN_ROLE_KEY, 1, outside_recent, 'confirmed', kind='clean')
+            d1 = publish_service(t, '2027-02-28')
+            db.put_assignment(d1, clean_key, 0, long_ago, 'confirmed')
+            d2 = publish_service(t, base.isoformat())
+            db.put_assignment(d2, clean_key, 0, recent, 'confirmed')
+            # Обычная публикация без этого человека на основной роли — тоже считается в role_gaps
+            publish_service(t, (base + timedelta(days=1)).isoformat())
 
-        sid = db.create_schedule(t, target)
-        db.put_assignment(sid, self.sound, 0, serving_long, 'confirmed')
-        db.put_assignment(sid, self.camera, 0, serving_recent, 'confirmed')
+            self.assertEqual(db.role_gaps(t, clean_key, target)[never_1], 3)
+            self.assertEqual(db.role_gaps(t, clean_key, target)[long_ago], 2)
+            self.assertEqual(db.role_gaps(t, clean_key, target)[recent], 1)
 
-        pool_ids = [p['id'] for p in scheduler.clean_candidates(t, sid, target)]
-        self.assertEqual(pool_ids[:4], [serving_long, serving_recent, outside_mid, outside_recent])
+            ranked = [p['id'] for p in scheduler.rank_candidates(t, clean_key, target, busy=set())]
+            self.assertEqual(ranked.index(never_1) < ranked.index(long_ago), True)
+            self.assertEqual(ranked.index(long_ago) < ranked.index(recent), True)
+            self.assertTrue(long_ago and never_2)
 
-    def test_clean_service_does_not_reset_media_gap(self):
-        t = self.team
-        p = db.add_person(t, 'Только убирался', None, [(self.sound, 'responsible')])
-        publish_service(t, '2027-02-07')
-        sid_clean = publish_service(t, '2027-02-14')
-        db.put_assignment(sid_clean, db.CLEAN_ROLE_KEY, 0, p, 'confirmed', kind='clean')
-        gaps = db.service_gaps(t, '2027-02-28')
-        self.assertEqual(gaps[p], 2)
-        cgaps = db.clean_gaps(t, '2027-02-28')
-        self.assertEqual(cgaps[p], 0)
 
-    def test_cleaning_never_conflicts_and_survives_media_confirm(self):
-        t = self.team
-        p = db.add_person(t, 'Иван', None, [(self.sound, 'responsible')])
-        iso = (date.today() + timedelta(days=5)).isoformat()
-        sid = db.create_schedule(t, iso)
-        db.put_assignment(sid, db.CLEAN_ROLE_KEY, 0, p, 'confirmed', kind='clean')
-        db.put_assignment(sid, self.sound, 0, p, 'pending', kind='responsible')
-        row_clean = next(a for a in db.assignments_of(sid) if a['kind'] == 'clean')
-        row_media = next(a for a in db.assignments_of(sid) if a['kind'] == 'responsible')
+    def test_combine_role_does_not_reset_main_gap_or_conflict(self):
+            t = self.team
+            clean_key = db.add_role(t, '🧹', 'Уборка', 2, key='clean')
+            db.toggle_role_combine(t, clean_key)
+            p = db.add_person(t, 'Только в доп. роли', None, [(self.sound, 'responsible')])
+            publish_service(t, '2027-02-07')
+            sid_clean = publish_service(t, '2027-02-14')
+            db.put_assignment(sid_clean, clean_key, 0, p, 'confirmed', kind='responsible')
+            gaps = db.service_gaps(t, '2027-02-28')
+            self.assertEqual(gaps[p], 2)
+            self.assertEqual(db.role_gaps(t, clean_key, '2027-02-28')[p], 0)
+            self.assertEqual(db.service_streaks(t, '2027-02-28').get(p, 0), 0)
 
-        self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), self.sound, p))
-        assignments._clear_provisional(db.get_schedule_by_id(sid), p, row_media['id'])
-        self.assertEqual(db.get_assignment(row_clean['id'])['status'], 'confirmed')
+
+    def test_combine_assignment_never_conflicts_and_survives_main_confirm(self):
+            t = self.team
+            clean_key = db.add_role(t, '🧹', 'Уборка', 2, key='clean')
+            db.toggle_role_combine(t, clean_key)
+            p = db.add_person(t, 'Иван', None, [(self.sound, 'responsible')])
+            iso = (date.today() + timedelta(days=5)).isoformat()
+            sid = db.create_schedule(t, iso)
+            db.put_assignment(sid, clean_key, 0, p, 'confirmed', kind='responsible')
+            db.put_assignment(sid, self.sound, 0, p, 'pending', kind='responsible')
+            row_combine = next(a for a in db.assignments_of(sid) if a['role'] == clean_key)
+            row_media = next(a for a in db.assignments_of(sid) if a['role'] == self.sound)
+
+            self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), self.sound, p))
+            self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), clean_key, p))
+            assignments._clear_provisional(db.get_schedule_by_id(sid), p, row_media['id'])
+            self.assertEqual(db.get_assignment(row_combine['id'])['status'], 'confirmed')
+
 
 
 class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
@@ -273,7 +286,7 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
         s_row = db.get_schedule_by_id(sid)
         self.assertIsNotNone(s_row['sheet_message_id'])
         sheet_mid = s_row['sheet_message_id']
-        sheet_sends_first = [m for m in self.sent if 'Лист служения' in m[1]]
+        sheet_sends_first = [m for m in self.sent if 'Лист расписания' in m[1]]
         self.assertEqual(len(sheet_sends_first), 1)
 
         self.sent.clear()
@@ -302,19 +315,23 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(c == '-1001' for c, _, _ in self.sent), 'новый пост вместо старого не создан')
 
     async def test_post_button_adopts_nick_row_without_tg_and_max_user_by_username(self):
-        nick_pid = db.add_person(self.team, 'Коля Ник', 'kolyanick', [(self.camera, 'responsible')])
-        self.assertIsNone(db.get_person(nick_pid)['tg_id'])
-        sid = scheduler.build_draft(self.team, self.iso)
-        reply = await handle_schedule_callback('join', sid, platform='tg', tg_id=777777, username='kolyanick', full_name='Коля')
-        p_after = db.get_person(nick_pid)
-        self.assertEqual(p_after['tg_id'], 777777)
-        self.assertIn('Записал', reply)
+            clean_key = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
+            db.toggle_role_combine(self.team, clean_key)
+            nick_pid = db.add_person(self.team, 'Коля Ник', 'kolyanick', [(self.camera, 'responsible')])
+            self.assertIsNone(db.get_person(nick_pid)['tg_id'])
+            sid = scheduler.build_draft(self.team, self.iso)
+            reply = await handle_schedule_callback('join', sid, platform='tg', tg_id=777777, username='kolyanick', full_name='Коля')
+            p_after = db.get_person(nick_pid)
+            self.assertEqual(p_after['tg_id'], 777777)
+            self.assertIn('Записал', reply)
 
-        clean_reply = await handle_schedule_callback('clean', sid, platform='max', username='kolyanick', full_name='Коля')
-        self.assertIn('🧹', clean_reply)
-        self.assertEqual(db.get_person(nick_pid)['tg_id'], 777777)
-        clean_rows = [r for r in db.assignments_of(sid) if r['kind'] == 'clean' and r['person_id'] == nick_pid]
-        self.assertTrue(clean_rows and clean_rows[0]['status'] == 'confirmed')
+            # Старая кнопка pub:clean: в ранее вышедшем посте ведёт на свободную combine-роль
+            clean_reply = await handle_schedule_callback('clean', sid, platform='max', username='kolyanick', full_name='Коля')
+            self.assertIn('✅', clean_reply)
+            self.assertEqual(db.get_person(nick_pid)['tg_id'], 777777)
+            combine_rows = [r for r in db.assignments_of(sid) if r['role'] == clean_key and r['person_id'] == nick_pid]
+            self.assertTrue(combine_rows and combine_rows[0]['status'] == 'confirmed' and combine_rows[0]['kind'] == 'responsible')
+
 
     async def test_minimal_main_screen_and_fsm_safety(self):
         markup = kb.team_card(self.team)
@@ -341,19 +358,20 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(fn(SimpleNamespace(text='/maxpost')))
             self.assertTrue(fn(SimpleNamespace(text='@ivan')))
 
-    async def test_curator_clean_add_menu_uses_cleaning_priority_and_places_person(self):
-        t = self.team
-        serving = db.add_person(t, 'Служит сегодня', None, [(self.sound, 'responsible')])
-        with db.conn() as c:
-            c.execute("UPDATE people SET tg_id = 888 WHERE id = ?", (serving,))
-        sid = db.create_schedule(t, self.iso)
-        db.put_assignment(sid, self.sound, 0, self.a, 'confirmed')
+    async def test_curator_combine_candidates_include_people_busy_on_main_roles(self):
+            t = self.team
+            clean_key = db.add_role(t, '🧹', 'Доп. задачи', 2, key='extra')
+            db.toggle_role_combine(t, clean_key)
+            db.add_person(t, 'Служит сегодня', None, [(self.sound, 'responsible')])
+            sid = db.create_schedule(t, self.iso)
+            db.put_assignment(sid, self.sound, 0, self.a, 'confirmed')
 
-        ordered = scheduler.clean_candidates(t, sid, self.iso)
-        self.assertEqual(ordered[0]['id'], self.a)
+            cand = scheduler.manual_candidates(t, clean_key, 'responsible', self.iso, sid, 0)
+            cand_ids = {p['id'] for p, _ in cand}
+            self.assertIn(self.a, cand_ids, 'человек, занятый на основной роли, доступен для совмещаемой')
+            placed = db.place_person(sid, clean_key, 0, self.a, 'pending', kind='responsible')
+            self.assertEqual(db.get_assignment(placed['id'])['person_id'], self.a)
 
-        # Куратор открывает редактирование слотов — там есть кнопка уборки / выбор кандидатов
-        self.assertTrue(any(p['id'] in {self.a, serving} for p in ordered))
 
 
 class DatabaseIntegrityTests(DbPathTestCase):
@@ -397,13 +415,17 @@ class DatabaseIntegrityTests(DbPathTestCase):
         self.assertEqual(len(trainees), 1)
         db.init()
 
-    def test_worship_and_clean_deleted_do_not_resurrect(self):
-        db.delete_role(self.team, 'worship')
-        db.init()
-        self.assertIsNone(db.role_by_key(self.team, 'worship'))
-        db.delete_role(self.team, db.CLEAN_ROLE_KEY)
-        db.init()
-        self.assertIsNone(db.role_by_key(self.team, db.CLEAN_ROLE_KEY))
+    def test_deleted_roles_do_not_resurrect_and_new_team_has_no_preset_roles(self):
+            self.assertEqual(db.roles_for_team(db.create_team('Пустая')), [])
+            worship = db.add_role(self.team, '🎤', 'Прославление', 1, key='worship')
+            clean_key = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
+            db.toggle_role_combine(self.team, clean_key)
+            db.delete_role(self.team, worship)
+            db.delete_role(self.team, clean_key)
+            db.init()
+            self.assertIsNone(db.role_by_key(self.team, worship))
+            self.assertIsNone(db.role_by_key(self.team, clean_key))
+
 
     def test_delete_role_cleans_skills_and_future_assignments_and_returns_ids(self):
         t = self.team
