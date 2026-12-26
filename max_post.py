@@ -6,11 +6,16 @@ MAX не принял клавиатуру или изображение — т�
 тексте.
 """
 import asyncio
+import contextlib
+import logging
 import re
 import ssl
+from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
+
+log = logging.getLogger(__name__)
 
 PROVIDERS = (("youtube", "YouTube"), ("rutube", "RuTube"), ("vk", "VK Видео"))
 TITLES = dict(PROVIDERS)
@@ -20,15 +25,74 @@ URL_RE = re.compile(r"https?://[^\s<>\"'«»]+", re.IGNORECASE)
 _TRAILING = ").,;:!?»…"
 
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+RATE_LIMIT_INTERVAL = 0.55
+ATTACHMENT_NOT_READY_DELAYS = (5, 10, 15, 20, 25, 30, 30)
 
 # MAX отдаёт обновления по одному потоку: long polling канала и поиск chat_id
 # не должны читать /updates одновременно, иначе marker одного съест событие
 # другого.
 updates_lock = asyncio.Lock()
 
+# Лимит MAX — не более 2 сообщений в секунду в один чат. Общий реестр на модуль,
+# чтобы разные экземпляры MaxClient с одним токеном делили паузу.
+_send_locks: dict[str, asyncio.Lock] = {}
+_send_last: dict[str, float] = {}
+
 
 class MaxError(Exception):
+    def __init__(self, message: str, status: int = 0, retry_after: float = 0.0):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+class MaxAttachmentNotReady(MaxError):
     pass
+
+
+@contextlib.asynccontextmanager
+async def _chat_rate_slot(chat_id):
+    """Лимит MAX не более 2 сообщений/с на чат: сериализует отправку на этот chat_id.
+
+    Метка старта фиксируется в момент выхода к HTTP-запросу, а лок держится до конца
+    запроса — следующий старт на этом чате гарантированно не раньше интервала.
+    """
+    key = str(chat_id)
+    loop = asyncio.get_running_loop()
+    lock = _send_locks.get(key)
+    if lock is None or getattr(lock, "_loop", None) not in (None, loop):
+        lock = asyncio.Lock()
+        _send_locks[key] = lock
+    async with lock:
+        last = _send_last.get(key)
+        if last is not None:
+            while True:
+                wait = RATE_LIMIT_INTERVAL - (loop.time() - last)
+                if wait <= 0:
+                    break
+                await asyncio.sleep(wait)
+        _send_last[key] = loop.time()
+        yield
+
+
+def _retry_after(response, payload) -> float:
+    raw = response.headers.get("Retry-After")
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    if isinstance(payload, dict):
+        try:
+            return max(0.0, float(payload.get("retry_after") or 0))
+        except (TypeError, ValueError):
+            pass
+    return 0.0
+
+
+def _network_error(error: Exception, action: str) -> MaxError:
+    detail = str(error) or type(error).__name__
+    return MaxError(f"сеть MAX ({action}): {detail}")
 
 
 def detect_provider(url: str) -> str:
@@ -51,7 +115,7 @@ def split_message(text: str):
     """(ссылки по провайдерам, текст без ссылок, нераспознанные ссылки).
 
     Одна ссылка на провайдер: повторная заменяет прежнюю — так оператор может
-    исправить ссылку, просто прислав новую.
+    исправить ссылку, просто прислав новую. Переносы строк сохраняются.
     """
     links, unknown = {}, []
     for raw in URL_RE.findall(text or ""):
@@ -61,7 +125,8 @@ def split_message(text: str):
             links[provider] = url
         elif url not in unknown:
             unknown.append(url)
-    rest = " ".join(URL_RE.sub(" ", text or "").split())
+    cleaned = re.sub(r"[ \t]+", " ", URL_RE.sub(" ", text or ""))
+    rest = "\n".join(line.strip() for line in cleaned.split("\n")).strip()
     return links, rest, unknown
 
 
@@ -135,6 +200,19 @@ def _upload_token(payload) -> str:
     return ""
 
 
+def message_id(payload) -> str:
+    """mid из ответа POST /messages (SendMessageResult)."""
+    if not isinstance(payload, dict):
+        return ""
+    message = payload.get("message")
+    if not isinstance(message, dict):
+        return ""
+    body = message.get("body")
+    if not isinstance(body, dict):
+        return ""
+    return str(body.get("mid") or "")
+
+
 class MaxClient:
     def __init__(self, token: str, api_url: str, ca_file: str = ""):
         self.token = token
@@ -150,68 +228,81 @@ class MaxClient:
         except Exception:
             return {}
 
+    def _headers(self) -> dict:
+        return {"Authorization": self.token}
+
     async def upload_media(self, data: bytes, upload_type: str = "image",
                            filename: str = "image.jpg",
                            content_type: str = "image/jpeg") -> str:
         if upload_type == "image" and len(data) > MAX_IMAGE_BYTES:
             raise MaxError("картинка больше 50 МБ")
-        headers = {"Authorization": self.token}
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{self.api_url}/uploads", params={"type": upload_type},
-                headers=headers, ssl=self._ssl(),
-            ) as response:
-                payload = await self._json(response)
-                url = payload.get("url") if isinstance(payload, dict) else None
-                if response.status != 200 or not url:
-                    raise MaxError(_error(payload, response.status))
-            form = aiohttp.FormData()
-            form.add_field("data", data, filename=filename, content_type=content_type)
-            async with session.post(url, data=form, headers=headers) as response:
-                payload = await self._json(response)
-                token = _upload_token(payload)
-                if response.status != 200 or not token:
-                    raise MaxError(_error(payload, response.status))
-                return token
+        timeout = aiohttp.ClientTimeout(total=120)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    f"{self.api_url}/uploads", params={"type": upload_type},
+                    headers=self._headers(), ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    url = payload.get("url") if isinstance(payload, dict) else None
+                    if response.status != 200 or not url:
+                        raise MaxError(_error(payload, response.status), status=response.status)
+                form = aiohttp.FormData()
+                form.add_field("data", data, filename=filename, content_type=content_type)
+                async with session.post(url, data=form, headers=self._headers()) as response:
+                    payload = await self._json(response)
+                    token = _upload_token(payload)
+                    if response.status != 200 or not token:
+                        raise MaxError(_error(payload, response.status), status=response.status)
+                    return token
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "uploads") from error
 
     async def upload_image(self, data: bytes, filename: str = "image.jpg",
                            content_type: str = "image/jpeg") -> str:
         return await self.upload_media(data, "image", filename, content_type)
 
-    async def updates(self, marker=None, timeout: int = 30, types: str = "",
+    async def updates(self, marker=None, timeout: int = 30, types=None,
                       limit: int = 100):
         """Одна порция обновлений: (updates, marker для следующего запроса)."""
         params = {"limit": limit, "timeout": timeout}
         if marker is not None:
             params["marker"] = marker
         if types:
-            params["types"] = types
+            params["types"] = types if isinstance(types, str) else ",".join(str(t) for t in types)
         timeout_total = aiohttp.ClientTimeout(total=timeout + 20)
-        async with updates_lock:
-            async with aiohttp.ClientSession(timeout=timeout_total) as session:
-                async with session.get(
-                    f"{self.api_url}/updates", params=params,
-                    headers={"Authorization": self.token}, ssl=self._ssl(),
-                ) as response:
-                    payload = await self._json(response)
-                    status = response.status
+        try:
+            async with updates_lock:
+                async with aiohttp.ClientSession(timeout=timeout_total) as session:
+                    async with session.get(
+                        f"{self.api_url}/updates", params=params,
+                        headers=self._headers(), ssl=self._ssl(),
+                    ) as response:
+                        payload = await self._json(response)
+                        status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "updates") from error
         if status != 200:
-            raise MaxError(_error(payload, status))
+            raise MaxError(_error(payload, status), status=status)
         if not isinstance(payload, dict):
             return [], None
         return payload.get("updates") or [], payload.get("marker")
 
     async def subscriptions(self) -> list:
         """Список вебхук-подписок бота."""
-        headers = {"Authorization": self.token}
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{self.api_url}/subscriptions", headers=headers, ssl=self._ssl(),
-            ) as response:
-                payload = await self._json(response)
-                if response.status != 200 or not isinstance(payload, dict):
-                    raise MaxError(_error(payload, response.status))
-                return payload.get("subscriptions") or []
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    f"{self.api_url}/subscriptions", headers=self._headers(), ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "subscriptions") from error
+        if status != 200 or not isinstance(payload, dict):
+            raise MaxError(_error(payload, status), status=status)
+        return payload.get("subscriptions") or []
 
     async def subscribe(self, url: str, secret: str = "",
                         update_types=None) -> dict:
@@ -223,63 +314,166 @@ class MaxClient:
             body["secret"] = secret
         if update_types:
             body["update_types"] = list(update_types)
-        headers = {"Authorization": self.token}
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{self.api_url}/subscriptions", headers=headers, json=body,
-                ssl=self._ssl(),
-            ) as response:
-                payload = await self._json(response)
-                status = response.status
-        if status != 200 or (isinstance(payload, dict) and payload.get("success") is False):
-            raise MaxError(_error(payload, status))
-        return payload if isinstance(payload, dict) else {}
-
-    async def unsubscribe(self, url: str) -> dict:
-        """DELETE /subscriptions?url=..."""
-        headers = {"Authorization": self.token}
-        async with aiohttp.ClientSession() as session:
-            async with session.delete(
-                f"{self.api_url}/subscriptions", params={"url": url},
-                headers=headers, ssl=self._ssl(),
-            ) as response:
-                payload = await self._json(response)
-                status = response.status
-        if status != 200 or (isinstance(payload, dict) and payload.get("success") is False):
-            raise MaxError(_error(payload, status))
-        return payload if isinstance(payload, dict) else {}
-
-    async def video_details(self, token: str) -> dict:
-        """Прямые ссылки на видео: GET /videos/{token}."""
-        headers = {"Authorization": self.token}
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{self.api_url}/videos/{token}", headers=headers, ssl=self._ssl(),
-            ) as response:
-                payload = await self._json(response)
-                if response.status != 200 or not isinstance(payload, dict):
-                    raise MaxError(_error(payload, response.status))
-                return payload
-
-    async def send(self, chat_id, body: dict) -> dict:
-        headers = {"Authorization": self.token}
-        async with aiohttp.ClientSession() as session:
-            for attempt in range(4):
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(
-                    f"{self.api_url}/messages", params={"chat_id": chat_id},
-                    headers=headers, json=body, ssl=self._ssl(),
+                    f"{self.api_url}/subscriptions", headers=self._headers(), json=body,
+                    ssl=self._ssl(),
                 ) as response:
                     payload = await self._json(response)
                     status = response.status
-                code = payload.get("code") if isinstance(payload, dict) else ""
-                # MAX обрабатывает загруженный файл не сразу.
-                if code == "attachment.not.ready" and attempt < 3:
-                    await asyncio.sleep(0.7 * (2 ** attempt))
-                    continue
-                if status != 200 or (isinstance(payload, dict) and payload.get("success") is False):
-                    raise MaxError(_error(payload, status))
-                return payload
-        raise MaxError("MAX не принял сообщение")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "subscribe") from error
+        if status != 200 or not isinstance(payload, dict) or payload.get("success") is not True:
+            raise MaxError(_error(payload, status), status=status)
+        return payload
+
+    async def unsubscribe(self, url: str) -> dict:
+        """DELETE /subscriptions?url=..."""
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.delete(
+                    f"{self.api_url}/subscriptions", params={"url": url},
+                    headers=self._headers(), ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "unsubscribe") from error
+        if status != 200 or not isinstance(payload, dict) or payload.get("success") is not True:
+            raise MaxError(_error(payload, status), status=status)
+        return payload
+
+    async def video_details(self, token: str) -> dict:
+        """Прямые ссылки на видео: GET /videos/{token}."""
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    f"{self.api_url}/videos/{token}", headers=self._headers(), ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "video_details") from error
+        if status != 200 or not isinstance(payload, dict):
+            raise MaxError(_error(payload, status), status=status)
+        return payload
+
+    async def send(self, chat_id, body: dict) -> dict:
+        timeout = aiohttp.ClientTimeout(total=60)
+        not_ready_idx = 0
+        attempt = 0
+        max_attempts = 4
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                while True:
+                    async with _chat_rate_slot(chat_id):
+                        async with session.post(
+                            f"{self.api_url}/messages", params={"chat_id": chat_id},
+                            headers=self._headers(), json=body, ssl=self._ssl(),
+                        ) as response:
+                            payload = await self._json(response)
+                            status = response.status
+                            retry_after = _retry_after(response, payload)
+                    code = payload.get("code") if isinstance(payload, dict) else ""
+                    # MAX обрабатывает загруженный файл не сразу; видео может готовиться ~минуту.
+                    if code == "attachment.not.ready":
+                        if not_ready_idx >= len(ATTACHMENT_NOT_READY_DELAYS):
+                            raise MaxAttachmentNotReady(
+                                "вложение MAX не готово после ожидания (attachment.not.ready)",
+                                status=status,
+                            )
+                        delay = ATTACHMENT_NOT_READY_DELAYS[not_ready_idx]
+                        not_ready_idx += 1
+                        await asyncio.sleep(delay)
+                        continue
+                    if status == 429:
+                        attempt += 1
+                        if attempt >= max_attempts:
+                            raise MaxError(_error(payload, status), status=status,
+                                           retry_after=retry_after)
+                        await asyncio.sleep(retry_after or 1.0)
+                        continue
+                    if status in (502, 503, 504):
+                        attempt += 1
+                        if attempt >= max_attempts:
+                            raise MaxError(_error(payload, status), status=status)
+                        await asyncio.sleep(min(float(2 ** (attempt - 1)), 4.0))
+                        continue
+                    if status != 200 or not isinstance(payload, dict) or payload.get("success") is False:
+                        raise MaxError(_error(payload, status), status=status, retry_after=retry_after)
+                    if not message_id(payload):
+                        raise MaxError("MAX не вернул mid отправленного сообщения", status=status)
+                    return payload
+        except MaxError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            log.warning(
+                "MAX POST /messages: сеть/таймаут (%s); сообщение могло быть доставлено, "
+                "повтор внутри send не выполняется", error,
+            )
+            raise _network_error(error, "POST /messages") from error
+
+    async def edit_message(self, message_id: str, text: str, buttons: Optional[list] = None,
+                           attachments: Optional[list] = None) -> dict:
+        body = {"text": (text or "")[:4000], "notify": False}
+        if attachments is not None:
+            body["attachments"] = attachments
+        elif buttons is not None:
+            body["attachments"] = (
+                [{"type": "inline_keyboard", "payload": {"buttons": buttons}}]
+                if buttons else []
+            )
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.put(
+                    f"{self.api_url}/messages", params={"message_id": message_id},
+                    headers=self._headers(), json=body, ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "edit_message") from error
+        if status != 200 or not isinstance(payload, dict) or payload.get("success") is not True:
+            raise MaxError(_error(payload, status), status=status)
+        return payload
+
+    async def answer_callback(self, callback_id: str, notification: str) -> dict:
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    f"{self.api_url}/answers", params={"callback_id": callback_id},
+                    headers=self._headers(), json={"notification": (notification or "")[:200]},
+                    ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "answer_callback") from error
+        if status != 200 or not isinstance(payload, dict) or payload.get("success") is not True:
+            raise MaxError(_error(payload, status), status=status)
+        return payload
+
+    async def delete_message(self, message_id: str) -> dict:
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.delete(
+                    f"{self.api_url}/messages", params={"message_id": message_id},
+                    headers=self._headers(), ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "delete_message") from error
+        if status != 200 or not isinstance(payload, dict) or payload.get("success") is not True:
+            raise MaxError(_error(payload, status), status=status)
+        return payload
 
 
 async def publish(token: str, api_url: str, chat_id, text: str, links: dict,
@@ -292,7 +486,8 @@ async def publish(token: str, api_url: str, chat_id, text: str, links: dict,
     if image:
         try:
             image_token = await client.upload_image(image, filename, content_type)
-        except MaxError:
+        except MaxError as error:
+            log.warning("MAX: не удалось загрузить изображение: %s", error)
             image_note = "без картинки — MAX не принял изображение; "
     attempts = [
         (True, False),
@@ -307,42 +502,36 @@ async def publish(token: str, api_url: str, chat_id, text: str, links: dict,
             else:
                 mode = "ссылки в тексте"
             return payload, image_note + mode
-        except MaxError:
-            pass
+        except MaxAttachmentNotReady as error:
+            raise MaxError(
+                "Изображение ещё обрабатывается в MAX (дольше двух минут) — "
+                "пост не отправлен без картинки, повтори публикацию позже"
+            ) from error
+        except MaxError as error:
+            log.warning("MAX: формат (%s, ссылки в тексте=%s) отклонён: %s",
+                        with_keyboard, links_in_text, error)
     body = message_body(text, links, "", False, True)
     payload = await client.send(chat_id, body)
     return payload, image_note + "ссылки в тексте"
 
 
-def message_id(payload) -> str:
-    """mid из ответа POST /messages (SendMessageResult)."""
-    if not isinstance(payload, dict):
-        return ""
-    message = payload.get("message")
-    if not isinstance(message, dict):
-        return ""
-    body = message.get("body")
-    if not isinstance(body, dict):
-        return ""
-    return str(body.get("mid") or "")
-
-
 async def find_channel(token: str, api_url: str, timeout: int = 60, ca_file: str = ""):
-    """chat_id канала из события bot_added (бот только что добавлен в канал)."""
+    """Одиночный поиск chat_id по bot_added вне работающего poll_max.
+
+    Для штатного режима используйте mirror.find_max_channel: он не дерётся
+    за /updates с активным long polling.
+    """
     client = MaxClient(token, api_url, ca_file)
-    headers = {"Authorization": token}
-    timeout_total = aiohttp.ClientTimeout(total=timeout + 20)
-    async with updates_lock:
-        async with aiohttp.ClientSession(timeout=timeout_total) as session:
-            async with session.get(
-                f"{client.api_url}/updates",
-                params={"limit": 100, "timeout": timeout},
-                headers=headers, ssl=client._ssl(),
-            ) as response:
-                payload = await client._json(response)
-                if response.status != 200:
-                    raise MaxError(_error(payload, response.status))
-    for update in payload.get("updates", []):
-        if update.get("update_type") == "bot_added" and update.get("is_channel"):
-            return update.get("chat_id")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    marker = None
+    while loop.time() < deadline:
+        req_timeout = int(max(1, min(10, deadline - loop.time())))
+        updates, next_marker = await client.updates(marker, timeout=req_timeout,
+                                                    types="bot_added")
+        if next_marker is not None:
+            marker = next_marker
+        for update in updates:
+            if update.get("update_type") == "bot_added":
+                return update.get("chat_id")
     return None

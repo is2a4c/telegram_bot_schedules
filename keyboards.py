@@ -1,4 +1,4 @@
-"""Все клавиатуры бота. Логики здесь нет — только то, что видит пользователь."""
+"""Клавиатуры бота без бизнес-логики. Минимум кнопок и вложенных экранов."""
 from datetime import date as date_cls, timedelta
 from typing import Optional
 
@@ -11,7 +11,6 @@ WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAYS_FULL = [
     "понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
 ]
-
 
 KIND_CODES = {"responsible": "r", "trainee": "t"}
 
@@ -34,7 +33,7 @@ def back(data: str = "menu") -> InlineKeyboardButton:
 def learned_menu(team_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("🗑 Забыть всё выученное", "learn:forget")],
-        [back(f"tm:{team_id}:cat:auto")],
+        [back(f"tm:{team_id}:cat:settings")],
     ])
 
 
@@ -61,12 +60,14 @@ def skills_short(person_id: int, team_id: int) -> str:
 def _skills_label(roles: list, mastery_by_role: dict) -> str:
     parts = []
     for r in roles:
+        if r.combine:
+            continue
         st = mastery_by_role.get(r.key)
         if st == "responsible":
             parts.append(r.emoji)
         elif st == "trainee":
             parts.append(f"{r.emoji}🌱")
-    return " ".join(parts) or "без служений"
+    return " ".join(parts) or "без ролей"
 
 
 def label(row) -> str:
@@ -75,7 +76,6 @@ def label(row) -> str:
 
 
 def roster(team_id: int, full: bool = True) -> InlineKeyboardMarkup:
-    """full=False — вид для куратора роли: без общих для команды действий."""
     rows = []
     roles = db.roles_for_team(team_id)
     skills = db.skills_by_person(team_id)
@@ -91,7 +91,7 @@ def roster(team_id: int, full: bool = True) -> InlineKeyboardMarkup:
         rows.append([btn("➕ Добавить человека", "add"), btn("🔄 Подтянуть имена", "sync")])
     else:
         rows.append([btn("➕ Добавить человека", "add")])
-    rows.append([back(f"tm:{team_id}:cat:team")])
+    rows.append([back(f"tm:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -106,10 +106,10 @@ def delete_confirm(person_id: int) -> InlineKeyboardMarkup:
 
 
 def person(person_id: int, team_id: int, roles: Optional[set] = None) -> InlineKeyboardMarkup:
-    """roles — ключи ролей, которыми можно управлять (куратор роли);
-    None — вся команда, вместе с переименованием/выключением/удалением."""
     rows = []
     for r in db.roles_for_team(team_id):
+        if r.combine:
+            continue
         if roles is not None and r.key not in roles:
             continue
         st = skill_state(person_id, r.key)
@@ -128,81 +128,119 @@ def person(person_id: int, team_id: int, roles: Optional[set] = None) -> InlineK
 
 # ---------- расписания ----------
 
-def upcoming_dates(team_id: int, count: int = 6) -> list:
-    """Ближайшие даты служений по выбранным дням недели."""
+def upcoming_dates(team_id: int, count: int = 6, include_today: bool = True) -> list:
+    """Ближайшие даты служений по выбранным дням недели (в локальном часовом поясе)."""
     days = db.service_days(team_id) or [6]
-    today = date_cls.today()
+    today = local_now().date()
     out = []
     for shift in range(0, 90):
         d = today + timedelta(days=shift)
-        if d.weekday() in days:
-            out.append(d.isoformat())
-            if len(out) >= count:
-                break
+        if include_today or shift > 0:
+            if d.weekday() in days:
+                out.append(d.isoformat())
+                if len(out) >= count:
+                    break
     return out
 
 
 def _sched_mark(team_id: int, iso: str) -> str:
     s = db.get_schedule(team_id, iso)
     if not s:
-        return "—"
-    rows = db.assignments_of(s["id"])
+        return "не собрано"
+    rows = [a for a in db.assignments_of(s["id"]) if a["role"] not in {r.key for r in db.roles_for_team(team_id) if r.combine}]
     if s["status"] == "published":
-        return "опубликовано ✅"
+        return "в посте ✅"
     if s["status"] == "reserved":
         return "есть бронь 🔒"
     if s["status"] == "ready":
         return "готово к публикации"
-    total = len(rows)
     ok = sum(1 for r in rows if r["status"] == "confirmed")
+    total = sum(1 for r in rows if r["person_id"])
     gap = sum(1 for r in rows if r["status"] == "vacant")
-    if s["status"] == "draft":
-        return "черновик" + (f", дыр: {gap}" if gap else "")
-    return f"ответили {ok}/{total}" + (f", дыр: {gap}" if gap else "")
+    return f"ответили {ok}/{total}" + (f", пусто: {gap}" if gap else "")
+
+
 
 
 def schedules_menu(team_id: int) -> InlineKeyboardMarkup:
-    import scheduler
+    """Компактный список будущих служений — для брони и перехода на нужную дату."""
     rows = []
-    for iso in upcoming_dates(team_id):
+    for iso in upcoming_dates(team_id, count=8):
         d = date_cls.fromisoformat(iso)
         rows.append([btn(
-            f"{scheduler.human_date(iso).lower()}, {WEEKDAYS[d.weekday()].lower()} · "
-            f"{_sched_mark(team_id, iso)}",
+            f"{scheduler_date_label(iso)}, {WEEKDAYS[d.weekday()].lower()} · {_sched_mark(team_id, iso)}",
             f"sc:{iso}:{team_id}",
         )])
-    rows.append([back(f"tm:{team_id}:cat:work")])
+    rows.append([back(f"tm:{team_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def scheduler_date_label(iso: str) -> str:
+    import scheduler
+    return scheduler.human_date(iso).lower()
+
+
+def booking_dates_menu(team_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    for iso in upcoming_dates(team_id, count=8):
+        d = date_cls.fromisoformat(iso)
+        rows.append([btn(
+            f"{scheduler_date_label(iso)} ({WEEKDAYS[d.weekday()].lower()}) · {_sched_mark(team_id, iso)}",
+            f"br:{team_id}:{iso}",
+        )])
+    rows.append([back("sched")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def schedule_card(team_id: int, iso: str, full: bool = True) -> InlineKeyboardMarkup:
-    """full=False — куратор роли: только замена в своих слотах."""
     s = db.get_schedule(team_id, iso)
     rows = []
     if not full:
         if s and s["status"] != "reserved":
-            rows.append([btn("✏️ Заменить", f"ch:{iso}:{team_id}")])
-    elif not s or s["status"] == "reserved":
-        rows.append([btn("🎲 Собрать расписание", f"mk:{iso}:{team_id}")])
+            rows.append([btn("✏️ Изменить", f"ch:{iso}:{team_id}")])
+        rows.append([btn("🔒 Бронь на будущее", f"brm:{team_id}")])
+        rows.append([back("sched")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    if not s or s["status"] == "reserved":
+        first_row = [btn("🎲 Собрать расписание", f"mk:{iso}:{team_id}")]
         if s:
-            rows.append([btn("🗑 Удалить", f"dl:{iso}:{team_id}")])
-    else:
-        rows.append([
-            btn("🔄 Пересобрать", f"mk:{iso}:{team_id}"),
-            btn("✏️ Заменить", f"ch:{iso}:{team_id}"),
-        ])
-        open_rows = [a for a in db.assignments_of(s["id"]) if a["status"] != "confirmed"]
-        polls = [p for p in db.polls_of_schedule(s["id"]) if p["status"] == "pending"]
-        if open_rows:
-            rows.append([btn("📨 Спросить всех", f"as:{iso}:{team_id}")])
+            first_row.append(btn("🗑 Удалить", f"dl:{iso}:{team_id}"))
+        rows.append(first_row)
+        rows.append([btn("🔒 Бронь на будущее", f"brm:{team_id}")])
+        rows.append([back("sched")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    rows.append([
+        btn("✏️ Изменить", f"ch:{iso}:{team_id}"),
+        btn("🔄 Пересобрать", f"mk:{iso}:{team_id}"),
+    ])
+    rows.append([
+        btn("📊 Лист", f"sh:{iso}:{team_id}"),
+        btn("✏️ Описание", f"sd:{iso}:{team_id}"),
+    ])
+    combine_keys = {r.key for r in db.roles_for_team(team_id) if r.combine}
+    open_rows = [a for a in db.assignments_of(s["id"]) if a["status"] in {"pending", "vacant"} and a["role"] not in combine_keys]
+    polls = [p for p in db.polls_of_schedule(s["id"]) if p["status"] == "pending"]
+    if open_rows:
+        remind_row = [btn("📨 Спросить всех", f"as:{iso}:{team_id}")]
         if polls or any(a["asked_at"] for a in open_rows if a["status"] == "pending"):
-            rows.append([btn("🔔 Напомнить молчунам", f"rm:{iso}:{team_id}")])
+            remind_row.append(btn("🔔 Напомнить", f"rm:{iso}:{team_id}"))
+        rows.append(remind_row)
+    if s["status"] != "published":
         rows.append([btn("📤 Опубликовать", f"pb:{iso}:{team_id}")])
-        rows.append([btn("✏️ Описание", f"sd:{iso}:{team_id}")])
-        rows.append([btn("🗑 Удалить", f"dl:{iso}:{team_id}")])
-    rows.append([btn("🔒 Забронировать место", f"br:{team_id}:{iso}")])
-    rows.append([back("sched")])
+    rows.append([btn("🔒 Бронь на будущее", f"brm:{team_id}")])
+    rows.append([back(f"tm:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
+
+def sheet_markup(team_id: int, iso: str, schedule_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [btn("✏️ Изменить слоты", f"ch:{iso}:{team_id}"), btn("🔄 Обновить", f"sh:{iso}:{team_id}")],
+        [back(f"sc:{iso}:{team_id}")],
+    ])
 
 
 def schedule_delete_confirm(team_id: int, iso: str) -> InlineKeyboardMarkup:
@@ -212,8 +250,6 @@ def schedule_delete_confirm(team_id: int, iso: str) -> InlineKeyboardMarkup:
 
 
 def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKeyboardMarkup:
-    """Выбор места в расписании, которое нужно переиграть. roles — только
-    слоты этих ролей (куратор роли); None — все."""
     s = db.get_schedule(team_id, iso)
     rows = []
     seen_roles = set()
@@ -225,9 +261,9 @@ def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKey
         emoji = role.emoji if role else "•"
         who = a["name"] if a["person_id"] else "— пусто —"
         kind = " · стажёр" if a["kind"] == "trainee" else ""
-        code = KIND_CODES[a["kind"]]
+        code = KIND_CODES.get(a["kind"], "r")
         row = [btn(f"{emoji} {title}{kind}: {who}", f"cs:{iso}:{a['role']}:{code}:{a['slot']}:{team_id}")]
-        if a["kind"] == "responsible" and a["role"] not in seen_roles:
+        if a["kind"] == "responsible" and not (role and role.combine) and a["role"] not in seen_roles:
             seen_roles.add(a["role"])
             row.append(btn("➕ Стажёр", f"ta:{iso}:{a['role']}:{team_id}"))
         rows.append(row)
@@ -235,10 +271,16 @@ def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKey
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+
+
 def trainee_candidates_menu(
     iso: str, role_key: str, candidates: list, team_id: int
 ) -> InlineKeyboardMarkup:
-    rows = [[btn(label(p), f"tp:{iso}:{role_key}:{p['id']}:{team_id}")] for p in candidates]
+    rows = []
+    for item in candidates:
+        p = item[0] if isinstance(item, tuple) else item
+        tag = item[1] if isinstance(item, tuple) else ""
+        rows.append([btn(f"{label(p)}{tag}"[:60], f"tp:{iso}:{role_key}:{p['id']}:{team_id}")])
     rows.append([back(f"ch:{iso}:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -246,50 +288,46 @@ def trainee_candidates_menu(
 def offer_candidates(
     assignment_id: int, role_key: str, kind: str, candidates: list, iso: str, team_id: int
 ) -> InlineKeyboardMarkup:
-    rows = [[btn(label(p), f"of:{assignment_id}:{p['id']}")] for p in candidates]
+    rows = [[btn(label(p), f"of:{assignment_id}:{p['id']}")] for p in candidates[:25]]
     rows.append([back(f"sc:{iso}:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def candidates_menu(
-    iso: str, role_key: str, kind: str, slot: int, candidates: list, team_id: int
+    iso: str, role_key: str, kind: str, slot: int, candidates: list, team_id: int,
+    current_assignment_id: Optional[int] = None,
 ) -> InlineKeyboardMarkup:
     code = KIND_CODES[kind]
     rows = []
-    for p in candidates:
-        rows.append([btn(label(p), f"cp:{iso}:{role_key}:{code}:{slot}:{p['id']}:{team_id}")])
+    if current_assignment_id is not None:
+        rows.append([btn("✅ Подтвердить текущего человека", f"cok:{current_assignment_id}:{team_id}")])
+    for item in candidates:
+        p = item[0] if isinstance(item, tuple) else item
+        tag = item[1] if isinstance(item, tuple) else ""
+        rows.append([btn(f"{label(p)}{tag}"[:64], f"cp:{iso}:{role_key}:{code}:{slot}:{p['id']}:{team_id}")])
     rows.append([btn("🕳 Оставить пустым", f"cp:{iso}:{role_key}:{code}:{slot}:0:{team_id}")])
     rows.append([back(f"ch:{iso}:{team_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ---------- автопилот ----------
+# ---------- настройки и автопилот (автопилот всегда включён) ----------
 
 def auto_menu(team_id: int) -> InlineKeyboardMarkup:
-    on = db.get_flag(team_id, "auto_enabled")
     days = db.service_days(team_id)
-    days_text = ", ".join(WEEKDAYS[d] for d in days) if days else "не выбраны"
+    days_text = ", ".join(WEEKDAYS[d] for d in days) if days else "Вс"
     chat = (
         db.get_setting(team_id, "publish_chat_title")
         or db.get_setting(team_id, "publish_chat")
         or "не задан"
     )
-    thread = db.get_setting(team_id, "publish_thread_title")
-    if thread:
-        chat = f"{chat} → {thread}"
-    pub = "сам публикую" if db.get_flag(team_id, "auto_publish") else "спрошу тебя"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [btn("🤖 Автопилот: ВКЛ ✅" if on else "🤖 Автопилот: выкл", "a:toggle")],
-        [btn(f"📆 Дни служений: {days_text}", "a:days")],
-        [btn(f"⏳ Собирать за {db.get_int(team_id, 'lead_days')} дн.", "a:lead")],
-        [btn(f"📤 Публикация: {pub}", "a:pub")],
-        [btn(
-            f"🕐 Публиковать за {db.get_int(team_id, 'publish_hours')} ч. до начала",
-            "a:hours",
-        )],
+        [btn(f"📆 День события: {days_text}", "a:days"), btn(f"⏳ За {db.get_int(team_id, 'lead_days')} дн.", "a:lead")],
+        [btn(f"🕐 Публиковать за {db.get_int(team_id, 'publish_hours')} ч.", "a:hours")],
         [btn(f"📢 Чат: {chat}", "a:chat")],
-        [back(f"tm:{team_id}:cat:auto")],
+        [back(f"tm:{team_id}:cat:settings")],
     ])
+
+
 
 
 def days_menu(team_id: int) -> InlineKeyboardMarkup:
@@ -319,10 +357,7 @@ def choice_menu(key: str, values: list, current: int, suffix: str) -> InlineKeyb
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# Кнопки уведомлений несут team_id: к нажатию «текущей» может быть другая команда.
-
 def open_schedule(team_id: int, iso: str) -> InlineKeyboardMarkup:
-    """Просто открыть карточку — без опасных действий рядом."""
     return InlineKeyboardMarkup(inline_keyboard=[[
         btn("👀 Открыть расписание", f"sc:{iso}:{team_id}"),
     ]])
@@ -338,7 +373,6 @@ def publish_prompt(team_id: int, iso: str) -> InlineKeyboardMarkup:
 # ---------- команды ----------
 
 def teams_menu(teams: list, is_superadmin: bool, can_publish: bool = False) -> InlineKeyboardMarkup:
-    """Стартовый экран: список команд и разделы. Всё остальное — в карточке команды."""
     rows = []
     for t in teams:
         mark = "👤" if t["curator_tg_id"] else "—"
@@ -354,7 +388,6 @@ def teams_menu(teams: list, is_superadmin: bool, can_publish: bool = False) -> I
 
 
 def publications_menu(can_manage_editors: bool) -> InlineKeyboardMarkup:
-    """Публикации в каналы: посты и доступ редакторов — не привязано к команде."""
     rows = [[btn("📢 Пост в каналы", "maxpost")]]
     if can_manage_editors:
         rows.append([btn("✍️ Редакторы", "editors")])
@@ -363,7 +396,6 @@ def publications_menu(can_manage_editors: bool) -> InlineKeyboardMarkup:
 
 
 def editors_menu(editors: list) -> InlineKeyboardMarkup:
-    """Список редакторов: тап по имени снимает доступ."""
     rows = []
     for e in editors:
         nick = f" @{e['username']}" if e["username"] else ""
@@ -386,13 +418,9 @@ def maxpost_draft(has_links: bool) -> InlineKeyboardMarkup:
 
 
 def team_card(team_id: int, full: bool = True) -> InlineKeyboardMarkup:
-    """full=False — карточка для куратора роли: только рабочие разделы."""
-    rows = [
-        [btn("📅 Служения", f"tm:{team_id}:cat:work")],
-        [btn("👥 Команда", f"tm:{team_id}:cat:team")],
-    ]
+    """Главный экран команды: только расписание, команда и настройки."""
+    rows = [[btn("📅 Расписание", "sched")], [btn("👥 Команда", f"tm:{team_id}:cat:team")]]
     if full:
-        rows.append([btn("🤖 Автопилот", f"tm:{team_id}:cat:auto")])
         rows.append([btn("⚙️ Настройки", f"tm:{team_id}:cat:settings")])
     rows.append([back("menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -400,35 +428,33 @@ def team_card(team_id: int, full: bool = True) -> InlineKeyboardMarkup:
 
 def team_work_menu(team_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [btn("📋 Расписания", "sched")],
-        [btn("📊 Приоритет людей", f"tm:{team_id}:priority")],
+        [btn("📋 Расписание", "sched")],
+        [btn("📊 Лист", f"sh_nearest:{team_id}")],
         [back(f"tm:{team_id}")],
     ])
 
 
 def team_people_menu(team_id: int, is_superadmin: bool, full: bool = True) -> InlineKeyboardMarkup:
-    """full=False — куратор роли: только ростер, без управления командой."""
+    """Расширенное меню команды — вынесено в настройки, чтобы не перегружать главный экран."""
     rows = [[btn("👥 Люди", "list")]]
     if full:
         rows.append([btn("🎯 Кураторы ролей", f"tm:{team_id}:rcur")])
     if is_superadmin:
         rows.append([btn("⚙️ Роли", f"tm:{team_id}:roles")])
-        rows.append([btn("👤 Назначить куратора", f"tm:{team_id}:curator")])
-    rows.append([back(f"tm:{team_id}")])
+        rows.append([btn("👤 Куратор команды", f"tm:{team_id}:curator")])
+    rows.append([back(f"tm:{team_id}:cat:settings")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def team_auto_menu(team_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [btn("🤖 Автопилот", "auto")],
-        [btn("⏱ Начало служения", f"tm:{team_id}:service_time")],
-        [btn("🧠 Чему я научился", "learn")],
-        [back(f"tm:{team_id}")],
-    ])
+    return auto_menu(team_id)
 
 
 def team_settings_menu(team_id: int, is_superadmin: bool) -> InlineKeyboardMarkup:
-    rows = [[btn("🔗 Привязка группы", f"tm:{team_id}:group")]]
+    rows = auto_menu(team_id).inline_keyboard[:-1]
+    rows = list(rows)
+    rows.append([btn("⏱ Начало", f"tm:{team_id}:service_time"), btn("🔗 Группа", f"tm:{team_id}:group")])
+    rows.append([btn("👥 Роли и кураторы", f"tm:{team_id}:team_admin")])
     if is_superadmin:
         rows.append([btn("🗑 Удалить команду", f"tm:{team_id}:del")])
     rows.append([back(f"tm:{team_id}")])
@@ -441,12 +467,11 @@ def role_curators_menu(team_id: int) -> InlineKeyboardMarkup:
         n = len(db.role_curators(team_id, r.key))
         mark = f"👤 {n}" if n else "—"
         rows.append([btn(f"{r.emoji} {r.title} · {mark}", f"tm:{team_id}:rcur_role:{r.key}")])
-    rows.append([back(f"tm:{team_id}:cat:team")])
+    rows.append([back(f"tm:{team_id}:team_admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def role_curators_of(team_id: int, key: str, curators: list) -> InlineKeyboardMarkup:
-    """curators — [(tg_id, имя)]; тап по куратору снимает его с роли."""
     rows = [
         [btn(f"✖ {name}", f"tm:{team_id}:rcur_del:{key}:{tg_id}")]
         for tg_id, name in curators
@@ -458,16 +483,17 @@ def role_curators_of(team_id: int, key: str, curators: list) -> InlineKeyboardMa
 
 def service_time_menu(team_id: int, times: dict, service_days: list) -> InlineKeyboardMarkup:
     rows = []
+    shown_days = set(service_days)
     for weekday in range(7):
         value = times.get(weekday)
-        mark = "•" if weekday in service_days else " "
+        mark = "•" if weekday in shown_days else " "
         rows.append([btn(
             f"{mark} {WEEKDAYS[weekday]} · {value or '—'}",
             f"tm:{team_id}:service_time:{weekday}",
         )])
     if times:
         rows.append([btn("🗑 Убрать все дни", f"tm:{team_id}:service_time_clear")])
-    rows.append([back(f"tm:{team_id}:cat:auto")])
+    rows.append([back("auto")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -487,15 +513,17 @@ def team_delete_confirm(team_id: int) -> InlineKeyboardMarkup:
 def roles_menu(team_id: int) -> InlineKeyboardMarkup:
     rows = []
     for r in db.roles_for_team(team_id):
-        combine = "🤝 Совмещать" if r.combine else "🚫 Не совмещать"
+        combine = "🤝 Совмещаемая" if r.combine else "Обычная"
         rows.append([
             btn(f"{r.emoji} {r.title} ({r.slots})", f"tm:{team_id}:role_edit:{r.key}"),
             btn(combine, f"tm:{team_id}:role_combine:{r.key}"),
             btn("🗑", f"tm:{team_id}:role_del:{r.key}"),
         ])
     rows.append([btn("➕ Добавить роль", f"tm:{team_id}:role_add")])
-    rows.append([back(f"tm:{team_id}:cat:team")])
+    rows.append([back(f"tm:{team_id}:team_admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 
 
 def role_form_cancel(team_id: int) -> InlineKeyboardMarkup:
@@ -503,7 +531,6 @@ def role_form_cancel(team_id: int) -> InlineKeyboardMarkup:
 
 
 def cancel_to(data: str) -> InlineKeyboardMarkup:
-    """Универсальная кнопка отмены, ведущая на произвольный callback_data."""
     return InlineKeyboardMarkup(inline_keyboard=[[btn("Отмена", data)]])
 
 
@@ -526,6 +553,8 @@ def reservation_slots(team_id: int, iso: str, roles: Optional[set] = None) -> In
     } if s else {}
     rows = []
     for role in db.roles_for_team(team_id):
+        if role.combine:
+            continue
         if roles is not None and role.key not in roles:
             continue
         for slot in range(role.slots):
@@ -541,8 +570,13 @@ def reservation_slots(team_id: int, iso: str, roles: Optional[set] = None) -> In
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+
+
 def reservation_candidates(team_id: int, iso: str, role: str, slot: int, candidates: list) -> InlineKeyboardMarkup:
-    rows = [[btn(label(p), f"bp:{team_id}:{iso}:{role}:{slot}:{p['id']}")] for p in candidates]
+    rows = []
+    for item in candidates:
+        p = item[0] if isinstance(item, tuple) else item
+        rows.append([btn(label(p), f"bp:{team_id}:{iso}:{role}:{slot}:{p['id']}")])
     rows.append([btn("🔓 Снять бронь", f"bp:{team_id}:{iso}:{role}:{slot}:0")])
     rows.append([back(f"br:{team_id}:{iso}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

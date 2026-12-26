@@ -78,7 +78,9 @@ class MaxPostHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cb.answers[-1], ('Сначала пришли ссылку', True))
 
         mx.max_apply(state.data['maxpost'], 'https://youtu.be/abc123')
-        with patch.object(mx, 'MAX_BOT_TOKEN', ''), patch.object(mx, 'max_ready', return_value=False), patch.object(mx, 'tg_ready', return_value=False):
+        with patch.object(mx, 'MAX_BOT_TOKEN', ''), \
+                patch.object(mx, 'max_ready', return_value=False), \
+                patch.object(mx, 'tg_ready', return_value=False):
             await mx.cb_maxpost_publish(cb, state)
         self.assertEqual(cb.answers[-1], ('Каналы не настроены', True))
         self.assertIn('Не опубликовать', cb.message.answers[-1][0])
@@ -103,7 +105,7 @@ class MaxPostHandlerTests(unittest.IsolatedAsyncioTestCase):
             await mx.cb_maxpost_publish(cb, state)
 
         self.assertIsNone(state.state)
-        self.assertTrue(any('Опубликовано' in text for text, _ in cb.message.answers))
+        self.assertTrue(any('Готово, опубликовал' in text for text, _ in cb.message.answers))
         self.assertNotIn(42, mx.max_publishing)
 
     async def test_postchannel_mirror_and_editors_management(self):
@@ -137,11 +139,239 @@ class MaxPostHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_on_channel_post_logs_mirror_failure(self):
         with (
+            patch.object(mx.mirror, 'enabled', return_value=True),
+            patch.object(mx.mirror, '_is_tg_channel', return_value=True),
             patch.object(mx.mirror, 'on_tg_post', new=AsyncMock(side_effect=RuntimeError('max down'))),
             self.assertLogs('media_bot', level='ERROR') as logs,
         ):
             await mx.on_channel_post(FakeMessage(42))
         self.assertTrue(any('не удалось переслать пост' in line for line in logs.output))
+
+    async def test_on_channel_post_skips_foreign_or_disabled(self):
+        from aiogram.dispatcher.event.bases import SkipHandler
+
+        with (
+            patch.object(mx.mirror, 'enabled', return_value=False),
+            patch.object(mx.mirror, 'on_tg_post', new=AsyncMock()) as mirror_post,
+        ):
+            with self.assertRaises(SkipHandler):
+                await mx.on_channel_post(FakeMessage(42))
+            mirror_post.assert_not_awaited()
+
+        with (
+            patch.object(mx.mirror, 'enabled', return_value=True),
+            patch.object(mx.mirror, '_is_tg_channel', return_value=False),
+            patch.object(mx.mirror, 'on_tg_post', new=AsyncMock()) as mirror_post,
+        ):
+            with self.assertRaises(SkipHandler):
+                await mx.on_channel_post(FakeMessage(42))
+            mirror_post.assert_not_awaited()
+
+
+    async def test_single_channel_publish_completes_and_keeps_team_id(self):
+        state = FakeState({'maxpost': mx.empty_draft(), 'team_id': 77})
+        mx.max_apply(state.data['maxpost'], 'Анонс https://youtu.be/abc123')
+        cb = FakeCallback(42, 'mx:go')
+        with (
+            patch.object(mx, 'max_ready', return_value=False),
+            patch.object(mx, 'tg_ready', return_value=True),
+            patch.object(mx, 'tg_post_channel', return_value='-100123'),
+            patch.object(mx, 'publish_telegram', new=AsyncMock(return_value=SimpleNamespace(message_id=5))),
+            patch.object(mx.mirror, 'ignore', side_effect=RuntimeError('mirror_map locked')),
+            patch.object(mx, 'show_teams_screen', new=AsyncMock()),
+        ):
+            await mx.cb_maxpost_publish(cb, state)
+        self.assertIsNone(state.state)
+        self.assertEqual(state.data, {'team_id': 77})
+        self.assertTrue(any('Готово, опубликовал' in text for text, _ in cb.message.answers))
+
+        state = FakeState({'maxpost': mx.empty_draft(), 'team_id': 88})
+        mx.max_apply(state.data['maxpost'], 'Анонс https://youtu.be/abc123')
+        cb2 = FakeCallback(42, 'mx:go')
+        payload = {'message': {'body': {'mid': 'mx-only-1'}}}
+        with (
+            patch.object(mx, 'max_ready', return_value=True),
+            patch.object(mx, 'tg_ready', return_value=False),
+            patch.object(mx, 'MAX_BOT_TOKEN', 'tok'),
+            patch.object(mx, 'max_channel', return_value='max-chan'),
+            patch.object(mx.max_post, 'publish', new=AsyncMock(return_value=(payload, 'кнопки'))),
+            patch.object(mx.mirror, 'ignore'),
+            patch.object(mx, 'show_teams_screen', new=AsyncMock()),
+        ):
+            await mx.cb_maxpost_publish(cb2, state)
+        self.assertIsNone(state.state)
+        self.assertEqual(state.data, {'team_id': 88})
+        self.assertTrue(any('Готово, опубликовал' in text for text, _ in cb2.message.answers))
+
+    async def test_republish_edits_sent_posts_in_place(self):
+        draft = mx.empty_draft()
+        mx.max_apply(draft, 'Первый https://youtu.be/abc123')
+        draft.update(
+            sent_max=True, sent_max_mid='mx-10',
+            sent_tg=True, sent_tg_message_id=10, sent_tg_chat='-100123',
+        )
+        draft['text'] = 'Второй текст'
+        state = FakeState({'maxpost': draft})
+        cb = FakeCallback(42, 'mx:go')
+        client = SimpleNamespace(edit_message=AsyncMock(return_value={'success': True}))
+        with (
+            patch.object(mx, 'max_ready', return_value=True),
+            patch.object(mx, 'tg_ready', return_value=True),
+            patch.object(mx, 'MAX_BOT_TOKEN', 'tok'),
+            patch.object(mx, 'max_channel', return_value='max-chan'),
+            patch.object(mx, 'tg_post_channel', return_value='-100123'),
+            patch.object(mx.max_post, 'MaxClient', return_value=client),
+            patch.object(mx.max_post, 'publish', new=AsyncMock()) as fresh_publish,
+            patch.object(mx, 'publish_telegram', new=AsyncMock()) as fresh_tg,
+            patch.object(app.bot, 'edit_message_text', new=AsyncMock()) as edit_tg,
+            patch.object(mx, 'show_teams_screen', new=AsyncMock()),
+        ):
+            await mx.cb_maxpost_publish(cb, state)
+        client.edit_message.assert_awaited_once()
+        self.assertEqual(client.edit_message.await_args.args[0], 'mx-10')
+        self.assertEqual(client.edit_message.await_args.args[1], 'Второй текст')
+        edit_tg.assert_awaited_once()
+        self.assertEqual(edit_tg.await_args.kwargs['text'], 'Второй текст')
+        self.assertEqual(edit_tg.await_args.kwargs['message_id'], 10)
+        fresh_publish.assert_not_awaited()
+        fresh_tg.assert_not_awaited()
+        self.assertIsNone(state.state)
+
+    async def test_failed_edit_keeps_partial_draft_despite_old_sent_flag(self):
+        draft = mx.empty_draft()
+        mx.max_apply(draft, 'Текст https://youtu.be/abc123')
+        draft.update(sent_max=True, sent_max_mid='mx-sent')
+        state = FakeState({'maxpost': draft}, state=mx.MaxPost.collecting.state)
+        cb = FakeCallback(42, 'mx:go')
+        client = SimpleNamespace(
+            edit_message=AsyncMock(side_effect=mx.max_post.MaxError('timeout', status=504))
+        )
+        with (
+            patch.object(mx, 'max_ready', return_value=True),
+            patch.object(mx, 'tg_ready', return_value=False),
+            patch.object(mx, 'MAX_BOT_TOKEN', 'tok'),
+            patch.object(mx.max_post, 'MaxClient', return_value=client),
+            patch.object(mx.max_post, 'publish', new=AsyncMock()) as fresh_pub,
+        ):
+            await mx.cb_maxpost_publish(cb, state)
+        fresh_pub.assert_not_awaited()
+        self.assertIsNotNone(state.state)
+        self.assertTrue(any('не везде' in text for text, _ in cb.message.answers))
+
+    async def test_edit_not_modified_and_not_found_paths(self):
+        draft = mx.empty_draft()
+        mx.max_apply(draft, 'Текст https://youtu.be/abc123')
+        draft.update(
+            sent_max=True, sent_max_mid='mx-old',
+            sent_tg=True, sent_tg_message_id=9, sent_tg_chat='-100123',
+        )
+        state = FakeState({'maxpost': draft})
+        cb = FakeCallback(42, 'mx:go')
+        not_modified = TelegramBadRequest(
+            method=SimpleNamespace(), message='Bad Request: message is not modified')
+        client = SimpleNamespace(
+            edit_message=AsyncMock(side_effect=mx.max_post.MaxError('message_not_found', status=404))
+        )
+        fresh_payload = {'message': {'body': {'mid': 'mx-new'}}}
+        with (
+            patch.object(mx, 'max_ready', return_value=True),
+            patch.object(mx, 'tg_ready', return_value=True),
+            patch.object(mx, 'MAX_BOT_TOKEN', 'tok'),
+            patch.object(mx, 'max_channel', return_value='max-chan'),
+            patch.object(mx, 'tg_post_channel', return_value='-100123'),
+            patch.object(mx.max_post, 'MaxClient', return_value=client),
+            patch.object(mx.max_post, 'publish', new=AsyncMock(return_value=(fresh_payload, 'кнопки'))) as fresh_pub,
+            patch.object(app.bot, 'edit_message_text', new=AsyncMock(side_effect=not_modified)),
+            patch.object(mx, 'show_teams_screen', new=AsyncMock()),
+        ):
+            await mx.cb_maxpost_publish(cb, state)
+        fresh_pub.assert_awaited_once()
+        self.assertTrue(any('Готово, опубликовал' in text for text, _ in cb.message.answers))
+
+    async def test_collecting_requires_rights_and_private_chat(self):
+        draft = mx.empty_draft()
+        state = FakeState({'maxpost': draft, 'team_id': 5}, state=mx.MaxPost.collecting)
+        non_private = FakeMessage(42, text='https://youtu.be/abc123', chat_type='group')
+        await mx.on_maxpost_text(non_private, state)
+        self.assertEqual(state.data['maxpost']['links'], {})
+        self.assertIsNotNone(state.state)
+
+        outsider = FakeMessage(999, text='https://youtu.be/abc123')
+        await mx.on_maxpost_text(outsider, state)
+        self.assertIsNone(state.state)
+        self.assertEqual(state.data, {'team_id': 5})
+        self.assertIn('прав', outsider.answers[-1][0])
+
+        db.add_editor(777, 'Ред', None)
+        self.assertTrue(mx.can_publish(777))
+        state2 = FakeState({'maxpost': draft, 'team_id': 9}, state=mx.MaxPost.collecting)
+        db.remove_editor(777)
+        msg_editor = FakeMessage(777, text='https://youtu.be/abc123')
+        await mx.on_maxpost_text(msg_editor, state2)
+        self.assertIsNone(state2.state)
+        self.assertEqual(state2.data, {'team_id': 9})
+
+        editor_input = FakeMessage(999, text='12345')
+        estate = FakeState({'team_id': 3}, state=mx.EditorForm.waiting)
+        await mx.on_editor_input(editor_input, estate)
+        self.assertEqual(estate.data, {'team_id': 3})
+        self.assertIn('Нет прав суперадмина', editor_input.answers[-1][0])
+
+        cb = FakeCallback(42, 'mx:cancel')
+        cstate = FakeState({'team_id': 31, 'maxpost': draft}, state=mx.MaxPost.collecting)
+        with patch.object(mx, 'show_teams_screen', new=AsyncMock()):
+            await mx.cb_maxpost_cancel(cb, cstate)
+        self.assertEqual(cstate.data, {'team_id': 31})
+        self.assertIsNone(cstate.state)
+
+    async def test_max_preview_safe_lengths_and_tags(self):
+        draft = mx.empty_draft()
+        mx.max_apply(draft, ('&<' * 1000) + ' https://youtu.be/abc123')
+        long_unknown = mx.max_unknown_note(['https://ex.example/?a=1&b=2&c=3'] * 30)
+
+        photo_msg = FakeMessage(42)
+        photo_msg.answer_photo = AsyncMock()
+        draft['photo'] = 'file-id'
+        await mx.max_preview(photo_msg, draft, long_unknown)
+        caption = photo_msg.answer_photo.await_args.kwargs['caption']
+        self.assertLessEqual(len(caption), 1024)
+        self.assertEqual(caption.count('<b>'), caption.count('</b>'))
+        self.assertFalse(caption.endswith('&') or '&' in caption.rsplit('…', 1)[-1][-4:])
+
+        text_msg = FakeMessage(42)
+        draft['photo'] = ''
+        draft['text'] = 'т' * 9000
+        await mx.max_preview(text_msg, draft, long_unknown)
+        body = text_msg.answers[-1][0]
+        self.assertLessEqual(len(body), 4096)
+        self.assertEqual(body.count('<b>'), body.count('</b>'))
+
+    async def test_cmd_maxchannel_uses_find_max_channel_not_blocked_by_configured_webhook(self):
+        msg = FakeMessage(42)
+        found = {'chat_id': -777, 'title': 'Канал'}
+        with (
+            patch.object(mx, 'MAX_BOT_TOKEN', 'tok'),
+            patch.object(mx.mirror, 'webhook_mode', return_value=True),
+            patch.object(mx.mirror, 'webhook_running', return_value=False),
+            patch.object(mx.mirror, '_poll_running', True),
+            patch.object(mx.mirror, 'find_max_channel', new=AsyncMock(return_value=found)) as finder,
+        ):
+            await mx.cmd_maxchannel(msg, CommandObject(command='maxchannel', args=''))
+        finder.assert_awaited_once()
+        self.assertEqual(db.get_app_setting('max_channel_id'), '-777')
+        self.assertIn('-777', msg.answers[-1][0])
+
+        msg2 = FakeMessage(42)
+        with (
+            patch.object(mx, 'MAX_BOT_TOKEN', 'tok'),
+            patch.object(mx.mirror, 'webhook_mode', return_value=True),
+            patch.object(mx.mirror, 'webhook_running', return_value=True),
+            patch.object(mx.mirror, '_poll_running', False),
+            patch.object(mx.mirror, 'find_max_channel', new=AsyncMock()) as finder,
+        ):
+            await mx.cmd_maxchannel(msg2, CommandObject(command='maxchannel', args=''))
+        finder.assert_not_awaited()
+        self.assertIn('В режиме вебхука', msg2.answers[-1][0])
 
 
 if __name__ == '__main__':

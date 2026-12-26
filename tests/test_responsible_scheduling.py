@@ -124,11 +124,11 @@ class ResponsibleSchedulingTests(unittest.TestCase):
 
     def test_missed_services_text_pluralization(self):
         self.assertEqual(scheduler.missed_services_text(0), '')
-        self.assertEqual(scheduler.missed_services_text(1), 'Ты не служил последнее служение.')
-        self.assertEqual(scheduler.missed_services_text(3), 'Ты не служил последние 3 служения.')
-        self.assertEqual(scheduler.missed_services_text(5), 'Ты не служил последние 5 служений.')
-        self.assertEqual(scheduler.missed_services_text(21), 'Ты не служил последние 21 служение.')
-        self.assertEqual(scheduler.missed_services_text(22), 'Ты не служил последние 22 служения.')
+        self.assertEqual(scheduler.missed_services_text(1), 'Прошлое событие — без тебя.')
+        self.assertEqual(scheduler.missed_services_text(3), 'Последние 3 события — без тебя.')
+        self.assertEqual(scheduler.missed_services_text(5), 'Последние 5 событий — без тебя.')
+        self.assertEqual(scheduler.missed_services_text(21), 'Последние 21 событие — без тебя.')
+        self.assertEqual(scheduler.missed_services_text(22), 'Последние 22 события — без тебя.')
 
     def test_draft_assigns_leads_before_trainees(self):
         lead = db.add_person(self.team, 'Ведущий', None, [('sound', 'responsible'), ('words', 'responsible')])

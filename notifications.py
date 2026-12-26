@@ -12,8 +12,25 @@ def local_now() -> datetime:
     return datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE)).replace(tzinfo=None)
 
 
-def sending_allowed(now=None):
-    local = (now or datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE))).astimezone(
-        ZoneInfo(NOTIFICATION_TIMEZONE)
-    )
-    return NOTIFICATION_START_HOUR <= local.hour < NOTIFICATION_END_HOUR
+def today_iso() -> str:
+    return local_now().date().isoformat()
+
+
+def sending_allowed(now: datetime | None = None) -> bool:
+    """Окно рассылок в NOTIFICATION_TIMEZONE. Поддерживает окно через полночь.
+
+    Если начало равно концу — считаем рассылку круглосуточно разрешённой.
+    """
+    tz = ZoneInfo(NOTIFICATION_TIMEZONE)
+    if now is None:
+        local = datetime.now(tz)
+    elif now.tzinfo is None:
+        local = now.replace(tzinfo=tz)
+    else:
+        local = now.astimezone(tz)
+    start, end = NOTIFICATION_START_HOUR, NOTIFICATION_END_HOUR
+    if start == end:
+        return True
+    if start < end:
+        return start <= local.hour < end
+    return local.hour >= start or local.hour < end

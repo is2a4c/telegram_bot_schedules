@@ -42,7 +42,7 @@ class PriorityViewTests(unittest.TestCase):
         text = priority_text(self.team)
 
         self.assertIn('📊 Приоритет людей', text)
-        self.assertIn('не служил 1 служение', text)
+        self.assertIn('не участвовал 1 событие', text)
         self.assertNotIn('Выключен', text)
         self.assertLess(text.index('Отдыхал'), text.index('Недавний'))
 
@@ -51,11 +51,11 @@ class PriorityViewTests(unittest.TestCase):
         labels = [b.text for row in markup.inline_keyboard for b in row]
 
         self.assertTrue(any('Отдыхал' in t and '⏳ 1' in t for t in labels))
-        self.assertIn('Не служил: <b>1</b> служение подряд', person_text(self.rested))
+        self.assertIn('Не участвовал: <b>1</b> событие подряд', person_text(self.rested))
         self.assertNotIn('Баллы', person_text(self.rested))
 
     def test_personal_priority_text_explains_queue(self):
-        self.assertIn('Ты не служил последнее служение.', personal_priority_text(self.team, self.rested))
+        self.assertIn('Прошлое событие — без тебя.', personal_priority_text(self.team, self.rested))
         self.assertIn('Ты в приоритете', personal_priority_text(self.team, self.rested))
         self.assertIn('в очереди после тех', personal_priority_text(self.team, self.recent))
 

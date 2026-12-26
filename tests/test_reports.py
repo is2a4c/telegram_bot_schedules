@@ -29,6 +29,7 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
         db.put_assignment(schedule, self.role, 0, self.alice, 'confirmed')
         db.put_assignment(schedule, self.role, 1, None, 'vacant')
         db.add_decline(schedule, self.bob, self.role)
+        db.set_schedule_status(schedule, 'published')
 
     async def asyncTearDown(self):
         self.path_patch.stop()
@@ -42,8 +43,8 @@ class MonthlyReportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('итоги за октябрь', text)
             self.assertIn('Алиса — 1', text)
             self.assertIn('Боб — 1', text)
-            self.assertIn('вакансий: 1', text)
-            self.assertIn('Без служений: 1 — Боб', text)
+            self.assertIn('незакрытых мест: 1', text)
+            self.assertIn('Не участвовали: 1 — Боб', text)
             self.assertEqual(await auto.monthly_reports(date_cls(2026, 11, 1)), [])
         self.assertEqual(notify.await_count, 1)
 

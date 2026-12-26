@@ -11,11 +11,16 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 import db
 import keyboards as kb
 import scheduler
-from access import can_manage, can_view, esc, is_superadmin, role_scope, show_teams_screen
+from access import can_manage, can_view, esc, is_superadmin, role_scope, safe_edit, show_teams_screen
+from assignments import sync_published_schedule
+from handlers.autopilot import auto_text
+from handlers.schedules import show_nearest_card
+from notifications import today_iso
 from app import bot
-from config import DEFAULT_ROLES
-from handlers.common import PENDING_GROUP_LINK, ensure_bot_username, group_link_url
-from handlers.people import WHO_HELP, resolve_tg_id
+from handlers.common import (
+    PENDING_GROUP_LINK, clear_pending_for_user, ensure_bot_username, group_link_url, note_pending,
+)
+from handlers.people import ROSTER_TEXT, WHO_HELP, resolve_tg_id, roster_kb
 from notifications import local_now
 
 log = logging.getLogger("media_bot")
@@ -89,21 +94,20 @@ def team_text(team) -> str:
         if team["group_chat_id"] else "не привязана"
     )
     curator = f"<code>{team['curator_tg_id']}</code>" if team["curator_tg_id"] else "не назначен"
-    times = db.service_start_times(team["id"])
-    start = ", ".join(
-        f"{kb.WEEKDAYS[weekday]} {value}" for weekday, value in sorted(times.items())
-    ) or "не задано"
+    day = db.main_service_day(team["id"])
+    start = db.service_start_times(team["id"]).get(day) or "не задано"
     return (
         f"<b>{esc(team['name'])}</b>\n\n"
-        f"Группа: {group}\nКуратор: {curator}\n"
-        f"Начало служения: {start}"
+        f"Событие: {kb.WEEKDAYS_FULL[day]} в {start}\n"
+        f"Группа: {group} · Куратор: {curator}\n"
+        "Автопилот всегда включён."
     )
 
 
 def priority_text(team_id: int) -> str:
     """Активные люди по убыванию серии пропусков опубликованных служений."""
     gaps = db.service_gaps(team_id, local_now().date().isoformat())
-    roles = {r.key: r.title for r in db.roles_for_team(team_id)}
+    roles = {r.key: r.title for r in db.roles_for_team(team_id) if not r.combine}
     skills = db.skills_by_person(team_id)
     people = sorted(
         (p for p in db.all_people(team_id) if p["active"]),
@@ -115,13 +119,13 @@ def priority_text(team_id: int) -> str:
         role_names = ", ".join(
             roles[role] for role, _ in sorted(skills.get(p["id"], ())) if role in roles
         )
-        status = f"не служил {gap} {scheduler.services_word(gap)}" if gap else "в очереди после отдохнувших"
+        status = f"не участвовал {gap} {scheduler.services_word(gap)}" if gap else "в очереди после отдохнувших"
         suffix = f" · {esc(role_names)}" if role_names else ""
         lines.append(f"• {esc(kb.label(p))}{suffix} — ⏳ <b>{gap}</b> ({status})")
     lines += [
         "",
         "Считаются опубликованные расписания после последнего подтверждённого участия. "
-        "Чем больше число, тем раньше человек получит назначение.",
+        "Чем больше число, тем раньше человек получит место в основной роли.",
     ]
     return "\n".join(lines)
 
@@ -130,7 +134,7 @@ def service_time_view(team_id: int) -> tuple:
     times = db.service_start_times(team_id)
     days = db.service_days(team_id)
     lines = [
-        "<b>Начало служения по дням</b>",
+        "<b>Начало события по дням</b>",
         "Нажми на день, чтобы задать время.",
         "",
     ]
@@ -140,7 +144,7 @@ def service_time_view(team_id: int) -> tuple:
         lines.append(f"{kb.WEEKDAYS[weekday]}: {value}{marker}")
     lines += [
         "",
-        "• — дни служений из автопилота. От этого времени автопилот считает публикацию.",
+        "• — дни событий из автопилота. От этого времени автопилот считает публикацию.",
     ]
     return "\n".join(lines), kb.service_time_menu(team_id, times, days)
 
@@ -152,33 +156,33 @@ async def cb_team_add(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(TeamForm.waiting_name)
     await cb.message.edit_text(
-        "<b>Новая команда</b>\n\nКак назвать? Например «Молодёжное служение».",
+        "<b>Новая команда</b>\n\nКак назвать? Например «Команда площадки» или «Медиа-команда».",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.btn("Отмена", "menu")]]),
     )
     await cb.answer()
 
 
-@router.message(TeamForm.waiting_name)
+@router.message(TeamForm.waiting_name, lambda m: not (m.text or "").startswith("/"))
+@router.message(TeamForm.waiting_name, lambda m: not (m.text or "").startswith("/"))
 async def on_team_name(message: Message, state: FSMContext):
     if not is_superadmin(message.from_user.id):
+        await state.clear()
         return
-    name = (message.text or "").strip()
+    name = (message.text or "").strip()[:60]
     if not name:
         await message.answer("Пусто. Пришли название текстом.")
         return
     team_id = db.create_team(name)
-    for role in DEFAULT_ROLES:
-        db.add_role(
-            team_id, role.emoji, role.title, role.slots, role.plural,
-            key=role.key,
-        )
     await state.clear()
     await state.update_data(team_id=team_id)
     await message.answer(
-        f"Команда «{esc(name)}» создана — начал с типового набора ролей, поправь под "
-        "себя в «⚙️ Роли».\n\nДальше — «🔗 Привязка группы», чтобы собрать людей.",
-        reply_markup=kb.team_card(team_id),
+        f"Команда «{esc(name)}» создана. Сначала добавь роли, которые нужны вашему расписанию "
+        "(например: «📹 Оператор 2», «🎧 Звук 1»). Для дополнительных задач включи роли тип «🤝 Совмещаемая».\n\n"
+        "Потом привяжи группу кнопкой «🔗 Группа» в настройках — люди подтянутся сами.",
+        reply_markup=kb.roles_menu(team_id),
     )
+
+
 
 
 @router.callback_query(F.data.startswith("tm:"))
@@ -187,10 +191,19 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     # role_form_cancel/curator_form_cancel): без сброса состояния зависшее
     # ожидание текста продолжало бы перехватывать следующее сообщение
     # пользователя, даже никак не связанное с формой
-    await state.set_state(None)
     parts = cb.data.split(":")
-    team_id = int(parts[1])
+    try:
+        team_id = int(parts[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     action = parts[2] if len(parts) > 2 else None
+    if action != "group":
+        clear_pending_for_user(cb.from_user.id)
+    # Любой переход по экранам настроек сбрасывает висящую форму ввода;
+    # ветки, открывающие форму, выставляют своё state ниже по коду.
+    await state.clear()
+    await state.update_data(team_id=team_id)
     arg = parts[3] if len(parts) > 3 else None
     # "yes" сидит в разных местах в зависимости от формы callback_data:
     # у role_del есть свой аргумент (key) перед подтверждением — "...:role_del:{key}:yes",
@@ -212,6 +225,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Команда уже удалена", show_alert=True)
             await show_teams_screen(cb, uid)
             return
+        await state.clear()
         await state.update_data(team_id=team_id)
         text = team_text(team)
         scope = role_scope(team_id, uid)
@@ -228,26 +242,41 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
 
     if action == "cat":
         uid = cb.from_user.id
+        await state.clear()
+        await state.update_data(team_id=team_id)
         if not can_view(team_id, uid):
             await cb.answer("Нет доступа", show_alert=True)
             return
         full = role_scope(team_id, uid) is None
         if arg == "work":
-            text = "<b>📅 Служения</b>\n\nРасписания и приоритет людей."
-            markup = kb.team_work_menu(team_id)
-        elif arg == "team":
-            text = "<b>👥 Команда</b>\n\nЛюди, роли и кураторы."
-            markup = kb.team_people_menu(team_id, is_superadmin(uid), full)
+            await show_nearest_card(cb, team_id)
+            await cb.answer()
+            return
+        if arg == "team":
+            text, markup = ROSTER_TEXT, roster_kb(team_id, uid)
         elif arg == "auto" and full:
-            text = "<b>🤖 Автопилот</b>\n\nСборка и публикация расписаний без тебя."
-            markup = kb.team_auto_menu(team_id)
+            text, markup = auto_text(team_id), kb.team_settings_menu(team_id, is_superadmin(uid))
         elif arg == "settings" and full:
-            text = "<b>⚙️ Настройки команды</b>\n\nГруппа и удаление команды."
-            markup = kb.team_settings_menu(team_id, is_superadmin(uid))
+            text, markup = auto_text(team_id), kb.team_settings_menu(team_id, is_superadmin(uid))
         else:
             await cb.answer("Раздел недоступен", show_alert=True)
             return
-        await cb.message.edit_text(text, reply_markup=markup)
+        await safe_edit(cb, text, markup)
+        await cb.answer()
+        return
+
+    if action == "team_admin":
+        if not can_manage(team_id, cb.from_user.id):
+            await cb.answer("Нет доступа", show_alert=True)
+            return
+        await state.clear()
+        await state.update_data(team_id=team_id)
+        await safe_edit(
+            cb,
+            "<b>👥 Роли и кураторы</b>\n\nЗдесь управление ролями и правами кураторов. "
+            "Обычные навыки людей правятся в «👥 Команда» по человеку.",
+            kb.team_people_menu(team_id, is_superadmin(cb.from_user.id), full=True),
+        )
         await cb.answer()
         return
 
@@ -257,9 +286,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             return
         await cb.message.edit_text(
             priority_text(team_id),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[kb.back(f"tm:{team_id}:cat:work")]]
-            ),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[kb.back(f"tm:{team_id}")]]),
         )
         await cb.answer()
         return
@@ -307,9 +334,10 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text(
             "<b>Роли команды</b>\nЖми на роль, чтобы поменять эмодзи/название/кол-во "
             "слотов, 🗑 — чтобы убрать.\n\n"
-            "🤝/🚫 переключает совмещение: 🤝 — на этой роли можно служить вместе "
-            "с другой ролью в тот же день; 🚫 — только одна роль за служение.\n\n"
-            "На каждый слот назначается один ответственный и до одного стажёра автоматически.",
+            "Тип роли: «🤝 Совмещаемая» — дополнительная роль, человек может стоять на ней "
+            "вместе с основной ролью в тот же день (навык не нужен, стажёров нет, отдых основных ролей не сбрасывает). "
+            "«Обычная» — основная роль, одна на человека в день.\n\n"
+            "На основную роль ставится один ответственный и до одного стажёра автоматически.",
             reply_markup=kb.roles_menu(team_id),
         )
         await cb.answer()
@@ -324,10 +352,12 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Роли уже нет", show_alert=True)
             await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
             return
+        for sid in db.published_schedule_ids_for_role(team_id, arg):
+            await sync_published_schedule(sid)
         await cb.message.edit_reply_markup(reply_markup=kb.roles_menu(team_id))
         await cb.answer(
-            "Роль можно совмещать с другими" if new_value
-            else "Роль нельзя совмещать с другими"
+            "Тип: 🤝 совмещаемая (дополнительная роль)" if new_value
+            else "Тип: обычная роль"
         )
         return
 
@@ -369,13 +399,18 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
             return
         if confirmed:
-            db.delete_role(team_id, arg)
-            await cb.message.edit_text("<b>Роли команды</b>", reply_markup=kb.roles_menu(team_id))
+            affected = db.delete_role(team_id, arg)
+            for sid in affected:
+                s_row = db.get_schedule_by_id(sid)
+                if s_row and s_row["status"] == "published":
+                    await sync_published_schedule(sid)
+            await safe_edit(cb, "<b>Роли команды</b>", kb.roles_menu(team_id))
             await cb.answer("Удалил")
             return
-        await cb.message.edit_text(
-            f"Удалить роль «{esc(role.title)}»?\nПрошлые назначения не тронутся — просто "
-            "не будет предлагаться дальше.",
+        await safe_edit(
+            cb,
+            f"Удалить роль «{esc(role.title)}»?\n"
+            "Навыки этой роли и будущие назначения на неё будут убраны, прошлая история сохранится.",
             reply_markup=kb.role_delete_confirm(team_id, arg),
         )
         await cb.answer()
@@ -401,7 +436,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             await state.set_state(ServiceTimeForm.waiting)
             await state.update_data(team_id=team_id, weekday=weekday)
             await cb.message.edit_text(
-                f"<b>Начало служения · {kb.WEEKDAYS[weekday]}</b>\n"
+                f"<b>Начало события · {kb.WEEKDAYS[weekday]}</b>\n"
                 f"Сейчас: {current or 'не задано'}.\n\n"
                 "Пришли время как ЧЧ:ММ, например 10:00. От него автопилот считает "
                 "публикацию. «выкл» — убрать этот день.",
@@ -420,7 +455,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             return
         if not (len(parts) > 3 and parts[3] == "yes"):
             await cb.message.edit_text(
-                "Убрать время начала служения для всех дней?",
+                "Убрать время начала для всех дней?",
                 reply_markup=kb.service_time_clear_confirm(team_id),
             )
             await cb.answer()
@@ -450,6 +485,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             return
         team = db.get_team(team_id)
         PENDING_GROUP_LINK[cb.from_user.id] = ("link", team_id)
+        note_pending("group", cb.from_user.id)
         linked = (
             f"привязана: {esc(team['group_chat_title'] or team['group_chat_id'])}"
             if team["group_chat_id"] else "не привязана"
@@ -495,9 +531,11 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-@router.message(RoleForm.waiting)
+@router.message(RoleForm.waiting, lambda m: not (m.text or "").startswith("/"))
 async def on_role_input(message: Message, state: FSMContext):
     if not is_superadmin(message.from_user.id):
+        await state.clear()
+        await message.answer("У тебя больше нет прав суперадмина для этой настройки.")
         return
     data = await state.get_data()
     team_id, key = data.get("team_id"), data.get("role_key")
@@ -509,11 +547,16 @@ async def on_role_input(message: Message, state: FSMContext):
     rest = parts[1:]
     slots = 1
     if rest and rest[-1].isdigit():
-        slots = max(1, int(rest[-1]))
+        slots = min(20, max(1, int(rest[-1])))
         rest = rest[:-1]
-    title = " ".join(rest) or emoji
+    title = (" ".join(rest) or emoji)[:40]
     if key:
         db.update_role(team_id, key, emoji=emoji, title=title, slots=slots, plural=title)
+        roles = db.roles_for_team(team_id)
+        for s in db.schedules_from(team_id, today_iso()):
+            db.prune_responsible_slots(s["id"], [r for r in roles if r.key == key])
+            if s["status"] == "published":
+                await sync_published_schedule(s["id"])
         note = f"Поменял: {emoji} {esc(title)} ({slots})"
     else:
         db.add_role(team_id, emoji, title, slots, title)
@@ -523,7 +566,7 @@ async def on_role_input(message: Message, state: FSMContext):
     await message.answer(note, reply_markup=kb.roles_menu(team_id))
 
 
-@router.message(CuratorForm.waiting)
+@router.message(CuratorForm.waiting, lambda m: not (m.text or "").startswith("/"))
 async def on_curator_input(message: Message, state: FSMContext):
     if not is_superadmin(message.from_user.id):
         return
@@ -542,7 +585,7 @@ async def on_curator_input(message: Message, state: FSMContext):
     )
 
 
-@router.message(ServiceTimeForm.waiting)
+@router.message(ServiceTimeForm.waiting, lambda m: not (m.text or "").startswith("/"))
 async def on_service_time(message: Message, state: FSMContext):
     data = await state.get_data()
     team_id, weekday = data.get("team_id"), data.get("weekday")
@@ -570,11 +613,14 @@ async def on_service_time(message: Message, state: FSMContext):
         note = f"{kb.WEEKDAYS[weekday]}: начало в {hhmm}."
     await state.clear()
     await state.update_data(team_id=team_id)
+    for s in db.schedules_from(team_id, today_iso()):
+        if s["status"] == "published":
+            await sync_published_schedule(s["id"])
     text, markup = service_time_view(team_id)
     await message.answer(f"{note}\n\n{text}", reply_markup=markup)
 
 
-@router.message(RoleCuratorForm.waiting)
+@router.message(RoleCuratorForm.waiting, lambda m: not (m.text or "").startswith("/"))
 async def on_role_curator_input(message: Message, state: FSMContext):
     data = await state.get_data()
     team_id, key = data.get("team_id"), data.get("role_key")

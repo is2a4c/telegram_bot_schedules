@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -5,6 +6,7 @@ import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from aiogram.exceptions import TelegramNetworkError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
@@ -118,20 +120,21 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(team['name'], 'Молодёжка')
         db.set_team_curator(team['id'], 900)
         db.set_setting(team['id'], 'publish_chat', '-100777')
-        sound = db.role_by_key(team['id'], 'sound')
-        db.update_role(team['id'], sound.key, slots=1)
+        sound_key = db.add_role(team['id'], '🎧', 'Звук', 1, key='sound')
+        sound_role = db.role_by_key(team['id'], sound_key)
+        db.update_role(team['id'], sound_role.key, slots=1)
         # Оставляем одну роль, чтобы сценарий был компактным.
         for role in db.roles_for_team(team['id']):
-            if role.key != sound.key:
+            if role.key != sound_role.key:
                 db.delete_role(team['id'], role.key)
 
         # 2. Наполняем ростер: два ответственных и один стажёр.
         lead = db.add_person_by_tg_id(team['id'], 101)
         backup = db.add_person_by_tg_id(team['id'], 102)
         trainee = db.add_person_by_tg_id(team['id'], 103)
-        db.set_skill(lead, sound.key, 'responsible')
-        db.set_skill(backup, sound.key, 'responsible')
-        db.set_skill(trainee, sound.key, 'trainee')
+        db.set_skill(lead, sound_role.key, 'responsible')
+        db.set_skill(backup, sound_role.key, 'responsible')
+        db.set_skill(trainee, sound_role.key, 'trainee')
 
         # 3. Собираем расписание кнопкой и рассылаем вопросы.
         await self.feed_callback(900, f'tm:{team["id"]}')
@@ -169,6 +172,69 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(edits)
         self.assertIn('Прийти за 30 минут', edits[-1]['text'])
         self.assertTrue(any('обновлено' in t for t in self.sent_texts(102)))
+
+    async def test_confirm_first_api_call_is_callback_answer_even_with_fsm_and_dm_failure(self):
+        team_id = db.create_team('Команда A')
+        db.set_team_curator(team_id, 900)
+        db.set_main_service_day(team_id, date.fromisoformat(self.iso).weekday())
+        sound = db.add_role(team_id, '🎧', 'Звук', 1, key='sound')
+        uid = 321
+        pid = db.add_person_by_tg_id(team_id, uid)
+        db.set_skill(pid, sound, 'responsible')
+        sid = db.create_schedule(team_id, self.iso)
+        db.put_assignment(sid, sound, 0, pid, 'pending')
+        row = db.assignments_of(sid)[0]
+
+        ctx = app.dp.fsm.get_context(bot=app.bot, chat_id=uid, user_id=uid)
+        await ctx.set_state('AddPerson:waiting')
+        orig_make = self.session.make_request
+
+        async def flaky_make(bot_obj, method, timeout=None):
+            if type(method).__name__ == 'EditMessageText' and int(method.chat_id) == uid:
+                raise TelegramNetworkError(method=method, message='network drop on dm edit')
+            return await orig_make(bot_obj, method, timeout)
+
+        self.session.calls.clear()
+        with patch.object(self.session, 'make_request', side_effect=flaky_make):
+            await self.feed_callback(uid, f'ans:{row["id"]}:yes', chat_id=uid)
+
+        self.assertEqual(db.get_assignment(row['id'])['status'], 'confirmed')
+        self.assertTrue(self.session.calls)
+        self.assertEqual(self.session.calls[0][0], 'AnswerCallbackQuery')
+        self.assertTrue(self.sent_texts(uid), 'после сбоя правки ЛС бот прислал явное «Записал» отдельным сообщением')
+        self.assertTrue(any('Записал' in t for t in self.sent_texts(uid)))
+
+    async def test_group_post_button_volunteer_without_start_syncs_existing_posts_only(self):
+        team_id = db.create_team('Команда B')
+        db.set_team_curator(team_id, 900)
+        db.set_main_service_day(team_id, date.fromisoformat(self.iso).weekday())
+        sound = db.add_role(team_id, '🎧', 'Звук', 2, key='sound')
+        sid = db.create_schedule(team_id, self.iso)
+        a = db.add_person_by_tg_id(team_id, 501)
+        db.set_skill(a, sound, 'responsible')
+        db.put_assignment(sid, sound, 0, a, 'confirmed')
+        db.save_publication(sid, '-100555', 321, json.dumps({'participants': [], 'description': None, 'service_start': None, 'rendered_text': ''}))
+        db.add_published_post(sid, 'tg', '-100666', '654')
+
+        self.session.calls.clear()
+        await self.feed_callback(909, f'pub:join:{sid}', chat_id=-100555)
+
+        newcomer = db.get_person_by_tg_id(909)
+        self.assertIsNotNone(newcomer)
+        self.assertEqual(newcomer['team_id'], team_id)
+        my_rows = [r for r in db.assignments_of(sid) if r['person_id'] == newcomer['id']]
+        self.assertEqual(len(my_rows), 1)
+        self.assertEqual(my_rows[0]['status'], 'confirmed')
+
+        self.assertEqual(self.session.calls[0][0], 'AnswerCallbackQuery')
+        self.assertFalse(self.sent_texts(-100555))
+        self.assertFalse(self.sent_texts(-100666))
+        edited = [(p['chat_id'], p['message_id']) for n, p in self.session.calls if n == 'EditMessageText']
+        edited_str = [(str(c), m) for c, m in edited]
+        self.assertIn(('-100555', 321), edited_str)
+        self.assertIn(('-100666', 654), edited_str)
+
+
 
 
 if __name__ == '__main__':

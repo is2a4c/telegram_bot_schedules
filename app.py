@@ -5,17 +5,23 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
+from aiogram.utils.token import TokenValidationError
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
 from config import BOT_TOKEN, HEARTBEAT_FILE, PROXY_URL, REQUEST_TIMEOUT
 
-# Канал до Telegram режется по времени жизни соединения: короткие запросы
-# проходят, долгие обрываются. PROXY_URL — обход сетевых ограничений хостинга.
 session = AiohttpSession(timeout=REQUEST_TIMEOUT, proxy=PROXY_URL or None)
-bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+try:
+    bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+except TokenValidationError:
+    raise SystemExit(
+        "Не задан корректный BOT_TOKEN: проверь переменную BOT_TOKEN в .env "
+        "(только сам токен, без пробелов, кавычек и комментариев)."
+    ) from None
+
 dp = Dispatcher()
 
-BOT_USERNAME = ""  # заполняется при старте и в heartbeat_loop для диплинков
+BOT_USERNAME = ""
 
 HEARTBEAT = Path(HEARTBEAT_FILE)
 
