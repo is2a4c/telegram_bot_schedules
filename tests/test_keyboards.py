@@ -143,10 +143,10 @@ class KeyboardTests(unittest.TestCase):
     def test_roles_menu_toggles_combine(self):
         markup = keyboards.roles_menu(self.team)
         texts = button_texts(markup)
-        self.assertIn('🚫 Не совмещать', texts)
+        self.assertIn('Обычная', texts)
         self.assertTrue(any(f'role_combine:{self.sound}' in (d or '') for d in callbacks(markup)))
         db.toggle_role_combine(self.team, self.sound)
-        self.assertIn('🤝 Совмещать', button_texts(keyboards.roles_menu(self.team)))
+        self.assertIn('🤝 Совмещаемая', button_texts(keyboards.roles_menu(self.team)))
 
     def test_service_days_menu_marks_selected_days(self):
         texts = button_texts(keyboards.days_menu(self.team))
@@ -158,7 +158,7 @@ class KeyboardTests(unittest.TestCase):
         db.set_setting(self.team, 'auto_enabled', '1')
         db.set_setting(self.team, 'publish_chat_title', 'Канал')
         texts = button_texts(keyboards.auto_menu(self.team))
-        self.assertIn('🤖 Автопилот: ВКЛ ✅', texts)
+        self.assertFalse(any('Автопилот:' in t for t in texts))
         self.assertTrue(any('Ср, Вс' in t for t in texts))
         self.assertTrue(any('📢 Чат: Канал' in t for t in texts))
 

@@ -11,8 +11,10 @@ import db
 import keyboards as kb
 import scheduler
 from access import (
-    can_manage, can_manage_role, can_view, esc, require_team, role_scope,
+    can_manage, can_manage_role, can_view, esc, require_team, role_scope, safe_edit,
 )
+from assignments import sync_published_schedule
+from notifications import today_iso
 from app import bot
 from notifications import local_now
 
@@ -40,7 +42,7 @@ WHO_HELP = (
 
 ROSTER_TEXT = (
     "<b>Кто в команде</b>\nВыбери человека, чтобы назначить роли.\n"
-    "<i>🌱 — стажёр · ⏳ N — не служил N последних служений (выше в приоритете)</i>"
+    "<i>🌱 — стажёр · ⏳ N — не участвовал N последних событий (выше в приоритете)</i>"
 )
 
 
@@ -50,17 +52,18 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
     if team_id is None:
         return
     if not db.all_people(team_id):
-        await cb.message.edit_text(
-            "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🔗 Привязка "
-            "группы» в карточке команды), либо добавь вручную кнопкой ниже.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        await safe_edit(
+            cb,
+            "Список пуст. Люди подтягиваются сами из привязанной группы (см. «🔗 Группа» в настройках), "
+            "или добавь человека кнопкой ниже.",
+            InlineKeyboardMarkup(inline_keyboard=[
                 [kb.btn("➕ Добавить человека", "add")],
-                [kb.back(f"tm:{team_id}:cat:team")],
+                [kb.back(f"tm:{team_id}")],
             ]),
         )
         await cb.answer()
         return
-    await cb.message.edit_text(ROSTER_TEXT, reply_markup=roster_kb(team_id, cb.from_user.id))
+    await safe_edit(cb, ROSTER_TEXT, roster_kb(team_id, cb.from_user.id))
     await cb.answer()
 
 
@@ -78,15 +81,15 @@ def person_text(person_id: int) -> str:
     status = "" if p["active"] else "\n🚫 Временно не ставим в расписание."
     gap = db.service_gaps(p["team_id"], local_now().date().isoformat()).get(person_id, 0)
     rest = (
-        f"⏳ Не служил: <b>{gap}</b> {scheduler.services_word(gap)} подряд"
-        if gap else "⏳ В очереди после тех, кто не служил дольше."
+        f"⏳ Не участвовал: <b>{gap}</b> {scheduler.services_word(gap)} подряд"
+        if gap else "⏳ В очереди после тех, кто не участвовал дольше."
     )
     return (
         f"<b>{esc(kb.label(p))}</b>\n<code>{p['tg_id'] or 'нет tg id'}</code>{status}\n\n"
         f"{rest}\n\n"
-        "Жми на служение, чтобы переключить: <b>—</b> → <b>ответственный</b> → "
+        "Жми на роль, чтобы переключить: <b>—</b> → <b>ответственный</b> → "
         "<b>стажёр</b> → <b>—</b>.\n"
-        "<i>Стажёр прикрепляется к ответственному и не назначается самостоятельно. "
+        "<i>Стажёр учится у ответственного и повышается, когда не хватает ответственных. "
         "Одновременно человек может обучаться только в одной роли.</i>"
     )
 
@@ -101,9 +104,7 @@ async def cb_person(cb: CallbackQuery, state: FSMContext):
     # цель отмены RenamePerson — сбросить, иначе зависшее ожидание текста
     # перехватит следующее не связанное с формой сообщение
     await state.set_state(None)
-    await cb.message.edit_text(
-        person_text(pid), reply_markup=person_kb(pid, p["team_id"], cb.from_user.id)
-    )
+    await safe_edit(cb, person_text(pid), person_kb(pid, p["team_id"], cb.from_user.id))
     await cb.answer()
 
 
@@ -195,7 +196,7 @@ async def cb_add_cancel(cb: CallbackQuery, state: FSMContext):
         team_id = await require_team(cb, state, role_curator_ok=True)
         if team_id is None:
             return
-    await cb.message.edit_text(ROSTER_TEXT, reply_markup=roster_kb(team_id, cb.from_user.id))
+    await safe_edit(cb, ROSTER_TEXT, roster_kb(team_id, cb.from_user.id))
     await cb.answer("Отменил")
 
 
@@ -213,7 +214,7 @@ def from_forward(message: Message):
     return None, None, None
 
 
-@router.message(AddPerson.waiting)
+@router.message(AddPerson.waiting, lambda m: not (m.text or "").startswith("/"))
 async def on_add_input(message: Message, state: FSMContext):
     data = await state.get_data()
     team_id = data.get("team_id")
@@ -270,7 +271,13 @@ async def on_add_input(message: Message, state: FSMContext):
                 pass
         db.update_identity(pid, name, username)
     else:
-        pid = db.add_person(team_id, name or f"@{username}", username, [])
+        try:
+            pid = db.add_person(team_id, (name or f"@{username}")[:80], username, [])
+        except ValueError as e:
+            await state.clear()
+            await state.update_data(team_id=team_id)
+            await message.answer(str(e))
+            return
 
     await state.clear()
     await state.update_data(team_id=team_id)
@@ -282,7 +289,7 @@ async def on_add_input(message: Message, state: FSMContext):
             "пока он не нажмёт «Старт» у бота."
         )
     await message.answer(
-        f"Добавил: <b>{esc(p['name'])}</b>{hint}\n\nТеперь отметь служения.",
+        f"Добавил: <b>{esc(p['name'])}</b>{hint}\n\nТеперь отметь роли.",
         reply_markup=person_kb(pid, team_id, message.from_user.id),
     )
 
@@ -299,10 +306,13 @@ async def cb_delete_person(cb: CallbackQuery):
         db.delete_person(pid)
         await cb.message.edit_text(ROSTER_TEXT, reply_markup=kb.roster(p["team_id"]))
         await cb.answer(f"{p['name']} удалён")
+        for s in db.schedules_from(p["team_id"], today_iso()):
+            if s["status"] == "published":
+                await sync_published_schedule(s["id"])
         return
     await cb.message.edit_text(
         f"Удалить <b>{esc(p['name'])}</b> из команды?\n\n"
-        "Он исчезнет из будущих расписаний вместе со своими служениями.\n"
+        "Он исчезнет из будущих расписаний вместе со своими назначениями.\n"
         "<i>Если это временно — лучше «🚫 Выключить», тогда история сохранится.</i>",
         reply_markup=kb.delete_confirm(pid),
     )
@@ -329,7 +339,7 @@ async def cb_rename_start(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-@router.message(RenamePerson.waiting)
+@router.message(RenamePerson.waiting, lambda m: not (m.text or "").startswith("/"))
 async def on_rename_input(message: Message, state: FSMContext):
     data = await state.get_data()
     pid = data.get("person_id")
@@ -341,7 +351,7 @@ async def on_rename_input(message: Message, state: FSMContext):
     if not name:
         await message.answer("Пусто. Пришли имя текстом.")
         return
-    db.rename(pid, name)
+    db.rename(pid, name[:80])
     await state.clear()
     await state.update_data(team_id=p["team_id"])
     await message.answer(

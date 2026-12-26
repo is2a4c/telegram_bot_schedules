@@ -9,13 +9,16 @@ Wants=network-online.target
 Type=simple
 User=mediabot
 WorkingDirectory=/opt/media_bot
-EnvironmentFile=/opt/media_bot/.env
 Environment=TZ=Europe/Moscow
+Environment=HEARTBEAT_FILE=/opt/media_bot/heartbeat
+EnvironmentFile=/opt/media_bot/.env
 ExecStart=/opt/media_bot/.venv/bin/python bot.py
 Restart=always
 RestartSec=5
+TimeoutStopSec=25
 
-# бот пишет только в свою папку
+# БД и heartbeat остаются в /opt/media_bot, чтобы обновление не переносило
+# существующую продовую базу; запись в каталог нужна самому боту.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

@@ -80,7 +80,7 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await assignments.ask_person(assignment['id']))
         text = self.sent[-1][1]
         self.assertIn('Ты назначен ответственным за звук', text)
-        self.assertIn('Ты не служил последнее служение.', text)
+        self.assertIn('Прошлое событие — без тебя.', text)
 
         recent = db.add_person_by_tg_id(self.team, 105)
         db.set_skill(recent, self.sound, 'responsible')
@@ -92,8 +92,8 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         await assignments.ask_person(current['id'])
 
         recent_text = self.sent[-1][1]
-        self.assertNotIn('Ты не служил последние', recent_text)
-        self.assertNotIn('Ты не служил последнее', recent_text)
+        self.assertNotIn('Последние ', recent_text)
+        self.assertNotIn('Прошлое событие', recent_text)
 
     async def test_publish_assigns_missing_roles_and_notifies_participants(self):
         sid = scheduler.build_draft(self.team, self.iso)
@@ -365,7 +365,7 @@ class AssignmentWorkflowTests(unittest.IsolatedAsyncioTestCase):
         await assignments.offer_candidate(sid, self.sound, 'responsible', self.other)
 
         offer_text = next(t for chat_id, t, _ in self.sent if chat_id == 102)
-        self.assertIn('Ты не служил последнее служение.', offer_text)
+        self.assertIn('Прошлое событие — без тебя.', offer_text)
 
     async def test_poll_decline_records_single_signal(self):
         sid = db.create_schedule(self.team, self.iso)

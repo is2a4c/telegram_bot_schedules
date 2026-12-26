@@ -1,111 +1,126 @@
-"""Автопилот: сам собирает расписание к нужному дню, рассылает вопросы и публикует.
+"""Автопилот всегда включён: ведёт только ближайшее служение каждой команды.
 
-Крутится по всем командам разом — у каждой свои настройки/дни/куратор.
+Будущие даты и брони на будущее не пересобираются и не опрашиваются, пока их дата
+не станет ближайшей. Уже начавшееся служение автопилот заново не публикует.
 """
 import logging
 from datetime import date as date_cls, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 import keyboards as kb
 import db
 import scheduler
 from access import esc
-from assignments import ask_everyone, publish_schedule
-from config import MONTHS_NOM, NOTIFICATION_TIMEZONE
+from assignments import ask_everyone, publish_schedule, sync_published_schedule
+from config import MONTHS_NOM
 from notifications import local_now, sending_allowed
 from notifier import notify_team
 
 log = logging.getLogger("media_bot.auto")
 
 
-def _hours_left(team_id: int, iso: str) -> float:
-    """Сколько часов до начала служения: учитываем время начала для этого дня."""
+def _service_start_dt(team_id: int, iso: str) -> datetime:
     day = date_cls.fromisoformat(iso)
     start_time = db.service_start_for(team_id, iso)
     if start_time:
         hours, minutes = (int(x) for x in start_time.split(":"))
-        start = datetime.combine(day, time(hours, minutes))
-    else:
-        start = datetime.combine(day, datetime.min.time())
+        return datetime.combine(day, time(hours, minutes))
+    return datetime.combine(day, datetime.min.time())
+
+
+def _hours_left(team_id: int, iso: str) -> float:
+    """Сколько часов до начала служения по локальному времени бота."""
+    start = _service_start_dt(team_id, iso)
     return (start - local_now()).total_seconds() / 3600
 
 
-async def create_due_schedules(team_id: int) -> list:
-    """Собрать расписания команды на ближайшие служения и разослать вопросы."""
-    lead = db.get_int(team_id, "lead_days")
-    days = db.service_days(team_id)
-    today = date_cls.today()
-    created = []
+def _days_until(iso: str, today: date_cls) -> int:
+    return (date_cls.fromisoformat(iso) - today).days
 
-    for shift in range(0, lead + 1):
-        d = today + timedelta(days=shift)
-        if d.weekday() not in days:
-            continue
-        iso = d.isoformat()
-        existing = db.get_schedule(team_id, iso)
-        if existing and existing["status"] not in {"draft", "reserved"}:
-            continue          # уже опрашиваем или опубликовано — не вмешиваемся
-        schedule_id = (
-            existing["id"] if existing and existing["status"] == "draft"
-            else scheduler.build_draft(team_id, iso, keep_confirmed=True)
-        )
-        asked = await ask_everyone(schedule_id)
-        db.set_schedule_status(schedule_id, "polling")
-        created.append(iso)
-        what = "Собрал расписание" if not existing else "Разослал вопросы по расписанию"
-        gaps = [a for a in db.assignments_of(schedule_id) if a["status"] == "vacant"]
-        tail = f"\n⚠️ Незакрытых служений: {len(gaps)}" if gaps else ""
+
+async def create_due_schedules(team_id: int) -> list:
+    """Собрать и опросить ТОЛЬКО ближайшее служение в окне lead_days."""
+    today = local_now().date()
+    iso = scheduler.nearest_service_date(team_id, today)
+    existing = db.get_schedule(team_id, iso)
+
+    if existing and existing["status"] == "published":
+        await sync_published_schedule(existing["id"])
+        return []
+
+    if _days_until(iso, today) < 0:
+        return []
+    lead = max(0, db.get_int(team_id, "lead_days"))
+    if _days_until(iso, today) > lead:
+        return []
+    # Служение сегодня и уже началось — новый опрос не рассылаем
+    if _hours_left(team_id, iso) < -1:
+        return []
+
+    schedule_id = scheduler.build_draft(team_id, iso, keep_confirmed=True)
+    sched = db.get_schedule_by_id(schedule_id)
+    if sched["status"] != "polling":
+        db.set_schedule_status(schedule_id, "draft")
+    asked = await ask_everyone(schedule_id)
+
+    marker = f"auto_collect_notice:{schedule_id}"
+    if not db.get_app_setting(marker):
+        gaps = [
+            a for a in db.assignments_of(schedule_id)
+            if a["kind"] == "responsible" and a["status"] == "vacant"
+        ]
+        tail = f"\n⚠️ Незакрытых ролей: {len(gaps)}" if gaps else ""
         await notify_team(
             team_id,
-            f"🤖 {what} на {scheduler.human_date(iso)} — "
-            f"спросил {asked} чел.{tail}\n\n"
+            f"🤖 Собрал расписание на {scheduler.human_date(iso)} — "
+            f"отправил вопросов {asked} чел.{tail}\n\n"
             f"<pre>{esc(scheduler.render(schedule_id, draft=True))}</pre>",
+            markup=kb.open_schedule(team_id, iso),
         )
-    return created
+        db.set_app_setting(marker, "1")
+    return [iso]
 
 
 async def publish_due(team_id: int) -> list:
-    """Опубликовать то, что вот-вот начнётся (или попросить куратора нажать кнопку)."""
+    """Автоматически опубликовать ближайшее служение в окно publish_hours (всегда вкл)."""
     hours = db.get_int(team_id, "publish_hours")
-    auto_publish = db.get_flag(team_id, "auto_publish")
+    today = local_now().date().isoformat()
+    target = scheduler.nearest_service_date(team_id, local_now().date())
     done = []
 
-    for s in db.schedules_from(team_id, date_cls.today().isoformat()):
-        if s["status"] in {"published", "reserved"}:
+    for s in db.schedules_from(team_id, today):
+        if s["date"] != target or s["status"] in {"published", "reserved"}:
             continue
-        if _hours_left(team_id, s["date"]) > hours:
+        left = _hours_left(team_id, s["date"])
+        if left > hours or left < 0:
             continue
-        if auto_publish:
-            try:
-                if not await publish_schedule(s["id"]):
-                    continue
-            except Exception as e:
-                log.warning("не смог опубликовать: %s", e)
-                if s["status"] != "ready":
-                    db.set_schedule_status(s["id"], "ready")
-                    await notify_team(
-                        team_id,
-                        f"⚠️ Не смог отправить расписание на "
-                        f"{scheduler.human_date(s['date'])} в чат: {e}",
-                        markup=kb.publish_prompt(team_id, s["date"]),
-                    )
-                continue
+        try:
+            ok = await publish_schedule(s["id"])
+        except Exception as e:
+            log.warning("не смог опубликовать: %s", e)
+            ok = False
+            error_text = str(e)
+        else:
+            error_text = "не закрыты роли" if not ok else ""
+        if ok:
+            db.set_app_setting(f"auto_pub_err:{s['id']}", "")
             done.append(s["date"])
             await notify_team(team_id, f"🤖 Опубликовал расписание на {scheduler.human_date(s['date'])}.")
-        elif s["status"] != "ready":
-            db.set_schedule_status(s["id"], "ready")
-            done.append(s["date"])
-            text = scheduler.render(s["id"], draft=False)
-            await notify_team(
-                team_id,
-                f"🤖 Расписание на {scheduler.human_date(s['date'])} готово.\n\n<pre>{esc(text)}</pre>",
-            )
-            await notify_team(team_id, "Публикуем?", markup=kb.publish_prompt(team_id, s["date"]))
+        elif error_text != "не закрыты роли":
+            # При незакрытых ролях publish_schedule уже один раз уведомил куратора сам.
+            err_key = f"auto_pub_err:{s['id']}"
+            signature = f"{s['date']}:{error_text[:120]}"
+            if db.get_app_setting(err_key) != signature:
+                db.set_app_setting(err_key, signature)
+                await notify_team(
+                    team_id,
+                    f"⚠️ Не удалось отправить расписание на {scheduler.human_date(s['date'])} в чат ({error_text}). "
+                    "Проверь настройки чата и права бота.",
+                    markup=kb.open_schedule(team_id, s["date"]),
+                )
     return done
 
 
 def _previous_month(today) -> tuple[str, str, str, int]:
-    """(первое число, последнее число, 'YYYY-MM', номер месяца) прошлого месяца."""
     last = today.replace(day=1) - timedelta(days=1)
     first = last.replace(day=1)
     return first.isoformat(), last.isoformat(), f"{last.year}-{last.month:02d}", last.month
@@ -114,16 +129,16 @@ def _previous_month(today) -> tuple[str, str, str, int]:
 def _report_text(stats: dict, month: int, team_name: str) -> str:
     lines = [
         f"📊 <b>{esc(team_name)}</b> — итоги за {MONTHS_NOM[month - 1]}",
-        f"Служений: {stats['schedules']} · вакансий: {stats['vacant']}",
+        f"Событий: {stats['schedules']} · незакрытых мест: {stats['vacant']}",
     ]
     if stats["served"]:
-        lines += ["", "<b>Служили:</b>"]
+        lines += ["", "<b>Участвовали в основных ролях:</b>"]
         for row in stats["served"][:15]:
             lines.append(f"• {esc(row['name'])} — {row['n']}")
         if len(stats["served"]) > 15:
             lines.append(f"… и ещё {len(stats['served']) - 15}")
     else:
-        lines += ["", "Подтверждённых служений за месяц нет."]
+        lines += ["", "Подтверждённых участий за месяц нет."]
     if stats["declined"]:
         lines += ["", "<b>Отказы:</b>"]
         for row in stats["declined"][:8]:
@@ -134,40 +149,46 @@ def _report_text(stats: dict, month: int, team_name: str) -> str:
         names = ", ".join(esc(n) for n in stats["unserved"][:10])
         tail = (f" и ещё {len(stats['unserved']) - 10}"
                 if len(stats["unserved"]) > 10 else "")
-        lines += ["", f"Без служений: {len(stats['unserved'])} — {names}{tail}"]
+        lines += ["", f"Не участвовали: {len(stats['unserved'])} — {names}{tail}"]
     if stats["served"]:
         counts = [row["n"] for row in stats["served"]]
-        lines.append(f"\nРазброс нагрузки: {min(counts)}–{max(counts)} служений.")
+        lines.append(f"\nРазброс нагрузки: {min(counts)}–{max(counts)} событий.")
     return "\n".join(lines)
 
 
 async def monthly_reports(today=None) -> list:
-    """1-го числа — итоги прошлого месяца кураторам и суперадминам."""
-    today = today or datetime.now(ZoneInfo(NOTIFICATION_TIMEZONE)).date()
+    """1-го числа (и до 3-го в окне отправок) — итоги прошлого месяца кураторам и суперадминам."""
+    today = today or local_now().date()
     if today.day > 3:
         return []
     first, last, period, month = _previous_month(today)
     sent = []
     for team in db.all_teams():
-        key = f"monthly_report:{team['id']}"
-        if db.get_app_setting(key) == period:
-            continue
-        stats = db.monthly_stats(team["id"], first, last)
-        if stats["schedules"]:
-            await notify_team(team["id"], _report_text(stats, month, team["name"]))
-        db.set_app_setting(key, period)
-        sent.append(team["id"])
+        try:
+            key = f"monthly_report:{team['id']}"
+            if db.get_app_setting(key) == period:
+                continue
+            stats = db.monthly_stats(team["id"], first, last)
+            delivered = 1
+            if stats["schedules"]:
+                delivered = await notify_team(team["id"], _report_text(stats, month, team["name"]))
+            if delivered is None or delivered != 0:
+                db.set_app_setting(key, period)
+                sent.append(team["id"])
+        except Exception:
+            log.exception("не смог отправить месячный отчёт команды %s", team["id"])
     return sent
 
 
 async def tick():
-    """Один проход автопилота по всем командам."""
+    """Один проход автопилота по всем командам — автопилот всегда включён."""
     if not sending_allowed():
         return
-    await monthly_reports()
+    try:
+        await monthly_reports()
+    except Exception:
+        log.exception("сбой месячных отчётов")
     for team in db.all_teams():
-        if not db.get_flag(team["id"], "auto_enabled"):
-            continue
         try:
             await create_due_schedules(team["id"])
             await publish_due(team["id"])

@@ -6,16 +6,38 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Ветка или коммит для деплоя
+        description: Ветка или коммит для деплоя (только main или полный SHA)
         default: main
         required: true
+
+permissions:
+  contents: read
 
 concurrency:
   group: deploy
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: python -m unittest discover -s tests -q
+      - name: Проверка shell и Python скриптов deploy
+        run: |
+          set -euo pipefail
+          for script in deploy/*.sh deploy/xray/*.sh; do bash -n "$script"; done
+          python -m py_compile deploy/*.py
+
   deploy:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
@@ -27,16 +49,24 @@ jobs:
           HOST: ${{ secrets.DEPLOY_HOST }}
           USER: ${{ secrets.DEPLOY_USER }}
           PORT: ${{ secrets.DEPLOY_PORT }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
           REF: ${{ github.event.inputs.ref || 'main' }}
         run: |
           set -euo pipefail
           if [ "$REF" != "main" ] && ! [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "деплой разрешён только для main или SHA коммита: $REF"
+            echo "деплой разрешён только для main или полного 40-символьного SHA коммита: $REF"
             exit 1
           fi
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "${PORT:-22}" -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          ssh -i ~/.ssh/deploy_key -p "${PORT:-22}" "$USER@$HOST" \
+          if [ -n "$KNOWN_HOSTS" ]; then
+            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS не задан: ключ сервера получается через ssh-keyscan (риск MITM)"
+            ssh-keyscan -p "${PORT:-22}" -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+          chmod 600 ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -p "${PORT:-22}" "$USER@$HOST" \
             "DEPLOY_REF=$REF bash -s" < deploy/update.sh

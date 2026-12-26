@@ -200,13 +200,18 @@ class AssignmentPollTests(unittest.IsolatedAsyncioTestCase):
             for _, _, kwargs in self.sent
         ))
 
-        await self.answer_assignment(self.assignment()['id'], 'yes')
+        row = self.assignment()
+        msg = FakeMessage(100, 'вопрос')
+        await assignments.on_answer(FakeCallback(self.people[0] and 101, msg, f'ans:{row["id"]}:yes'))
 
-        self.assertTrue(any(
+        self.assertFalse(any(
             isinstance(kwargs.get('reply_markup'), ReplyKeyboardMarkup)
             for _, _, kwargs in self.sent
         ))
-        self.assertTrue(db.keyboard_sent(self.people[0]))
+        edited_text, kwargs = msg.edits[-1]
+        self.assertIn('Записал', edited_text)
+        buttons = [b for row_b in kwargs['reply_markup'].inline_keyboard for b in row_b]
+        self.assertTrue(any(b.callback_data == f'ans:{row["id"]}:no' for b in buttons))
 
     async def test_static_button_declines_and_asks_next(self):
         await assignments.ask_everyone(self.schedule)

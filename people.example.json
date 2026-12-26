@@ -1,10 +1,10 @@
 [
-  {"name": "Данил",   "username": "DDD76WWW",     "roles": ["director", "camera?"]},
-  {"name": "Даниэль", "username": "lew48",        "roles": ["camera", "stream?"]},
-  {"name": "Данил",   "username": "bannov_danil", "roles": ["camera"]},
-  {"name": "Паша",    "username": "is2a4c",       "roles": ["sound", "stream?"]},
-  {"name": "Влад",    "username": "Vladislove48", "roles": ["stream", "sound?"]},
-  {"name": "Матвей",  "username": "bot4e",        "roles": ["words"]},
-  {"name": "Аня",     "username": "anya_media",   "roles": ["words", "camera?"]},
-  {"name": "Кирилл",  "username": "kirill_m",     "roles": ["camera", "director?"]}
+  {"name": "Пример Режиссёр", "username": "example_director", "roles": ["director", "camera?"]},
+  {"name": "Пример Оператор", "username": "example_camera", "roles": ["camera", "stream?"]},
+  {"name": "Пример Второй", "username": "example_second", "roles": ["camera"]},
+  {"name": "Пример Звук", "username": "example_sound", "roles": ["sound", "stream?"]},
+  {"name": "Пример Экран", "username": "example_stream", "roles": ["stream", "sound?"]},
+  {"name": "Пример Слова", "username": "example_words", "roles": ["words"]},
+  {"name": "Пример Замена", "username": "example_alt", "roles": ["words", "camera?"]},
+  {"name": "Пример Помощник", "username": "example_helper", "roles": ["camera", "director?"]}
 ]

@@ -31,13 +31,13 @@ class SchedulerExtraTests(unittest.TestCase):
             self.team, '🎸', 'Группа', 1, key='band'
         )
         self.clean = db.add_role(
-            self.team, '🧹', 'Уборка', 1, key='clean'
+            self.team, '🧹', 'Вспомогательная', 1, key='aux_clean'
         )
 
         self.a = db.add_person(self.team, 'Аня', 'anya', [('sound', 'responsible')])
         self.b = db.add_person(self.team, 'Борис', None, [('sound', 'responsible')])
         self.c = db.add_person(self.team, 'Вера', None, [('sound', 'responsible')])
-        self.d = db.add_person(self.team, 'Глеб', None, [('clean', 'responsible')])
+        self.d = db.add_person(self.team, 'Глеб', None, [(self.clean, 'responsible')])
 
     def tearDown(self):
         self.path_patch.stop()
@@ -137,7 +137,7 @@ class SchedulerExtraTests(unittest.TestCase):
         self.assertEqual([p['id'] for p in ranked], [self.b])
 
     def test_roles_have_uniform_assignment_rules(self):
-        ranked = scheduler.rank_candidates(self.team, 'clean', self.iso, busy=set())
+        ranked = scheduler.rank_candidates(self.team, self.clean, self.iso, busy=set())
         self.assertEqual([p['id'] for p in ranked], [self.d])
 
     def test_build_draft_fills_normal_roles(self):
@@ -186,7 +186,7 @@ class SchedulerExtraTests(unittest.TestCase):
         db.put_assignment(sid, 'sound', 0, self.d, 'pending')
         db.set_skill(self.d, 'sound', 'responsible')
 
-        candidates = scheduler.rank_candidates(self.team, 'clean', self.iso, busy={self.d})
+        candidates = scheduler.rank_candidates(self.team, self.clean, self.iso, busy={self.d})
         self.assertEqual(candidates, [])
 
     def test_render_plain_and_draft(self):

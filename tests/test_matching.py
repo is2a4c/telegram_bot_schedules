@@ -147,17 +147,37 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(sound_lead['person_id'], lead)
 
     def test_auto_assign_keeps_confirmed_trainee_out_of_pool(self):
-        trainee = db.add_person(self.team, 'Стажёр', None, [('sound', 'responsible'), ('words', 'responsible')])
+        trainee = db.add_person(self.team, 'Стажёр', None, [])
         db.set_skill(trainee, 'sound', 'trainee')
+        other_lead = db.add_person(self.team, 'Другой ведущий', None, [('sound', 'responsible')])
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, self.sound, 0, trainee, 'confirmed', kind='trainee')
+
+        missing = scheduler.auto_assign_responsible(sid)
+        rows = db.assignments_of(sid)
+
+        self.assertEqual(missing, ['words'])
+        self.assertIn(other_lead, {r['person_id'] for r in rows if r['kind'] == 'responsible' and r['role'] == 'sound'})
+        self.assertIn(trainee, {r['person_id'] for r in rows if r['kind'] == 'trainee'})
+        self.assertNotIn(trainee, {r['person_id'] for r in rows if r['kind'] == 'responsible'})
+
+    def test_auto_assign_promotes_free_trainee_when_no_responsible_available(self):
+        trainee = db.add_person(self.team, 'Стажёр', None, [('words', 'responsible')])
+        db.set_skill(trainee, 'sound', 'trainee')
+        db.set_active(db.add_person(self.team, 'Чужой', None, []), True)
+        sid = db.create_schedule(self.team, self.iso)
+        db.put_assignment(sid, self.sound, 0, trainee, 'pending', kind='trainee')
         db.put_assignment(sid, self.words, 0, None, 'vacant')
 
         missing = scheduler.auto_assign_responsible(sid)
         rows = db.assignments_of(sid)
 
-        self.assertEqual(missing, ['sound', 'words'])
-        self.assertNotIn(trainee, {r['person_id'] for r in rows if r['kind'] == 'responsible'})
+        self.assertEqual(missing, ['words'])
+        sound_rows = [r for r in rows if r['role'] == 'sound']
+        self.assertEqual(len(sound_rows), 1)
+        self.assertEqual(sound_rows[0]['person_id'], trainee)
+        self.assertEqual(sound_rows[0]['kind'], 'responsible')
+        self.assertEqual(sound_rows[0]['status'], 'confirmed')
 
     def test_matching_uses_auto_assign_optimization_too(self):
         both = db.add_person(self.team, 'Умеет обе', None, [('sound', 'responsible'), ('words', 'responsible')])
