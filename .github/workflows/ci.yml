@@ -2,10 +2,15 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -25,3 +30,8 @@ jobs:
       - run: ruff check .
       - run: coverage run --source=. --omit='.venv/*,tests/*,deploy/*' -m unittest discover -s tests -q
       - run: coverage report --fail-under=40
+      - name: Проверка скриптов deploy
+        run: |
+          set -euo pipefail
+          for script in deploy/*.sh deploy/xray/*.sh; do bash -n "$script"; done
+          python -m py_compile deploy/*.py
