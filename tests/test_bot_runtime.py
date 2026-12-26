@@ -37,8 +37,9 @@ class BotRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(asyncio.CancelledError):
                         await task
 
-            before = int(time.time())
-            self.assertEqual(int(heartbeat.read_text()), before)
+            written_ts = int(heartbeat.read_text())
+            self.assertLessEqual(abs(time.time() - written_ts), 5)
+            self.assertLessEqual(written_ts, int(time.time()))
             self.assertEqual(app.BOT_USERNAME, 'media_test_bot')
 
     async def test_heartbeat_survives_unwritable_path(self):

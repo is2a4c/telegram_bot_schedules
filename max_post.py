@@ -52,17 +52,27 @@ class MaxAttachmentNotReady(MaxError):
 
 @contextlib.asynccontextmanager
 async def _chat_rate_slot(chat_id):
+    """Лимит MAX не более 2 сообщений/с на чат: сериализует отправку на этот chat_id.
+
+    Метка старта фиксируется в момент выхода к HTTP-запросу, а лок держится до конца
+    запроса — следующий старт на этом чате гарантированно не раньше интервала.
+    """
     key = str(chat_id)
-    lock = _send_locks.setdefault(key, asyncio.Lock())
+    loop = asyncio.get_running_loop()
+    lock = _send_locks.get(key)
+    if lock is None or getattr(lock, "_loop", None) not in (None, loop):
+        lock = asyncio.Lock()
+        _send_locks[key] = lock
     async with lock:
-        loop = asyncio.get_running_loop()
         last = _send_last.get(key)
         if last is not None:
-            wait = RATE_LIMIT_INTERVAL - (loop.time() - last)
-            if wait > 0:
+            while True:
+                wait = RATE_LIMIT_INTERVAL - (loop.time() - last)
+                if wait <= 0:
+                    break
                 await asyncio.sleep(wait)
         _send_last[key] = loop.time()
-    yield
+        yield
 
 
 def _retry_after(response, payload) -> float:

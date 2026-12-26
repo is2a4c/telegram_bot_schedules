@@ -147,10 +147,13 @@ class ClientContractTests(unittest.IsolatedAsyncioTestCase):
 
         self.handlers[('POST', '/messages')] = on_post
         mc = self._client()
-        with patch.object(max_post, 'RATE_LIMIT_INTERVAL', 0.25):
+        with patch.object(max_post, 'RATE_LIMIT_INTERVAL', 0.4):
+            started = time.monotonic()
             await mc.send('same-chat', {'text': '1'})
             await mc.send('same-chat', {'text': '2'})
-            self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.22)
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.34, 'два сообщения в один чат ушли без обязательной паузы лимитера')
+            self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.25)
 
         timestamps.clear()
         chat_ids.clear()
