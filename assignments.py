@@ -23,7 +23,7 @@ import keyboards as kb
 import max_post
 import scheduler
 from access import can_manage_role, esc
-from app import CANT_SERVE, bot
+from app import CANT_SERVE, PERSON_KEYBOARD, bot
 from config import (
     ASSIGNMENT_SILENCE_HOURS, MAX_API_URL, MAX_BOT_TOKEN, MAX_CA_FILE,
     REMIND_AFTER_HOURS, REMIND_MAX,
@@ -132,7 +132,6 @@ async def ensure_person_keyboard(person_id: int, tg_id: int):
     """Один раз показать человеку кнопку «Не смогу» (если нужен reply-режим)."""
     if not tg_id or db.keyboard_sent(person_id):
         return
-    from app import PERSON_KEYBOARD
     try:
         await bot.send_message(
             tg_id,
@@ -848,7 +847,7 @@ async def on_answer(cb: CallbackQuery):
                 action = "decline"
                 data_pack = (a, poll)
 
-    is_success = action in {"confirm", "decline"}
+    is_success = action in {"confirm", "decline", "resync"}
     await _cb_answer(cb, alert_text, show_alert=not is_success)
     if edit_text_value is not None:
         await _safe_edit_message(cb.message, edit_text_value, markup_value)
@@ -1057,14 +1056,26 @@ async def handle_schedule_callback(
     chat_id=None,
     message_id=None,
 ) -> str:
-    """Обработать нажатие под постом расписания и вернуть короткий текст ответа нажимавшему."""
+    """Отклик под постом расписания (для вызовов из MAX и тестов — ждёт и синхронизацию поста)."""
+    async with answer_lock:
+        reply_text, plan = _volunteer_db(action, schedule_id, platform, tg_id, username, full_name)
+    if plan:
+        await _run_volunteer_plan(plan)
+    return reply_text
+
+
+def _volunteer_db(
+    action: str, schedule_id: int, platform: str, tg_id: Optional[int],
+    username: Optional[str], full_name: Optional[str],
+) -> tuple[str, Optional[dict]]:
+    """Чистая синхронная запись отклика в SQLite (вызывается под answer_lock, без сети)."""
     sched = db.get_schedule_by_id(schedule_id)
     if not sched:
-        return "Это расписание уже неактуально — открой ближайшее."
+        return "Это расписание уже неактуально — открой ближайшее.", None
     team_id = sched["team_id"]
     iso = sched["date"]
     if iso < today_iso():
-        return "Это служение уже прошло — подожди следующий пост расписания."
+        return "Это служение уже прошло — подожди следующий пост расписания.", None
 
     person = None
     if platform == "tg" and tg_id is not None:
@@ -1074,7 +1085,7 @@ async def handle_schedule_callback(
             return (
                 f"Твой Telegram привязан к команде «{(other_team['name'] if other_team else '?')}». "
                 "Попроси куратора этой команды добавить тебя через её ростер."
-            )
+            ), None
         if p:
             person = p
         else:
@@ -1083,7 +1094,7 @@ async def handle_schedule_callback(
                 db.update_identity(person["id"], full_name, username)
                 person = db.get_person(person["id"])
     else:
-        # MAX: tg_id там другой платформы — сопоставляем по @username или точному имени в команде
+        # MAX: сопоставляем по @username или единственному точному имени в команде (tg_id TG не трогаем)
         uname = (username or "").lstrip("@").lower()
         people = db.all_people(team_id)
         if uname:
@@ -1097,64 +1108,57 @@ async def handle_schedule_callback(
         return (
             "Не нашёл тебя в ростере команды. Попроси куратора добавить тебя с твоим @ником — "
             "после этого эта кнопка сразу поставит тебя в расписание."
-        )
+        ), None
     if not person["active"]:
-        return "Ты сейчас отмечен как неактивный(ая) в ростере — уточни у куратора."
+        return "Ты сейчас отмечен как неактивный(ая) в ростере — уточни у куратора.", None
 
     human = scheduler.human_date(iso)
     if action == "clean":
-        return await _self_join_cleaning(sched, person, human)
-    return await _self_join_media(sched, person, human)
+        return _clean_join_db(sched, person, human)
+    return _media_join_db(sched, person, human)
 
 
-async def _self_join_cleaning(sched, person: dict, human: str) -> str:
+def _clean_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
     team_id, schedule_id, iso = sched["team_id"], sched["id"], sched["date"]
     rows = db.assignments_of(schedule_id)
     existing = next(
         (a for a in rows if a["kind"] == "clean" and a["person_id"] == person["id"]), None
     )
-    async with answer_lock:
-        if existing and existing["status"] == "confirmed":
-            status_done = True
-        elif existing and existing["status"] == "pending":
-            db.set_assignment_status(existing["id"], "confirmed")
-            db.add_signal("confirm", person["id"], CLEAN_KEY, iso)
-            db.forget_deferred_question(existing["id"])
-            status_done = False
-        elif existing and existing["status"] in {"vacant", "declined"}:
-            db.place_person(schedule_id, CLEAN_KEY, existing["slot"], person["id"], "confirmed", kind="clean", reserved=False, source="curator")
-            status_done = False
+    already = bool(existing and existing["status"] == "confirmed")
+    aid = None
+    old_message_id = None
+    if not already:
+        if existing:
+            db.place_person(schedule_id, CLEAN_KEY, existing["slot"], person["id"], "confirmed", kind="clean", reserved=bool(existing["reserved"]), source="curator")
+            aid = existing["id"]
+            old_message_id = existing["message_id"]
         else:
             vacant_slot = next(
                 (a["slot"] for a in rows if a["kind"] == "clean" and not a["person_id"]), None
             )
             slot = vacant_slot if vacant_slot is not None else db.next_free_slot(schedule_id, CLEAN_KEY, kind="clean")
-            db.place_person(schedule_id, CLEAN_KEY, slot, person["id"], "confirmed", kind="clean", reserved=False, source="curator")
-            status_done = False
+            placed = db.place_person(schedule_id, CLEAN_KEY, slot, person["id"], "confirmed", kind="clean", reserved=False, source="curator")
+            aid = placed["id"]
+        db.add_signal("confirm", person["id"], CLEAN_KEY, iso)
         db.remove_decline(schedule_id, person["id"], CLEAN_KEY)
-        clean_row = next((a for a in db.assignments_of(schedule_id) if a["kind"] == "clean" and a["person_id"] == person["id"]), None)
+        db.forget_deferred_question(aid)
+        db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
+        reply = f"🧹 Записал тебя на уборку после служения {human} — уже в посте!"
+    else:
+        clean_row = existing
         aid = clean_row["id"] if clean_row else None
+        reply = "🧹 Ты уже в списке уборки на это служение — спасибо!"
 
-    if not status_done:
-        if existing and existing["tg_id"] and existing["message_id"] and not status_done and clean_row:
-            await _safe_edit_dm(existing["tg_id"], existing["message_id"], _confirm_text(clean_row), _cancel_only_markup(aid) if aid else None)
-        await sync_published_schedule(schedule_id)
-        await sync_service_sheet(schedule_id)
-        await _notify_person(
-            person["id"],
-            f"🧹 Записал тебя на уборку после служения {human}. Спасибо!",
-            reply_markup=_cancel_only_markup(aid) if aid else None,
-        )
-        await _notify_team_safe(
-            team_id,
-            f"🧹 {esc(person['name'])} записался(ась) на уборку после служения {human}.",
-        )
-        return f"🧹 Записал тебя на уборку после служения {human} — уже в посте!"
-    await sync_published_schedule(schedule_id)
-    return "🧹 Ты уже в списке уборки на это служение — спасибо!"
+    plan = {
+        "schedule_id": schedule_id, "person_id": person["id"], "tg_id": person["tg_id"],
+        "name": person["name"], "team_id": team_id, "human": human, "already": already,
+        "is_clean": True, "aid": aid, "old_dm_mid": old_message_id,
+        "curator_text": f"🧹 {esc(person['name'])} записался(ась) на уборку после служения {human}." if not already else None,
+    }
+    return reply, plan
 
 
-async def _self_join_media(sched, person: dict, human: str) -> str:
+def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]]:
     team_id, schedule_id, iso = sched["team_id"], sched["id"], sched["date"]
     pid = person["id"]
     rows = db.assignments_of(schedule_id)
@@ -1164,16 +1168,15 @@ async def _self_join_media(sched, person: dict, human: str) -> str:
     ]
     confirmed = next((a for a in mine_media if a["status"] == "confirmed"), None)
     if confirmed:
-        await sync_published_schedule(schedule_id)
         title = _role_title(team_id, confirmed["role"])
         kind_note = " (стажёр)" if confirmed["kind"] == "trainee" else ""
-        return f"Ты уже в расписании: {title}{kind_note} на {human} ✅"
+        plan = {
+            "schedule_id": schedule_id, "already": True, "is_clean": False,
+            "curator_text": None,
+        }
+        return f"Ты уже в расписании: {title}{kind_note} на {human} ✅", plan
 
     pending_mine = next((a for a in mine_media if a["status"] == "pending"), None)
-    chosen_role = None
-    chosen_kind = None
-    chosen_slot = None
-    chosen_reserved = False
     if pending_mine:
         chosen_role, chosen_kind, chosen_slot = pending_mine["role"], pending_mine["kind"], pending_mine["slot"]
         chosen_reserved = bool(pending_mine["reserved"])
@@ -1183,44 +1186,67 @@ async def _self_join_media(sched, person: dict, human: str) -> str:
             return (
                 f"Сейчас все места в расписании на {human} уже заняты. Спасибо за отклик! "
                 "Если кто-то отменит — можно нажать кнопку ещё раз."
-            )
+            ), None
         chosen_role, chosen_kind, chosen_slot, chosen_reserved = picked
 
     conflict = busy_conflict(sched, chosen_role, pid, except_id=pending_mine["id"] if pending_mine else None)
     if conflict:
-        return f"{conflict} Нажми «🧹 Могу на уборку», если можешь помочь после служения."
+        return f"{conflict} Нажми «🧹 Могу на уборку», если можешь помочь после служения.", None
 
-    async with answer_lock:
-        placed = db.place_person(
-            schedule_id, chosen_role, chosen_slot, pid, "confirmed",
-            kind=chosen_kind, reserved=chosen_reserved, source="curator",
-        )
-        aid = placed["id"]
-        a_now = db.get_assignment(aid)
-        if a_now:
-            _clear_provisional(sched, pid, a_now["id"])
-        db.add_signal("confirm", pid, chosen_role, iso)
-        db.remove_decline(schedule_id, pid, chosen_role)
-        db.forget_deferred_question(aid)
-        # Если по этому слоту раньше слали вопрос — ставим отметку, чтобы не спросить повторно
-        if not (a_now and a_now["asked_at"]):
-            db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
+    placed = db.place_person(
+        schedule_id, chosen_role, chosen_slot, pid, "confirmed",
+        kind=chosen_kind, reserved=chosen_reserved, source="curator",
+    )
+    aid = placed["id"]
+    a_now = db.get_assignment(aid)
+    if a_now:
+        _clear_provisional(sched, pid, a_now["id"])
+    db.add_signal("confirm", pid, chosen_role, iso)
+    db.remove_decline(schedule_id, pid, chosen_role)
+    db.forget_deferred_question(aid)
+    if not (a_now and a_now["asked_at"]):
+        db.mark_asked(aid, local_now().isoformat(timespec="seconds"))
 
-    await sync_published_schedule(schedule_id)
-    await sync_service_sheet(schedule_id)
     role_title = _role_title(team_id, chosen_role)
     kind_note = " (стажёр)" if chosen_kind == "trainee" else ""
-    await _notify_person(
-        pid,
-        f"✅ Записал тебя на {human}: {role_title}{kind_note}. Спасибо!",
-        reply_markup=_cancel_only_markup(aid),
-    )
-    await _notify_team_safe(
-        team_id,
-        f"🙋 {esc(person['name'])} откликнулся(ась) и записан на «{esc(role_title)}» {human}.",
-        role=chosen_role if chosen_kind == "responsible" else None,
-    )
-    return f"✅ Записал тебя: {role_title}{kind_note} на {human}! Уже добавил в пост."
+    plan = {
+        "schedule_id": schedule_id, "person_id": pid, "tg_id": person["tg_id"],
+        "name": person["name"], "team_id": team_id, "human": human, "already": False,
+        "is_clean": False, "aid": aid, "old_dm_mid": a_now["message_id"] if a_now else None,
+        "title": role_title, "kind_note": kind_note,
+        "curator_text": f"🙋 {esc(person['name'])} откликнулся(ась) и записан(а) на «{esc(role_title)}» {human}.",
+        "curator_role": chosen_role if chosen_kind == "responsible" else None,
+    }
+    return f"✅ Записал тебя: {role_title}{kind_note} на {human}! Уже добавил в пост.", plan
+
+
+async def _run_volunteer_plan(plan: Optional[dict]):
+    """Сетевые эффекты отклика — запускаются строго ПОСЛЕ ответа на callback."""
+    if not plan:
+        return
+    try:
+        await sync_published_schedule(plan["schedule_id"])
+        await sync_service_sheet(plan["schedule_id"])
+        if plan.get("already"):
+            return
+        if plan.get("is_clean"):
+            if plan.get("old_dm_mid") and plan.get("tg_id"):
+                await _safe_edit_dm(plan["tg_id"], plan["old_dm_mid"], "✅ Записал: уборка после служения.", _cancel_only_markup(plan["aid"]))
+            await _notify_person(
+                plan["person_id"],
+                f"🧹 Записал тебя на уборку после служения {plan['human']}. Спасибо!",
+                reply_markup=_cancel_only_markup(plan["aid"]) if plan.get("aid") else None,
+            )
+            await _notify_team_safe(plan["team_id"], plan["curator_text"])
+        else:
+            await _notify_person(
+                plan["person_id"],
+                f"✅ Записал тебя на {plan['human']}: {plan['title']}{plan['kind_note']}. Спасибо!",
+                reply_markup=_cancel_only_markup(plan["aid"]),
+            )
+            await _notify_team_safe(plan["team_id"], plan["curator_text"], role=plan.get("curator_role"))
+    except Exception:
+        log.exception("ошибка в уведомлениях отклика на служение")
 
 
 def _open_untouched_slots(schedule_id: int, role_key: str, kind: str, role_slots: int, rows: list) -> list[int]:
@@ -1312,13 +1338,12 @@ async def on_post_volunteer(cb: CallbackQuery):
     action = "join" if parts[1] == "join" else "clean"
     schedule_id = int(parts[2])
     u = cb.from_user
-    reply_text = await handle_schedule_callback(
-        action, schedule_id, platform="tg", tg_id=u.id,
-        username=getattr(u, "username", None), full_name=getattr(u, "first_name", None),
-        chat_id=getattr(getattr(cb.message, "chat", None), "id", None),
-        message_id=getattr(cb.message, "message_id", None),
-    )
+    async with answer_lock:
+        reply_text, plan = _volunteer_db(
+            action, schedule_id, "tg", u.id, getattr(u, "username", None), getattr(u, "first_name", None)
+        )
     await _cb_answer(cb, reply_text, show_alert=False)
+    await _run_volunteer_plan(plan)
 
 
 # ---------- публикация и синхронизация ВСЕХ постов на месте ----------
