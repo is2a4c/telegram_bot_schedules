@@ -1251,8 +1251,11 @@ def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]
         a for a in rows
         if a["person_id"] == pid and a["status"] in {"pending", "confirmed"}
     ]
+    combine_keys = {r.key for r in db.roles_for_team(team_id) if r.combine}
     pending_mine = next((a for a in mine if a["status"] == "pending"), None)
-    confirmed = next((a for a in mine if a["status"] == "confirmed"), None)
+    confirmed = next(
+        (a for a in mine if a["status"] == "confirmed" and a["role"] not in combine_keys), None
+    )
     if pending_mine:
         chosen_role, chosen_kind, chosen_slot = pending_mine["role"], pending_mine["kind"], pending_mine["slot"]
         chosen_reserved = bool(pending_mine["reserved"])
