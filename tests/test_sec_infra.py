@@ -456,6 +456,10 @@ class UpdateScriptMigrationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (app / "requirements-lock.txt").write_text("", encoding="utf-8")
+            (app / "deploy").mkdir()
+            (app / "deploy" / "media-bot.service").write_text(
+                "[Service]\nReadWritePaths=/opt/media_bot/data\n", encoding="utf-8"
+            )
 
             pip = app / ".venv" / "bin" / "pip"
             pip.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -510,6 +514,7 @@ class UpdateScriptMigrationTests(unittest.TestCase):
                 "PATH": str(bin_dir) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
                 "APP_DIR": str(app),
                 "BACKUP_DIR": str(base / "backups"),
+                "UNIT_DIR": str(base / "units"),
                 "DEPLOY_REF": "main",
             })
             script = str(ROOT / "deploy/update.sh")
@@ -532,6 +537,7 @@ class UpdateScriptMigrationTests(unittest.TestCase):
             self.assertIn("PROXY_URL='http://127.0.0.1:1081'", env_text)
             self.assertEqual(env_text.count("DB_PATH="), 1)
             self.assertEqual(env_text.count("HEARTBEAT_FILE="), 1)
+            self.assertTrue((base / "units" / "media-bot.service").exists())
             self.assertIn(f"DB_PATH={app}/data/media_bot.db\n", env_text)
             self.assertIn(f"HEARTBEAT_FILE={app}/data/heartbeat\n", env_text)
             self.assertEqual(stat.S_IMODE((app / ".env").stat().st_mode), 0o640)
@@ -590,6 +596,7 @@ class UpdateScriptMigrationTests(unittest.TestCase):
                 "PATH": str(bin_dir) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
                 "APP_DIR": str(app),
                 "BACKUP_DIR": str(base / "backups"),
+                "UNIT_DIR": str(base / "units"),
                 "DEPLOY_REF": "main",
             })
             proc = subprocess.run(

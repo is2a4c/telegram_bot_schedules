@@ -861,6 +861,7 @@ sys.exit(0)
             "PATH": str(self.bin_dir) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
             "APP_DIR": str(self.app),
             "BACKUP_DIR": str(self.backup_dir),
+            "UNIT_DIR": str(self.base / "units"),
             "HEARTBEAT_FILE": str(self.hb),
             "DEPLOY_REF": "main",
         })

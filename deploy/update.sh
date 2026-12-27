@@ -9,6 +9,7 @@ DEPLOY_REF=${DEPLOY_REF:-main}
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/media_bot}
 BACKUP="$BACKUP_DIR/deploy-backup.db"
 DATA_DIR="$APP_DIR/data"
+UNIT_DIR=${UNIT_DIR:-/etc/systemd/system}
 DB_FILE=${DB_FILE:-${DB_PATH:-$DATA_DIR/media_bot.db}}
 case "$DB_FILE" in /*) ;; *) DB_FILE="$APP_DIR/$DB_FILE" ;; esac
 HEARTBEAT_FILE=${HEARTBEAT_FILE:-$DATA_DIR/heartbeat}
@@ -142,6 +143,17 @@ pip_install() {
   "$APP_DIR/.venv/bin/pip" install -q -r "$req"
 }
 
+sync_units() {
+  mkdir -p "$UNIT_DIR"
+  local unit
+  for unit in "$APP_DIR/deploy"/*.service "$APP_DIR/deploy"/*.timer; do
+    [ -e "$unit" ] || continue
+    cp "$unit" "$UNIT_DIR/$(basename "$unit")"
+    chmod 644 "$UNIT_DIR/$(basename "$unit")"
+  done
+  systemctl daemon-reload
+}
+
 rollback() {
   trap - ERR
   set +e
@@ -173,6 +185,7 @@ rollback() {
     pip_install || true
   fi
   fix_ownership || true
+  sync_units || true
   [ -z "$env_snapshot" ] || rm -f "$env_snapshot"
   systemctl start media-bot || true
   if ! systemctl is-active --quiet media-bot; then
@@ -223,6 +236,7 @@ fi
 set_env_key "$APP_DIR/.env" DB_PATH "$DATA_DIR/media_bot.db"
 set_env_key "$APP_DIR/.env" HEARTBEAT_FILE "$DATA_DIR/heartbeat"
 fix_ownership
+sync_units
 
 start_epoch=$(python3 -c 'import time; print(time.time())')
 start_since=$(date '+%Y-%m-%d %H:%M:%S')
