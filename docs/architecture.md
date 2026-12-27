@@ -81,7 +81,7 @@ handlers/* или assignments.py: aiogram-роутер
 - `teams`, `roles`, `role_curators` — команды и их роли;
 - `people`, `skills` — ростер и уровень навыка: ответственный или стажёр;
 - `schedules`, `assignments`, `declines` — расписание, назначения (`kind` = `responsible` или `trainee`), отказы;
-- `published_posts` — все копии поста расписания по площадкам (`platform` = `tg` или `max`, `chat_id`, `message_id`), которые бот правит на месте; поля `sheet_chat_id`/`sheet_message_id` в `schedules` — единственный автообновляемый лист расписания;
+- `published_posts` — все копии поста расписания по площадкам (`platform` = `tg` или `max`, `chat_id`, `message_id`), которые бот правит на месте; поля `sheet_chat_id`/`sheet_message_id` в `schedules` — единственный автообновляемый лист расписания. Новые посты создаются только в Telegram (`publish_chat` команды); записи `max` остаются только от ранее опубликованных постов, потому что `max_channel_id` — канал зеркала и постов редакторов;
 - `polls`, `deferred_questions` — дополнительные предложения кандидатам и отложенные сообщения;
 - `signals` — ручные правки, подтверждения и отказы для обучения;
 - `settings`, `app_settings` — настройки команды и приложения; конфликтные

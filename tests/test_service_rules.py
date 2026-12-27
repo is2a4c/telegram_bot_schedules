@@ -270,6 +270,35 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
             warn_msgs = [t for c, t, _ in self.sent if 'не создаю дубль' in t]
             self.assertEqual(len(warn_msgs), 1)
 
+    async def test_schedule_is_not_published_to_max_mirror_channel(self):
+        db.set_skill(self.b, self.camera, 'responsible')
+        db.set_app_setting('max_channel_id', 'max-mirror-chan')
+        sid = scheduler.build_draft(self.team, self.iso)
+
+        fake_client = SimpleNamespace(
+            edit_message=AsyncMock(return_value={'success': True}),
+            send=AsyncMock(return_value={'message': {'body': {'mid': 'mx-1'}}}),
+        )
+        with patch.object(assignments, 'MAX_BOT_TOKEN', 'tok'), \
+                patch('assignments._max_client', return_value=fake_client):
+            self.assertTrue(await assignments.publish_schedule(sid))
+
+        fake_client.send.assert_not_awaited()
+        self.assertEqual([p['platform'] for p in db.published_posts(sid)], ['tg'])
+        self.assertFalse(any(c == 'max-mirror-chan' for c, _, _ in self.sent))
+        self.assertTrue(any(c == '-1001' and 'РАСПИСАНИЕ' in t for c, t, _ in self.sent))
+
+        self.sent.clear()
+        db.set_setting(self.team, 'publish_chat', '')
+        sid2 = scheduler.build_draft(self.team, (date.fromisoformat(self.iso) + timedelta(days=7)).isoformat())
+        with patch.object(assignments, 'MAX_BOT_TOKEN', 'tok'), \
+                patch('assignments._max_client', return_value=fake_client):
+            self.assertFalse(await assignments.publish_schedule(sid2))
+
+        fake_client.send.assert_not_awaited()
+        self.assertEqual(db.published_posts(sid2), [])
+        self.assertTrue(any('Чат публикации не настроен' in t for _, t, _ in self.sent))
+
     async def test_sheet_is_single_message_and_edited_in_place_on_changes(self):
         sid = db.create_schedule(self.team, self.iso)
         db.put_assignment(sid, self.sound, 0, self.a, 'pending')
