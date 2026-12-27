@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
-DEFAULT_DB = "/opt/media_bot/media_bot.db"
+DEFAULT_DB = "/opt/media_bot/data/media_bot.db"
+LEGACY_DB = "/opt/media_bot/media_bot.db"
 DEFAULT_DEST = "/var/backups/media_bot"
 KEEP_DAYS = 30
 
@@ -76,9 +77,18 @@ def create_backup(src_path: Path, dest_dir: Path) -> Path:
     return final
 
 
+def default_db() -> str:
+    env_db = os.environ.get("DB_PATH")
+    if env_db:
+        return env_db
+    if not Path(DEFAULT_DB).exists() and Path(LEGACY_DB).exists():
+        return LEGACY_DB
+    return DEFAULT_DB
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    src = Path(args[0] if len(args) >= 1 else os.environ.get("DB_PATH", DEFAULT_DB))
+    src = Path(args[0] if len(args) >= 1 else default_db())
     dest = Path(args[1] if len(args) >= 2 else os.environ.get("BACKUP_DIR", DEFAULT_DEST))
     try:
         final = create_backup(src, dest)

@@ -574,10 +574,11 @@ class SystemdDockerAndScriptTests(unittest.TestCase):
     def test_media_bot_unit_hardening_and_paths(self):
         unit = (ROOT / "deploy/media-bot.service").read_text(encoding="utf-8")
         for directive in (
-            "User=mediabot", "Restart=always", "RestartSec=5", "TimeoutStopSec=25",
+            "User=mediabot", "Group=mediabot", "UMask=0077",
+            "Restart=always", "RestartSec=5", "TimeoutStopSec=25",
             "NoNewPrivileges=true", "PrivateTmp=true", "ProtectHome=true", "ProtectSystem=strict",
-            "ReadWritePaths=/opt/media_bot", "EnvironmentFile=/opt/media_bot/.env",
-            "HEARTBEAT_FILE=/opt/media_bot/heartbeat",
+            "ReadWritePaths=/opt/media_bot/data", "EnvironmentFile=/opt/media_bot/.env",
+            "HEARTBEAT_FILE=/opt/media_bot/data/heartbeat",
         ):
             self.assertIn(directive, unit)
         self.assertNotIn("/opt/media_bot/data/media_bot.db", unit)
@@ -617,16 +618,19 @@ class SystemdDockerAndScriptTests(unittest.TestCase):
         with (
             patch("os.geteuid", return_value=0),
             patch("os.path.isdir", return_value=True),
+            patch("os.chmod"),
             patch("os.walk", return_value=[("/tmp/fake_data", [], ["media_bot.db"])]),
-            patch("os.chown", side_effect=lambda p, u, g: chowned.append((p, u, g))),
+            patch("os.chown", side_effect=lambda p, u, g, **kw: chowned.append((p, u, g))),
+            patch("os.setgroups", side_effect=lambda g: calls.append(("setgroups", g))),
             patch("os.setgid", side_effect=lambda g: calls.append(("setgid", g))),
             patch("os.setuid", side_effect=lambda u: calls.append(("setuid", u))),
-            patch("os.execvp", side_effect=lambda exe, argv: calls.append(("exec", argv))),
+            patch("os.execvpe", side_effect=lambda exe, argv, env: calls.append(("exec", argv))),
             patch("sys.argv", ["python", "bot.py"]),
         ):
             docker_entrypoint.prepare_and_exec("/tmp/fake_data")
         self.assertIn(("/tmp/fake_data/media_bot.db", 10001, 10001), chowned)
         self.assertIn(("setuid", 10001), calls)
+        self.assertLess(calls.index(("setgroups", [])), calls.index(("setuid", 10001)))
         self.assertIn(("exec", [docker_entrypoint.sys.executable, "bot.py"]), calls)
 
     def test_install_xray_integrity_check_kept(self):
@@ -654,7 +658,8 @@ class SystemdDockerAndScriptTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", dep)
         self.assertIn("timeout-minutes:", dep)
         self.assertIn("vars.DEPLOY_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS", dep)
-        self.assertIn("ssh-keyscan", dep)
+        self.assertNotIn("ssh-keyscan", dep)
+        self.assertIn("merge-base --is-ancestor", dep)
         self.assertIn("chmod 600 ~/.ssh/known_hosts", dep)
         # Имя required check из CI не должно дублироваться отдельным job в deploy.yml
         self.assertNotIn("check (3.11)", dep)
@@ -729,7 +734,7 @@ class InstallScriptRunTests(unittest.TestCase):
             )
             self.assertIn(expected_enable, sys_calls)
             self.assertIn("status media-bot", sys_calls)
-            self.assertEqual(stat.S_IMODE((app / ".env").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((app / ".env").stat().st_mode), 0o640)
 
 
 class UpdateScriptRunTests(unittest.TestCase):
@@ -746,12 +751,13 @@ class UpdateScriptRunTests(unittest.TestCase):
         self.bin_dir = self.base / "bin"
         self.bin_dir.mkdir()
         self.events = self.base / "events.log"
-        self.hb = self.app / "heartbeat"
+        (self.app / "data").mkdir()
+        self.hb = self.app / "data" / "heartbeat"
         self.hb.write_text("old", encoding="utf-8")
         old_time = time.time() - 3600
         os.utime(self.hb, (old_time, old_time))
 
-        self.db_path = self.app / "media_bot.db"
+        self.db_path = self.app / "data" / "media_bot.db"
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE TABLE answers (val TEXT)")
         conn.execute("INSERT INTO answers VALUES ('before_deploy')")

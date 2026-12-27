@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-HEARTBEAT = Path("/opt/media_bot/heartbeat")
+HEARTBEAT = Path(os.environ.get("HEARTBEAT_FILE") or "/opt/media_bot/data/heartbeat")
 ENV = Path("/opt/media_bot/.env")
 STATE_FILE = Path("/var/lib/media-bot/watchdog-state.json")
 MAX_AGE = 600

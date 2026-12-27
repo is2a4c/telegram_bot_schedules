@@ -6,16 +6,20 @@ ENV PYTHONUNBUFFERED=1 \
     HEARTBEAT_FILE=/data/heartbeat
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-lock.txt ./
+RUN pip install --no-cache-dir -r requirements-lock.txt
 
 COPY *.py ./
 COPY handlers/ ./handlers/
 
+# Код /app остаётся root-owned и недоступен боту на запись; изменяем только /data.
 RUN groupadd --gid 10001 mediabot \
     && useradd --uid 10001 --gid mediabot --no-create-home --shell /usr/sbin/nologin mediabot \
     && mkdir -p /data \
-    && chown -R 10001:10001 /app /data
+    && chown -R root:root /app \
+    && chmod -R u=rwX,go=rX /app \
+    && chown 10001:10001 /data \
+    && chmod 0700 /data
 
 # база живёт в volume, а не в образе; entrypoint правит владельца volume и сбрасывает uid до 10001
 VOLUME /data
