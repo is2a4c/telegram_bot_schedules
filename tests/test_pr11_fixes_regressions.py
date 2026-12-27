@@ -348,3 +348,49 @@ class UiAndBookingRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch('handlers.schedules.show_card', new=AsyncMock()):
             await schedules_handler.apply_change_person(cb2, state)
         self.assertFalse([a for a in db.assignments_of(sid) if a['kind'] == 'trainee'])
+
+
+class FollowUpReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path_patch = patch.object(db, 'DB_PATH', str(Path(self.tmp.name) / 'test.db'))
+        self.path_patch.start()
+        db.init()
+        self.team = db.create_team('Команда')
+        self.iso = (local_now().date() + timedelta(days=5)).isoformat()
+
+    async def asyncTearDown(self):
+        self.path_patch.stop()
+        self.tmp.cleanup()
+
+    async def test_pub_join_confirmed_on_combine_can_join_main_role(self):
+        main_rk = db.add_role(self.team, '🎧', 'Звук', 1, key='sound')
+        comb_rk = db.add_role(self.team, '🧹', 'Уборка', 1, key='clean_extra')
+        db.toggle_role_combine(self.team, comb_rk)
+        pid = db.add_person(self.team, 'Служитель', None, [(main_rk, 'responsible')])
+        sid = db.create_schedule(self.team, self.iso)
+        db.set_schedule_status(sid, 'published')
+        db.put_assignment(sid, comb_rk, 0, pid, 'confirmed')
+        db.put_assignment(sid, main_rk, 0, None, 'vacant')
+        sched = db.get_schedule_by_id(sid)
+        text, plan = assignments._media_join_db(sched, db.get_person(pid), scheduler.human_date(self.iso))
+        self.assertFalse(plan.get('already'), text)
+        main_rows = [a for a in db.assignments_of(sid) if a['role'] == main_rk and a['person_id'] == pid]
+        self.assertEqual(len(main_rows), 1)
+        self.assertEqual(main_rows[0]['status'], 'confirmed')
+        self.assertEqual(db.get_assignment(main_rows[0]['id'])['role'], main_rk)
+
+    async def test_card_text_stays_within_telegram_limit(self):
+        for i in range(6):
+            rk = db.add_role(self.team, '🎧', f'Очень длинное название роли номер {i}', 20, key=f'role{i}')
+            for j in range(20):
+                pid = db.add_person(self.team, f'Фамилия Имя Отчество Человек {i}-{j} Длинный', None, [(rk, 'responsible')])
+                sid = db.create_schedule(self.team, self.iso)
+                db.put_assignment(sid, rk, j, pid, 'pending')
+        sid = db.get_schedule(self.team, self.iso)['id']
+        with db.conn() as c:
+            c.execute("UPDATE schedules SET description = ? WHERE id = ?", ('описание & <b> ' * 150, sid))
+        text = schedules_handler.card_text(self.team, self.iso)
+        self.assertLess(len(text), 4096)
+        self.assertIn('Подтвердили:', text)
+        self.assertTrue(text.startswith('<b>') and '</b>' in text[:200])

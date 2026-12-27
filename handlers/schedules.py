@@ -108,11 +108,20 @@ def card_text(team_id: int, iso: str, full: bool = True) -> str:
     if not body_lines:
         body_lines.append("Мест пока нет.")
     if s["description"]:
-        body_lines.append(esc(s["description"]))
+        body_lines.append(esc(s["description"][:1000]))
     confirmed = sum(1 for a in visible if a["status"] == "confirmed" and a["person_id"])
     waiting = sum(1 for a in visible if a["status"] == "pending" and a["person_id"])
     vacant = sum(1 for a in visible if a["status"] == "vacant" and a["kind"] != "trainee")
-    return f"{head}\n" + "\n".join(body_lines) + f"\nПодтвердили: {confirmed} · ждут: {waiting} · пусто: {vacant}"
+    footer = f"Подтвердили: {confirmed} · ждут: {waiting} · пусто: {vacant}"
+    lines = []
+    used = len(head) + len(footer) + 8
+    for line in body_lines:
+        if used + len(line) + 1 > 3900:
+            lines.append("… часть мест скрыта, открой «Изменить»")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return f"{head}\n" + "\n".join(lines) + f"\n{footer}"
 
 
 async def need_schedule(cb: CallbackQuery, team_id: int, iso: str):
