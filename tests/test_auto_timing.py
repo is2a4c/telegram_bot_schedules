@@ -32,7 +32,7 @@ class AutoTimingTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_hours_left_uses_service_start_for_weekday(self):
-        db.set_service_start(self.team, 6, '10:00')
+        db.set_setting(self.team, 'service_start_time', '{"6": "10:00"}')
         with patch('notifications.datetime', FrozenSaturdayNoon):
             self.assertAlmostEqual(auto._hours_left(self.team, '2026-11-22'), 22.0)
 
