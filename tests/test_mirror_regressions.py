@@ -504,21 +504,22 @@ class CallbackTests(MirrorBase):
         client_mock = MagicMock()
         client_mock.answer_callback = AsyncMock(return_value={'success': True})
         client_mock.edit_message = AsyncMock()
-        handler = AsyncMock(return_value='Ты записан!')
+        handler = AsyncMock(return_value=('Ты записан!', None))
 
         update = {
             'update_type': 'message_callback',
             'callback': {
                 'callback_id': 'cb-1',
                 'payload': 'pub:join:33',
-                'user': {'username': 'ivan', 'first_name': 'Иван', 'last_name': 'Петров'},
+                'user': {'user_id': 555, 'username': 'ivan', 'first_name': 'Иван', 'last_name': 'Петров'},
             },
             'message': {
                 'body': {'mid': 'mid-10'},
                 'recipient': {'chat_id': -777},
             },
         }
-        with patch.object(assignments, 'handle_schedule_callback', handler, create=True):
+        with patch.object(assignments, 'prepare_schedule_callback', handler, create=True), \
+                patch.object(assignments, 'run_volunteer_plan', new=AsyncMock(), create=True):
             # Зеркало выключено — кнопки расписания всё равно обязаны работать.
             db.set_app_setting('mirror_enabled', '0')
             await mirror.handle_max_update(object(), update, client=client_mock)
@@ -528,7 +529,7 @@ class CallbackTests(MirrorBase):
             self.assertEqual(args, ('join', 33))
             self.assertEqual(kwargs, {
                 'platform': 'max', 'username': 'ivan', 'full_name': 'Иван Петров',
-                'chat_id': '-777', 'message_id': 'mid-10',
+                'chat_id': '-777', 'message_id': 'mid-10', 'max_user_id': '555',
             })
             client_mock.answer_callback.assert_awaited_once_with('cb-1', 'Ты записан!')
             client_mock.edit_message.assert_not_awaited()
@@ -547,16 +548,21 @@ class CallbackTests(MirrorBase):
     async def test_clean_callback_calls_clean_action(self):
         client_mock = MagicMock()
         client_mock.answer_callback = AsyncMock(return_value={'success': True})
-        handler = AsyncMock(return_value='Убрал')
+        handler = AsyncMock(return_value=('Убрал', None))
         update = {
             'update_type': 'message_callback',
-            'callback': {'callback_id': 'cb-cl', 'payload': 'pub:clean:7', 'user': {'username': 'u'}},
+            'callback': {
+                'callback_id': 'cb-cl', 'payload': 'pub:clean:7',
+                'user': {'user_id': 777, 'username': 'u'},
+            },
         }
-        with patch.object(assignments, 'handle_schedule_callback', handler, create=True):
+        with patch.object(assignments, 'prepare_schedule_callback', handler, create=True), \
+                patch.object(assignments, 'run_volunteer_plan', new=AsyncMock(), create=True):
             await mirror.handle_max_update(object(), update, client=client_mock)
         self.assertEqual(handler.await_args.args, ('clean', 7))
         self.assertEqual(handler.await_args.kwargs['username'], 'u')
         self.assertEqual(handler.await_args.kwargs['full_name'], 'u')
+        self.assertEqual(handler.await_args.kwargs['max_user_id'], '777')
         client_mock.answer_callback.assert_awaited_once_with('cb-cl', 'Убрал')
 
     async def test_webhook_retries_after_partial_success_dedup(self):
@@ -739,13 +745,15 @@ class PollAndDiscoveryTests(MirrorBase):
 
     async def test_bot_added_wakes_find_max_channel_under_poll(self):
         waiter_task = None
-        with patch.object(mirror, '_poll_running', True):
+        with patch.object(mirror, '_poll_running', True), \
+                patch.object(mirror.config, 'ADMINS', {4242}):
             waiter_task = asyncio.create_task(mirror.find_max_channel(timeout=2))
             await asyncio.sleep(0.02)
             self.assertEqual(len(mirror._channel_waiters), 1)
             db.set_app_setting('mirror_enabled', '0')
             await mirror.handle_max_update(object(), {
                 'update_type': 'bot_added', 'chat_id': -321, 'is_channel': True, 'title': 'Эфирный',
+                'user': {'user_id': 4242},
             })
             found = await asyncio.wait_for(waiter_task, timeout=1)
         self.assertEqual(found['chat_id'], -321)
@@ -765,11 +773,15 @@ class PollAndDiscoveryTests(MirrorBase):
             seen.append((marker, timeout, types))
             if len(seen) == 1:
                 return ([{'update_type': 'message_created'}], 500)
-            return ([{'update_type': 'bot_added', 'chat_id': -999, 'is_channel': True}], 501)
+            return ([{
+                'update_type': 'bot_added', 'chat_id': -999, 'is_channel': True,
+                'user': {'user_id': 4242},
+            }], 501)
 
         client_mock.updates = AsyncMock(side_effect=fake_updates)
         with patch.object(mirror.max_post, 'MaxClient', return_value=client_mock), \
-                patch.object(mirror, '_poll_running', False):
+                patch.object(mirror, '_poll_running', False), \
+                patch.object(mirror.config, 'ADMINS', {4242}):
             found = await mirror.find_max_channel(timeout=5)
         self.assertEqual(found['chat_id'], -999)
         self.assertEqual(len(seen), 2)

@@ -6,6 +6,7 @@
 """
 import json
 import logging
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS people (
     name     TEXT NOT NULL,
     username TEXT,                       -- без @
     tg_id    INTEGER UNIQUE,             -- заполняется когда человек напишет боту /start
+    max_user_id TEXT,                    -- подтверждённый аккаунт MAX (не ищется по имени/нику)
     active   INTEGER NOT NULL DEFAULT 1,
     keyboard_sent INTEGER NOT NULL DEFAULT 0,  -- показали ли кнопку «Не смогу»
     created_at TEXT
@@ -267,6 +269,8 @@ def init():
             )
         if "created_at" not in people_cols:
             c.execute("ALTER TABLE people ADD COLUMN created_at TEXT")
+        if "max_user_id" not in people_cols:
+            c.execute("ALTER TABLE people ADD COLUMN max_user_id TEXT")
         skill_cols = {r["name"] for r in c.execute("PRAGMA table_info(skills)")}
         if "mastery" not in skill_cols:
             c.execute(
@@ -337,6 +341,10 @@ def init():
     _migrate_group_publish_settings()
     with conn() as c:
         c.execute("CREATE INDEX IF NOT EXISTS idx_people_team ON people(team_id)")
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_people_max_user_id "
+            "ON people(max_user_id) WHERE max_user_id IS NOT NULL"
+        )
         c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_team_date ON schedules(team_id, date)")
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_assignments_pending_reminders "
@@ -403,6 +411,19 @@ def init():
                WHERE s.status = 'published' AND s.published_chat_id IS NOT NULL
                  AND s.published_message_id IS NOT NULL"""
         )
+    _ensure_db_permissions()
+
+
+def _ensure_db_permissions():
+    if os.name != "posix" or not DB_PATH or DB_PATH == ":memory:":
+        return
+    for path in (DB_PATH, f"{DB_PATH}-wal", f"{DB_PATH}-shm"):
+        if not os.path.exists(path):
+            continue
+        try:
+            os.chmod(path, 0o600)
+        except OSError as e:
+            log.warning("не удалось выставить права 0600 для %s: %s", path, e)
 
 
 def _recover_interrupted_rebuilds():
@@ -1694,7 +1715,9 @@ def upsert_passive_person(
             if row["team_id"] != team_id:
                 return None
             placeholder = row["name"].startswith("id ")
-            new_name = first_name if (first_name and (placeholder or not row["name"])) else row["name"]
+            new_name = (
+                first_name[:80] if (first_name and (placeholder or not row["name"])) else row["name"]
+            )
             new_username = username or row["username"]
             c.execute(
                 "UPDATE people SET name = ?, username = ? WHERE id = ?",
@@ -1717,7 +1740,7 @@ def upsert_passive_person(
             return c.execute("SELECT * FROM people WHERE id = ?", (by_nick["id"],)).fetchone()
         cur = c.execute(
             "INSERT INTO people (team_id, name, username, tg_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (team_id, first_name or f"id {tg_id}", username or None, tg_id,
+            (team_id, first_name[:80] if first_name else f"id {tg_id}", username or None, tg_id,
              local_now().isoformat(timespec="seconds")),
         )
         return c.execute("SELECT * FROM people WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -1741,6 +1764,60 @@ def get_person_by_tg_id(tg_id: int) -> Optional[sqlite3.Row]:
         return c.execute("SELECT * FROM people WHERE tg_id = ?", (tg_id,)).fetchone()
 
 
+def get_person_by_max_user_id(max_user_id: str) -> Optional[sqlite3.Row]:
+    max_user_id = (max_user_id or "").strip()
+    if not max_user_id:
+        return None
+    with conn() as c:
+        return c.execute(
+            "SELECT * FROM people WHERE max_user_id = ? LIMIT 1", (max_user_id,)
+        ).fetchone()
+
+
+def set_person_max_user_id(person_id: int, max_user_id: Optional[str]) -> bool:
+    value = (max_user_id or "").strip() or None
+    with conn() as c:
+        try:
+            cur = c.execute("UPDATE people SET max_user_id = ? WHERE id = ?", (value, person_id))
+        except sqlite3.IntegrityError:
+            return False
+        return cur.rowcount > 0
+
+
+def upsert_passive_max_person(
+    max_user_id: str, first_name: Optional[str] = None, team_id: Optional[int] = None
+) -> Optional[sqlite3.Row]:
+    """Пассивно завести/обновить человека MAX строго по max_user_id (можно позиционно с team_id=).
+
+    Никогда не ищет по имени или нику и не трогает tg_id. Новая запись требует team_id;
+    при смене команды у уже известного max_user_id возвращает None.
+    """
+    max_user_id = (max_user_id or "").strip()
+    if not max_user_id:
+        return None
+    with conn() as c:
+        row = c.execute(
+            "SELECT * FROM people WHERE max_user_id = ? LIMIT 1", (max_user_id,)
+        ).fetchone()
+        if row:
+            if team_id is not None and row["team_id"] != team_id:
+                return None
+            placeholder = not row["name"] or row["name"].startswith(("id ", "max "))
+            new_name = (first_name or row["name"] or "")[:80] if placeholder else row["name"]
+            c.execute("UPDATE people SET name = ? WHERE id = ?", (new_name, row["id"]))
+            return c.execute("SELECT * FROM people WHERE id = ?", (row["id"],)).fetchone()
+        if team_id is None:
+            return None
+        clean_name = first_name.strip() if first_name and first_name.strip() else ""
+        name = (clean_name or f"max {max_user_id}")[:80]
+        cur = c.execute(
+            "INSERT INTO people (team_id, name, username, tg_id, max_user_id, active, created_at) "
+            "VALUES (?, ?, NULL, NULL, ?, 1, ?)",
+            (team_id, name, max_user_id, local_now().isoformat(timespec="seconds")),
+        )
+        return c.execute("SELECT * FROM people WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
 def update_identity(person_id: int, name: Optional[str], username: Optional[str]):
     """Обновить имя/ник, не затирая уже заданное вручную пустыми значениями."""
     with conn() as c:
@@ -1753,7 +1830,7 @@ def _update_identity_in(c, person_id: int, name: Optional[str], username: Option
         return
     # имя-заглушку («id 12345») всегда заменяем на настоящее
     placeholder = row["name"].startswith("id ")
-    new_name = name if (name and (placeholder or not row["name"])) else row["name"]
+    new_name = name[:80] if (name and (placeholder or not row["name"])) else row["name"]
     new_username = (username or "").lstrip("@") or row["username"]
     if username and new_username != row["username"]:
         clash = c.execute(
@@ -2027,7 +2104,11 @@ def bind_tg_id(username: str, tg_id: int) -> Optional[sqlite3.Row]:
 
 def _merge_people_in(c, src_id: int, dst_id: int):
     """Перенести связи строки src в dst внутри текущей транзакции и удалить пустой src."""
-    src_team = c.execute("SELECT team_id FROM people WHERE id = ?", (src_id,)).fetchone()["team_id"]
+    src = c.execute("SELECT team_id FROM people WHERE id = ?", (src_id,)).fetchone()
+    dst = c.execute("SELECT team_id FROM people WHERE id = ?", (dst_id,)).fetchone()
+    if src is None or dst is None or dst["team_id"] != src["team_id"]:
+        raise ValueError("нельзя объединять людей из разных команд")
+    src_team = src["team_id"]
     dst_skills = {r["role"]: r["mastery"] for r in c.execute(
         "SELECT role, mastery FROM skills WHERE person_id = ?", (dst_id,)
     )}
@@ -2069,11 +2150,17 @@ def _merge_people_in(c, src_id: int, dst_id: int):
     c.execute("DELETE FROM people WHERE id = ? AND team_id = ?", (src_id, src_team))
 
 
-def link_person(tg_id: int, username: Optional[str], first_name: Optional[str]):
+def link_person(
+    tg_id: int,
+    username: Optional[str],
+    first_name: Optional[str],
+    team_id: Optional[int] = None,
+) -> Optional[sqlite3.Row]:
     """Привязать telegram id к записи человека без потери назначений и чужих tg_id.
 
     Приоритет всегда у записи, где уже стоит этот tg_id; двойник с тем же ником
-    внутри той же команды аккуратно сливается в неё в одной транзакции.
+    внутри той же команды аккуратно сливается в неё в одной транзакции. Без team_id
+    ник не привязывается автоматически, если свободные карточки найдены в разных командах.
     """
     username = (username or "").lstrip("@")
     with conn() as c:
@@ -2094,11 +2181,18 @@ def link_person(tg_id: int, username: Optional[str], first_name: Optional[str]):
 
         by_nick = None
         if username:
-            by_nick = c.execute(
-                "SELECT * FROM people WHERE lower(username) = lower(?) AND tg_id IS NULL "
-                "ORDER BY (SELECT COUNT(*) FROM skills s WHERE s.person_id = people.id) DESC, id LIMIT 1",
-                (username,),
-            ).fetchone()
+            sql = "SELECT * FROM people WHERE lower(username) = lower(?) AND tg_id IS NULL"
+            params: list = [username]
+            if team_id is not None:
+                sql += " AND team_id = ?"
+                params.append(team_id)
+            sql += (
+                " ORDER BY (SELECT COUNT(*) FROM skills s WHERE s.person_id = people.id) DESC, id"
+            )
+            candidates = c.execute(sql, tuple(params)).fetchall()
+            if team_id is None and len({r["team_id"] for r in candidates}) > 1:
+                return None
+            by_nick = candidates[0] if candidates else None
         if not by_nick:
             return None
         _update_identity_in(c, by_nick["id"], first_name, username)

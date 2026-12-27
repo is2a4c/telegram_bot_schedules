@@ -8,22 +8,24 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=mediabot
+Group=mediabot
 WorkingDirectory=/opt/media_bot
 Environment=TZ=Europe/Moscow
-Environment=HEARTBEAT_FILE=/opt/media_bot/heartbeat
+Environment=HEARTBEAT_FILE=/opt/media_bot/data/heartbeat
 EnvironmentFile=/opt/media_bot/.env
 ExecStart=/opt/media_bot/.venv/bin/python bot.py
 Restart=always
 RestartSec=5
 TimeoutStopSec=25
+UMask=0077
 
-# БД и heartbeat остаются в /opt/media_bot, чтобы обновление не переносило
-# существующую продовую базу; запись в каталог нужна самому боту.
+# Код, .venv и deploy/ принадлежат root и доступны боту только на чтение;
+# писать можно только в каталог данных с БД и heartbeat.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/media_bot
+ReadWritePaths=/opt/media_bot/data
 
 [Install]
 WantedBy=multi-user.target

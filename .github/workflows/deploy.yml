@@ -22,8 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
           cache: pip
@@ -42,7 +44,10 @@ jobs:
     timeout-minutes: 15
     environment: production
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+          fetch-depth: 0
       - name: Обновить бота на сервере
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -50,23 +55,29 @@ jobs:
           USER: ${{ secrets.DEPLOY_USER }}
           PORT: ${{ secrets.DEPLOY_PORT }}
           KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS || secrets.DEPLOY_KNOWN_HOSTS }}
-          REF: ${{ github.event.inputs.ref || 'main' }}
+          REF: ${{ github.event.inputs.ref || github.sha }}
         run: |
           set -euo pipefail
           if [ "$REF" != "main" ] && ! [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "деплой разрешён только для main или полного 40-символьного SHA коммита: $REF"
             exit 1
           fi
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          if [ -n "$KNOWN_HOSTS" ]; then
-            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            echo "::warning::DEPLOY_KNOWN_HOSTS не задан: ключ сервера получается через ssh-keyscan (риск MITM)"
-            ssh-keyscan -p "${PORT:-22}" -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          git fetch --no-tags origin main
+          DEPLOY_SHA=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$DEPLOY_SHA" origin/main; then
+            echo "::error::Коммит $DEPLOY_SHA ($REF) не входит в историю origin/main — деплой запрещён"
+            exit 1
           fi
+          if [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::DEPLOY_KNOWN_HOSTS не задан. Задайте variable или secret DEPLOY_KNOWN_HOSTS (отпечаток сервера, проверенный по доверенному каналу) — деплой отменён."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key)
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
           ssh -i ~/.ssh/deploy_key -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o StrictHostKeyChecking=yes \
             -p "${PORT:-22}" "$USER@$HOST" \
-            "DEPLOY_REF=$REF bash -s" < deploy/update.sh
+            "DEPLOY_REF=$DEPLOY_SHA bash -s" < deploy/update.sh

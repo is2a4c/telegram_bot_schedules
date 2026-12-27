@@ -76,7 +76,9 @@ def label(row) -> str:
     return f"{row['name']}{nick}"
 
 
-def roster(team_id: int, full: bool = True, is_superadmin: bool = False) -> InlineKeyboardMarkup:
+def roster(
+    team_id: int, full: bool = True, is_superadmin: bool = False, can_add: bool = True
+) -> InlineKeyboardMarkup:
     rows = []
     roles = db.roles_for_team(team_id)
     skills = db.skills_by_person(team_id)
@@ -88,7 +90,8 @@ def roster(team_id: int, full: bool = True, is_superadmin: bool = False) -> Inli
         gap = gaps.get(p["id"], 0)
         rest = f" · ⏳ {gap}" if gap else ""
         rows.append([btn(f"{mark}{label(p)} · {short}{rest}", f"pp:{p['id']}")])
-    rows.append([btn("➕ Добавить человека", "add")])
+    if can_add:
+        rows.append([btn("➕ Добавить человека", "add")])
     if full:
         manage_row = [btn("🎯 Кураторы ролей", f"tm:{team_id}:rcur")]
         if is_superadmin:

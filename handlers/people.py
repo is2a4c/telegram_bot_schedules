@@ -1,5 +1,6 @@
 """Ростер команды, навыки, добавление, переименование и удаление людей."""
 import logging
+import re
 from typing import Optional
 
 from aiogram import F, Router
@@ -51,13 +52,15 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
     if team_id is None:
         return
     if not db.all_people(team_id):
+        rows = []
+        if can_manage(team_id, cb.from_user.id):
+            rows.append([kb.btn("➕ Добавить человека", "add")])
+        rows.append([kb.back(f"tm:{team_id}")])
+        hint = "добавляются кнопкой ниже." if can_manage(team_id, cb.from_user.id) else "добавляются куратором команды."
         await safe_edit(
             cb,
-            "Список пуст. Люди подтягиваются из привязанной группы команды или добавляются кнопкой ниже.",
-            InlineKeyboardMarkup(inline_keyboard=[
-                [kb.btn("➕ Добавить человека", "add")],
-                [kb.back(f"tm:{team_id}")],
-            ]),
+            f"Список пуст. Люди подтягиваются из привязанной группы команды или {hint}",
+            InlineKeyboardMarkup(inline_keyboard=rows),
         )
         await cb.answer()
         return
@@ -66,8 +69,9 @@ async def cb_list(cb: CallbackQuery, state: FSMContext):
 
 
 def roster_kb(team_id: int, user_id: int) -> InlineKeyboardMarkup:
+    manage = can_manage(team_id, user_id)
     return kb.roster(
-        team_id, full=can_manage(team_id, user_id), is_superadmin=is_superadmin(user_id)
+        team_id, full=manage, is_superadmin=is_superadmin(user_id), can_add=manage
     )
 
 
@@ -108,11 +112,19 @@ async def cb_person(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("sk:"))
 async def cb_skill(cb: CallbackQuery):
-    _, pid, role_key = cb.data.split(":")
-    pid = int(pid)
+    try:
+        _, pid_raw, role_key = cb.data.split(":")
+        pid = int(pid_raw)
+    except (ValueError, IndexError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     p = db.get_person(pid)
     if not p or not can_manage_role(p["team_id"], role_key, cb.from_user.id):
         await cb.answer("Это не твоя роль", show_alert=True)
+        return
+    role = db.role_by_key(p["team_id"], role_key)
+    if not role:
+        await cb.answer("Этой роли больше нет", show_alert=True)
         return
     st = kb.skill_state(pid, role_key)
     try:
@@ -128,8 +140,7 @@ async def cb_skill(cb: CallbackQuery):
     except ValueError as e:
         await cb.answer(str(e), show_alert=True)
         return
-    role = db.role_by_key(p["team_id"], role_key)
-    await cb.answer(f"{role.title if role else role_key}: {note}")
+    await cb.answer(f"{role.title}: {note}")
     try:
         await cb.message.edit_reply_markup(reply_markup=person_kb(pid, p["team_id"], cb.from_user.id))
     except Exception as e:
@@ -138,7 +149,11 @@ async def cb_skill(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("tg:"))
 async def cb_toggle_active(cb: CallbackQuery):
-    pid = int(cb.data.split(":")[1])
+    try:
+        pid = int(cb.data.split(":")[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     person = db.get_person(pid)
     if not person or not can_manage(person["team_id"], cb.from_user.id):
         await cb.answer("Нет доступа", show_alert=True)
@@ -236,7 +251,7 @@ class AddPerson(StatesGroup):
 
 @router.callback_query(F.data == "add")
 async def cb_add(cb: CallbackQuery, state: FSMContext):
-    team_id = await require_team(cb, state, role_curator_ok=True)
+    team_id = await require_team(cb, state, role_curator_ok=False)
     if team_id is None:
         return
     await state.set_state(AddPerson.waiting)
@@ -278,8 +293,9 @@ def from_forward(message: Message):
 async def on_add_input(message: Message, state: FSMContext):
     data = await state.get_data()
     team_id = data.get("team_id")
-    if team_id is None or not can_view(team_id, message.from_user.id):
+    if team_id is None or not can_manage(team_id, message.from_user.id):
         await state.clear()
+        await message.answer("Добавлять людей может только куратор команды.")
         return
     tg_id, username, name = from_forward(message)
 
@@ -291,7 +307,12 @@ async def on_add_input(message: Message, state: FSMContext):
         if text.isdigit():
             tg_id = int(text)
         elif text.startswith("@"):
-            username = text[1:]
+            username = text[1:].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", username):
+                await message.answer(
+                    "Ник должен содержать только латинские буквы, цифры и _ (например @username)."
+                )
+                return
         else:
             name = text
 
@@ -357,7 +378,11 @@ async def on_add_input(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("del:"))
 async def cb_delete_person(cb: CallbackQuery):
     parts = cb.data.split(":")
-    pid = int(parts[1])
+    try:
+        pid = int(parts[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     p = db.get_person(pid)
     if not p or not can_manage(p["team_id"], cb.from_user.id):
         await cb.answer("Нет доступа", show_alert=True)
@@ -388,7 +413,11 @@ class RenamePerson(StatesGroup):
 
 @router.callback_query(F.data.startswith("rn:"))
 async def cb_rename_start(cb: CallbackQuery, state: FSMContext):
-    pid = int(cb.data.split(":")[1])
+    try:
+        pid = int(cb.data.split(":")[1])
+    except (IndexError, ValueError):
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     p = db.get_person(pid)
     if not p or not can_manage(p["team_id"], cb.from_user.id):
         await cb.answer("Нет доступа", show_alert=True)
@@ -444,7 +473,7 @@ async def resolve_tg_id(message: Message, team_id: int) -> Optional[int]:
         tg_id = person["tg_id"] if person else None
         if tg_id is None:
             await message.answer(
-                f"Пока не знаю id @{username} — он должен хотя бы раз нажать «Старт» у "
+                f"Пока не знаю id @{esc(username)} — он должен хотя бы раз нажать «Старт» у "
                 "бота. Попроси его сделать это и пришли ник ещё раз."
             )
     return tg_id

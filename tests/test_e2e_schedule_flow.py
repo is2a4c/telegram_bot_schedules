@@ -74,7 +74,7 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         self.path_patch.stop()
         self.tmp.cleanup()
 
-    async def feed_callback(self, user_id, data, chat_id=None):
+    async def feed_callback(self, user_id, data, chat_id=None, message_id=100):
         self.update_id += 1
         chat_id = chat_id if chat_id is not None else user_id
         update = Update(
@@ -85,7 +85,7 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
                 'chat_instance': 'ci',
                 'data': data,
                 'message': {
-                    'message_id': 100,
+                    'message_id': message_id,
                     'date': int(datetime.now().timestamp()),
                     'chat': {'id': chat_id, 'type': 'private' if chat_id > 0 else 'supergroup'},
                     'text': 'экран',
@@ -219,7 +219,7 @@ class EndToEndScheduleFlowTests(unittest.IsolatedAsyncioTestCase):
         db.add_published_post(sid, 'tg', '-100666', '654')
 
         self.session.calls.clear()
-        await self.feed_callback(909, f'pub:join:{sid}', chat_id=-100555)
+        await self.feed_callback(909, f'pub:join:{sid}', chat_id=-100555, message_id=321)
 
         newcomer = db.get_person_by_tg_id(909)
         self.assertIsNotNone(newcomer)

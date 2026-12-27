@@ -26,6 +26,8 @@ _TRAILING = ").,;:!?»…"
 
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
 RATE_LIMIT_INTERVAL = 0.55
+UPLOAD_ALLOWED_DOMAINS = ("max.ru", "okcdn.ru", "mycdn.me")
+UPLOAD_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 ATTACHMENT_NOT_READY_DELAYS = (5, 10, 15, 20, 25, 30, 30)
 
 # MAX отдаёт обновления по одному потоку: long polling канала и поиск chat_id
@@ -231,6 +233,26 @@ class MaxClient:
     def _headers(self) -> dict:
         return {"Authorization": self.token}
 
+    def _check_upload_url(self, url: str) -> None:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        base_host = (urlparse(self.api_url).hostname or "").lower().rstrip(".")
+        if not host:
+            raise ValueError("MAX upload URL без хоста")
+        allowed_host = (
+            host == base_host
+            or host in UPLOAD_LOOPBACK_HOSTS
+            or any(
+                host == domain or host.endswith(f".{domain}")
+                for domain in UPLOAD_ALLOWED_DOMAINS
+            )
+        )
+        if not allowed_host:
+            raise ValueError(f"MAX upload URL с недопустимым хостом: {host}")
+        is_loopback_http = parsed.scheme == "http" and host in UPLOAD_LOOPBACK_HOSTS
+        if parsed.scheme != "https" and not is_loopback_http:
+            raise ValueError(f"MAX upload URL требует https: {host}")
+
     async def upload_media(self, data: bytes, upload_type: str = "image",
                            filename: str = "image.jpg",
                            content_type: str = "image/jpeg") -> str:
@@ -247,9 +269,12 @@ class MaxClient:
                     url = payload.get("url") if isinstance(payload, dict) else None
                     if response.status != 200 or not url:
                         raise MaxError(_error(payload, response.status), status=response.status)
+                self._check_upload_url(str(url))
                 form = aiohttp.FormData()
                 form.add_field("data", data, filename=filename, content_type=content_type)
-                async with session.post(url, data=form, headers=self._headers()) as response:
+                async with session.post(
+                    str(url), data=form, headers=self._headers(), ssl=self._ssl(),
+                ) as response:
                     payload = await self._json(response)
                     token = _upload_token(payload)
                     if response.status != 200 or not token:
@@ -257,6 +282,22 @@ class MaxClient:
                     return token
         except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise _network_error(error, "uploads") from error
+
+    async def get_me(self) -> dict:
+        """Информация о боте: GET /me (user_id бота для отсечения своих сообщений)."""
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    f"{self.api_url}/me", headers=self._headers(), ssl=self._ssl(),
+                ) as response:
+                    payload = await self._json(response)
+                    status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise _network_error(error, "GET /me") from error
+        if status != 200 or not isinstance(payload, dict):
+            raise MaxError(_error(payload, status), status=status)
+        return payload
 
     async def upload_image(self, data: bytes, filename: str = "image.jpg",
                            content_type: str = "image/jpeg") -> str:

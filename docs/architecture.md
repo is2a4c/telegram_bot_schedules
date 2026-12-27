@@ -58,11 +58,11 @@ handlers/* или assignments.py: aiogram-роутер
 через `role_id` или `schedule_id`, поэтому наличие `team_id` в
 конкретной таблице не является обязательным.
 
-Права проверяются в `bot.py`:
+Права проверяются в `access.py` и `handlers/*`:
 
 - суперадмин из `ADMINS` управляет всеми командами;
-- куратор команды управляет своей командой;
-- куратор роли управляет только своими ролями;
+- куратор команды управляет своей командой (включая добавление людей в ростер);
+- куратор роли управляет только своими ролями (просмотр ростера и слотов, навыки своих ролей, но не добавление людей в команду);
 - редактор глобально управляет постами в каналы и не получает доступ к командам.
 
 Для callback с датой `require_schedule_team()` берёт `team_id` из кнопки и
@@ -129,9 +129,15 @@ handlers/* или assignments.py: aiogram-роутер
 `_volunteer_db()` пишет запись синхронно под локом, `answerCallbackQuery` отправляется первым сетевым вызовом, затем
 `_run_volunteer_plan()` обновляет посты, лист и уведомляет людей. Для TG неизвестный `tg_id` создаёт строку `people` в команде
 или привязывает `tg_id` к строке с тем же свободным `username` (`upsert_passive_person`); при закрытом ЛС запись в слот сохраняется.
-В MAX (`handle_schedule_callback(platform="max")`) человек сопоставляется по `@username` или единственному точному имени в команде;
-MAX `user_id` не записывается в `people.tg_id`. `mirror.py` обрабатывает `message_callback` с дедупом по `callback_id` и вызывает
-`handle_schedule_callback` и `MaxClient.answer_callback`.
+В MAX (`platform="max"`) человек сопоставляется строго по серверному `max_user_id` (`people.max_user_id`, частичный UNIQUE-индекс);
+по `@username` или имени в MAX никто не сопоставляется, `max_user_id` не пишется в `people.tg_id` и `people.username`.
+Неизвестный `max_user_id` заводит отдельную строку через `upsert_passive_max_person` в `team_id` расписания; явная привязка к существующей
+карточке — через `db.set_person_max_user_id(person_id, max_user_id)`. Отклик по `pub:` принимается только для `status = 'published'`
+и не начавшегося расписания; если кнопка передала `chat_id`/`message_id`, они сверяются с `published_posts`.
+В `mirror.py` `message_callback` обрабатывается через `prepare_schedule_callback()` (только SQLite под `answer_lock`), затем сразу
+`mirror_add('max_cb', ...)` и `MaxClient.answer_callback`, и только после этого сетевой `run_volunteer_plan()`.
+`link_person` при глобальном `/start` не привязывает по @нику, если свободные карточки с этим ником есть в разных командах;
+`_merge_people_in` запрещает слияние карточек разных команд.
 
 **Публикация и синхронизация во всех источниках.** `publish_schedule()` под `_publish_lock` при необходимости
 вызывает `build_draft()` только для совсем несобранного расписания, спрашивает всех `pending` через

@@ -5,11 +5,13 @@ Description=Резервная копия базы медиа-бота
 Type=oneshot
 User=mediabot
 Group=mediabot
-Environment=DB_PATH=/opt/media_bot/media_bot.db
+Environment=DB_PATH=/opt/media_bot/data/media_bot.db
 Environment=BACKUP_DIR=/var/backups/media_bot
+EnvironmentFile=-/opt/media_bot/.env
 ExecStart=/usr/bin/python3 /opt/media_bot/deploy/backup.py
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/backups/media_bot
+ReadWritePaths=/var/backups/media_bot /opt/media_bot/data

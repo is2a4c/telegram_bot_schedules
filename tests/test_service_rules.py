@@ -306,26 +306,40 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(cid == '-1001' and mid == 777 for cid, mid, _, _ in self.edits), 'пост обновлён правкой существующего сообщения 777')
         self.assertFalse(any(c == '-1001' for c, _, _ in self.sent), 'новый пост вместо старого не создан')
 
-    async def test_post_button_adopts_nick_row_without_tg_and_max_user_by_username(self):
+    async def test_post_button_adopts_nick_row_and_matches_max_only_by_max_user_id(self):
             clean_key = db.add_role(self.team, '🧺', 'Поддержка', 1, key='support')
             db.toggle_role_combine(self.team, clean_key)
             nick_pid = db.add_person(self.team, 'Коля Ник', 'kolyanick', [(self.camera, 'responsible')])
             self.assertIsNone(db.get_person(nick_pid)['tg_id'])
             sid = scheduler.build_draft(self.team, self.iso)
+            db.set_schedule_status(sid, 'published')
             reply = await handle_schedule_callback('join', sid, platform='tg', tg_id=777777, username='kolyanick', full_name='Коля')
             p_after = db.get_person(nick_pid)
             self.assertEqual(p_after['tg_id'], 777777)
             self.assertIn('Записал', reply)
 
-            # Старая кнопка pub:clean: в ранее вышедшем посте ведёт на свободную combine-роль
             for row in db.assignments_of(sid):
                 if row['role'] == clean_key:
                     db.vacate_assignment(row['id'])
-            cleaning_sid = sid
-            clean_reply = await handle_schedule_callback('clean', cleaning_sid, platform='max', username='kolyanick', full_name='Коля')
+            spoof_reply = await handle_schedule_callback(
+                'clean', sid, platform='max', username='kolyanick', full_name='Коля Ник', max_user_id='max-stranger'
+            )
+            self.assertIn('✅', spoof_reply)
+            spoof_person = db.get_person_by_max_user_id('max-stranger')
+            self.assertIsNotNone(spoof_person)
+            self.assertNotEqual(spoof_person['id'], nick_pid)
+            self.assertFalse([r for r in db.assignments_of(sid) if r['role'] == clean_key and r['person_id'] == nick_pid])
+
+            for row in db.assignments_of(sid):
+                if row['role'] == clean_key:
+                    db.vacate_assignment(row['id'])
+            self.assertTrue(db.set_person_max_user_id(nick_pid, 'max-kolya'))
+            clean_reply = await handle_schedule_callback(
+                'clean', sid, platform='max', username='other', full_name='Чужое Имя', max_user_id='max-kolya'
+            )
             self.assertIn('✅', clean_reply)
             self.assertEqual(db.get_person(nick_pid)['tg_id'], 777777)
-            combine_rows = [r for r in db.assignments_of(cleaning_sid) if r['role'] == clean_key and r['person_id'] == nick_pid]
+            combine_rows = [r for r in db.assignments_of(sid) if r['role'] == clean_key and r['person_id'] == nick_pid]
             self.assertTrue(combine_rows and combine_rows[0]['status'] == 'confirmed' and combine_rows[0]['kind'] == 'responsible')
 
 

@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 import auto
 import db
 import keyboards as kb
-from access import can_manage, is_superadmin, require_team, safe_edit
+from access import can_manage, esc, is_superadmin, require_team, safe_edit
 from handlers.common import (
     PENDING_GROUP_LINK, clear_pending_for_user, ensure_bot_username, group_link_url, note_pending,
 )
@@ -24,9 +24,10 @@ def auto_text(team_id: int) -> str:
     chat = db.get_setting(team_id, "publish_chat_title") or db.get_setting(team_id, "publish_chat") or "не задан"
     return (
         "<b>⚙️ Настройки расписания</b>\n"
-        f"Автопилот и публикация всегда включены: веду ближайшее событие ({kb.WEEKDAYS_FULL[day]}, начало {start}).\n"
+        f"Автопилот и публикация всегда включены: веду ближайшее событие "
+        f"({kb.WEEKDAYS_FULL[day]}, начало {esc(start)}).\n"
         f"За {lead} дн. соберу, спрошу и опубликую расписание.\n"
-        f"Чат: {chat}."
+        f"Чат: {esc(chat)}."
     )
 
 
@@ -56,7 +57,7 @@ async def open_chat_picker(cb: CallbackQuery, team_id: int):
     rows.append([kb.back(f"tm:{team_id}:cat:settings")])
     await safe_edit(
         cb,
-        f"<b>Чат команды</b>\nСейчас: {db.get_setting(team_id, 'publish_chat_title') or 'не выбран'}.\n\n"
+        f"<b>Чат команды</b>\nСейчас: {esc(db.get_setting(team_id, 'publish_chat_title') or 'не выбран')}.\n\n"
         "Выбери или создай группу — бот привяжет её как чат команды и публикации. "
         "Для форума с темами напиши любое сообщение в нужной теме, чтобы выбрать тему.",
         InlineKeyboardMarkup(inline_keyboard=rows),

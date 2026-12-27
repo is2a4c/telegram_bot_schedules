@@ -2,15 +2,17 @@
 # Обновление бота на сервере. Сначала сеть (git fetch), только потом остановка
 # сервиса, консистентный бэкап и смена кода. При сбое после остановки — откат
 # кода и базы на бэкап, снятый при уже остановленном боте.
-set -euo pipefail
+set -Eeuo pipefail
 
 APP_DIR=${APP_DIR:-/opt/media_bot}
 DEPLOY_REF=${DEPLOY_REF:-main}
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/media_bot}
 BACKUP="$BACKUP_DIR/deploy-backup.db"
-DB_FILE=${DB_FILE:-${DB_PATH:-$APP_DIR/media_bot.db}}
+DATA_DIR="$APP_DIR/data"
+UNIT_DIR=${UNIT_DIR:-/etc/systemd/system}
+DB_FILE=${DB_FILE:-${DB_PATH:-$DATA_DIR/media_bot.db}}
 case "$DB_FILE" in /*) ;; *) DB_FILE="$APP_DIR/$DB_FILE" ;; esac
-HEARTBEAT_FILE=${HEARTBEAT_FILE:-$APP_DIR/heartbeat}
+HEARTBEAT_FILE=${HEARTBEAT_FILE:-$DATA_DIR/heartbeat}
 
 if [[ ! "$DEPLOY_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$DEPLOY_REF" == -* ]] \
    || [[ "$DEPLOY_REF" == /* ]] || [[ "$DEPLOY_REF" == *..* ]]; then
@@ -18,10 +20,50 @@ if [[ ! "$DEPLOY_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$DEPLOY_REF" == -* ]] \
   exit 1
 fi
 
-# Деплой идёт от root, а рабочий каталог принадлежит mediabot: без
-# safe.directory git отказывается работать (dubious ownership).
 git_safe() {
   git -c safe.directory="$APP_DIR" "$@"
+}
+
+# Обновляет KEY=value в .env построчно, не исполняя файл как shell-скрипт.
+set_env_key() {
+  local file=$1 key=$2 value=$3 tmp
+  tmp=$(mktemp "${file}.XXXXXX")
+  if ! LC_ALL=C awk -v k="$key" -v v="$value" '
+    /^[[:space:]]*#/ { print; next }
+    index($0, "=") > 0 {
+      key = substr($0, 1, index($0, "=") - 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      if (key == k) { if (!done) print k "=" v; done = 1; next }
+    }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 640 "$tmp"
+  mv -f "$tmp" "$file"
+}
+
+# Код и .venv доступны боту только на чтение; запись — только в data/ и .env не пишется ботом.
+fix_ownership() {
+  chown -R root:root "$APP_DIR"
+  mkdir -p "$DATA_DIR"
+  chown -R mediabot:mediabot "$DATA_DIR"
+  chmod 700 "$DATA_DIR"
+  for f in "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm"; do
+    if [ -f "$f" ]; then
+      chown mediabot:mediabot "$f"
+      chmod 600 "$f"
+    fi
+  done
+  if [ -f "$APP_DIR/.env" ]; then
+    chown root:mediabot "$APP_DIR/.env"
+    chmod 640 "$APP_DIR/.env"
+  fi
+  if [ -d "$APP_DIR/deploy" ]; then
+    find "$APP_DIR/deploy" -maxdepth 2 -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 755 {} +
+  fi
 }
 
 db_ok() {
@@ -58,6 +100,9 @@ fi
 fresh_backup=0
 service_stopped=0
 code_touched=0
+legacy_db_moved=0
+env_snapshot=""
+env_existed=0
 
 backup_db() {
   [ -f "$DB_FILE" ] || return 0
@@ -90,13 +135,42 @@ raise SystemExit(0 if os.path.getmtime(sys.argv[1]) > float(sys.argv[2]) else 1)
 PY
 }
 
+pip_install() {
+  local req="$APP_DIR/requirements.txt"
+  if [ -f "$APP_DIR/requirements-lock.txt" ]; then
+    req="$APP_DIR/requirements-lock.txt"
+  fi
+  "$APP_DIR/.venv/bin/pip" install -q -r "$req"
+}
+
+sync_units() {
+  mkdir -p "$UNIT_DIR"
+  local unit
+  for unit in "$APP_DIR/deploy"/*.service "$APP_DIR/deploy"/*.timer; do
+    [ -e "$unit" ] || continue
+    cp "$unit" "$UNIT_DIR/$(basename "$unit")"
+    chmod 644 "$UNIT_DIR/$(basename "$unit")"
+  done
+  systemctl daemon-reload
+}
+
 rollback() {
   trap - ERR
   set +e
   echo "деплой не удался, откат на $prev" >&2
   systemctl stop media-bot || true
+  # .env не отслеживается git: восстанавливаем до перезапуска и путь БД, а не только код.
+  if [ "$env_existed" = 1 ] && [ -n "$env_snapshot" ] && [ -f "$env_snapshot" ]; then
+    cp -p "$env_snapshot" "$APP_DIR/.env"
+  elif [ "$env_existed" = 0 ]; then
+    rm -f "$APP_DIR/.env"
+  fi
+  if [ "$legacy_db_moved" = 1 ]; then
+    DB_FILE="$APP_DIR/media_bot.db"
+    rm -f "$DATA_DIR/media_bot.db" "$DATA_DIR/media_bot.db-wal" "$DATA_DIR/media_bot.db-shm"
+  fi
   if [ "$service_stopped" = 1 ] && [ "$fresh_backup" = 1 ] && [ -f "$BACKUP" ] && db_ok "$BACKUP"; then
-    restore_tmp=$(mktemp "$APP_DIR/.db-restore.XXXXXX")
+    restore_tmp=$(mktemp "$(dirname "$DB_FILE")/.db-restore.XXXXXX")
     if cp "$BACKUP" "$restore_tmp"; then
       # -wal/-shm удаляем только пока сервис остановлен, замена основного файла атомарна
       rm -f "$DB_FILE-wal" "$DB_FILE-shm"
@@ -108,11 +182,11 @@ rollback() {
   fi
   if [ "$code_touched" = 1 ] || [ "$fresh_backup" = 1 ]; then
     git_safe reset --hard "$prev" || true
-    if [ -x "$APP_DIR/.venv/bin/pip" ]; then
-      "$APP_DIR/.venv/bin/pip" install -q -r "$APP_DIR/requirements.txt" || true
-    fi
-    chown -R mediabot:mediabot "$APP_DIR" || true
+    pip_install || true
   fi
+  fix_ownership || true
+  sync_units || true
+  [ -z "$env_snapshot" ] || rm -f "$env_snapshot"
   systemctl start media-bot || true
   if ! systemctl is-active --quiet media-bot; then
     journalctl -u media-bot -n 30 --no-pager || true
@@ -129,11 +203,40 @@ if systemctl is-active --quiet media-bot; then
   false
 fi
 
+# На остановленном боте переносим legacy-БД в data/ и обновляем пути в .env.
+if [ -f "$APP_DIR/.env" ]; then
+  env_snapshot=$(mktemp)
+  cp -p "$APP_DIR/.env" "$env_snapshot"
+  env_existed=1
+fi
+mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
+chown mediabot:mediabot "$DATA_DIR"
+if [ -f "$APP_DIR/media_bot.db" ] && [ ! -e "$DATA_DIR/media_bot.db" ] \
+   && { [ "$DB_FILE" = "$DATA_DIR/media_bot.db" ] || [ "$DB_FILE" = "$APP_DIR/media_bot.db" ]; }; then
+  mv "$APP_DIR/media_bot.db" "$DATA_DIR/media_bot.db"
+  legacy_db_moved=1
+  for suffix in -wal -shm; do
+    if [ -f "$APP_DIR/media_bot.db$suffix" ] && [ ! -e "$DATA_DIR/media_bot.db$suffix" ]; then
+      mv "$APP_DIR/media_bot.db$suffix" "$DATA_DIR/media_bot.db$suffix"
+    fi
+  done
+  if [ "$DB_FILE" = "$APP_DIR/media_bot.db" ]; then
+    DB_FILE="$DATA_DIR/media_bot.db"
+  fi
+fi
+
 backup_db
 git_safe reset --hard "$target"
 code_touched=1
-"$APP_DIR/.venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
-chown -R mediabot:mediabot "$APP_DIR"
+pip_install
+if [ ! -f "$APP_DIR/.env" ]; then
+  touch "$APP_DIR/.env"
+fi
+set_env_key "$APP_DIR/.env" DB_PATH "$DATA_DIR/media_bot.db"
+set_env_key "$APP_DIR/.env" HEARTBEAT_FILE "$DATA_DIR/heartbeat"
+fix_ownership
+sync_units
 
 start_epoch=$(python3 -c 'import time; print(time.time())')
 start_since=$(date '+%Y-%m-%d %H:%M:%S')
@@ -174,5 +277,6 @@ if [ "$healthy" != 1 ]; then
 fi
 
 trap - ERR
+[ -z "$env_snapshot" ] || rm -f "$env_snapshot"
 echo "задеплоен $(git_safe rev-parse --short HEAD)"
 exit 0
