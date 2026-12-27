@@ -541,15 +541,20 @@ def build_draft(team_id: int, iso_date: str, keep_confirmed: bool = False) -> in
         if not role.combine:
             continue
         used = {pid for (rk, _s), pid in slot_owner.items() if rk == role.key}
+        reserved_slots = sum(1 for (rk, _s) in blocked_empty if rk == role.key)
+        remaining = max(0, role.slots - len(used) - reserved_slots)
         for slot in range(role.slots):
             if (role.key, slot) in slot_owner or (role.key, slot) in blocked_empty:
                 continue
-            candidates = _ranked_candidates(
-                team_id, role.key, iso_date, used, declined_all, "responsible", ctx=ctx
-            )
-            pid = candidates[0][0]["id"] if candidates else None
+            pid = None
+            if remaining > 0:
+                candidates = _ranked_candidates(
+                    team_id, role.key, iso_date, used, declined_all, "responsible", ctx=ctx
+                )
+                pid = candidates[0][0]["id"] if candidates else None
             if pid:
                 used.add(pid)
+                remaining -= 1
             put(role.key, "responsible", slot, pid, "pending" if pid else "vacant", False, "auto")
 
     leads_by_role: dict[str, int] = {r.key: 0 for r in roles if not r.combine}
@@ -689,16 +694,22 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
         used_here = {
             d["person_id"] for d in desired_by_key.values() if d["role"] == role.key and d["person_id"]
         }
+        reserved_here = sum(
+            1 for d in desired_by_key.values() if d["role"] == role.key and d["reserved"] and not d["person_id"]
+        )
+        remaining = max(0, role.slots - len(used_here) - reserved_here)
         for slot in range(role.slots):
             entry = desired_by_key.get((role.key, "responsible", slot))
             if entry and (entry["person_id"] or entry["reserved"]):
                 continue
-            cache_learned = learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date))
-            cands = _ranked_candidates(
-                team_id, role.key, iso_date, used_here, declined_all, "responsible",
-                ctx=ctx, learned=cache_learned,
-            )
-            pid = cands[0][0]["id"] if cands else None
+            pid = None
+            if remaining > 0:
+                cache_learned = learned_cache.setdefault(role.key, learned_scores(team_id, role.key, iso_date))
+                cands = _ranked_candidates(
+                    team_id, role.key, iso_date, used_here, declined_all, "responsible",
+                    ctx=ctx, learned=cache_learned,
+                )
+                pid = cands[0][0]["id"] if cands else None
             desired_by_key[(role.key, "responsible", slot)] = {
                 "role": role.key, "kind": "responsible", "slot": slot,
                 "person_id": pid, "status": "pending" if pid else "vacant",
@@ -706,6 +717,7 @@ def auto_assign_responsible(schedule_id: int) -> list[str]:
             }
             if pid:
                 used_here.add(pid)
+                remaining -= 1
 
     for role in roles:
         if role.combine:

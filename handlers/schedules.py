@@ -432,6 +432,9 @@ async def cb_change_slot(cb: CallbackQuery, state: FSMContext):
     if not role:
         await cb.answer("Этой роли больше нет", show_alert=True)
         return
+    if role.combine and kind == "trainee":
+        await cb.answer("У совмещаемой роли нет стажёров", show_alert=True)
+        return
     if not await require_role(cb, team_id, role_key):
         return
     s = await need_schedule(cb, team_id, iso)
@@ -544,6 +547,8 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
         )
         was = current_assignment["person_id"] if current_assignment else None
         error = None
+        if role.combine and kind == "trainee":
+            error = "У совмещаемой роли нет стажёров"
         if slot >= role.slots and current_assignment is None:
             error = "Число мест этой роли ограничено её настройкой"
         if pid and error is None:
@@ -569,7 +574,9 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
             action_kind = "same"
             payload = current_assignment
         else:
-            keep_reserved = bool(current_assignment and current_assignment["reserved"])
+            keep_reserved = bool(
+                s["status"] == "reserved" or (current_assignment and current_assignment["reserved"])
+            )
             if was:
                 db.add_signal("manual_remove", was, role_key, iso)
             db.add_signal("manual_add", pid, role_key, iso)
@@ -614,7 +621,8 @@ async def apply_change_person(cb: CallbackQuery, state: FSMContext):
         elif action_kind == "placed":
             aid = payload
             await close_person_poll(s["id"], role_key, pid, kind)
-            await ask_person(aid)
+            if s["status"] != "reserved":
+                await ask_person(aid)
             await close_role_polls_if_staffed(s["id"], role_key)
             await sync_published_schedule(s["id"])
             await sync_service_sheet(s["id"])

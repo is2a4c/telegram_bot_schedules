@@ -237,8 +237,9 @@ def schedule_card(
     rows = []
 
     if s and scheduler.service_started(team_id, iso):
+        present_roles = {a["role"] for a in db.assignments_of(s["id"])}
         for role in db.roles_for_team(team_id):
-            if roles is None or role.key in roles:
+            if role.key in present_roles and (roles is None or role.key in roles):
                 rows.append([btn(f"📋 Итоги · {role.title}", f"atb:{s['id']}:{role.key}")])
         rows.append(back_row)
         return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -301,7 +302,10 @@ def slots_menu(team_id: int, iso: str, roles: Optional[set] = None) -> InlineKey
     for role in db.roles_for_team(team_id):
         if roles is not None and role.key not in roles:
             continue
-        last_slot = max((a["slot"] for a in assignments if a["role"] == role.key), default=role.slots - 1)
+        last_slot = max(
+            (a["slot"] for a in assignments if a["role"] == role.key and a["kind"] == "responsible"),
+            default=role.slots - 1,
+        )
         for slot in range(max(role.slots, last_slot + 1)):
             a = by_slot.get((role.key, "responsible", slot))
             who = a["name"] if a and a["person_id"] else "— пусто —"
