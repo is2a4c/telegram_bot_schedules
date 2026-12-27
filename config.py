@@ -67,11 +67,24 @@ MAX_CA_FILE = _env_str("MAX_CA_FILE")
 
 # Вебхук MAX без секрета принимал бы чужие POST-запросы, поэтому URL без
 # MAX_WEBHOOK_SECRET отключаем и остаёмся на long polling.
+# Формат секрета задан MAX: 5–256 символов из [A-Za-z0-9_-], иначе подписка не пройдёт.
+MAX_WEBHOOK_SECRET_RE = re.compile(r"[a-zA-Z0-9_-]{5,256}")
 MAX_WEBHOOK_SECRET = _env_str("MAX_WEBHOOK_SECRET")
 MAX_WEBHOOK_URL = _env_str("MAX_WEBHOOK_URL")
-if MAX_WEBHOOK_URL and not MAX_WEBHOOK_SECRET:
-    log.warning("MAX_WEBHOOK_SECRET не задан — MAX_WEBHOOK_URL отключён, используется long polling")
-    MAX_WEBHOOK_URL = ""
+if MAX_WEBHOOK_URL:
+    if not MAX_WEBHOOK_SECRET:
+        log.warning("MAX_WEBHOOK_SECRET не задан — MAX_WEBHOOK_URL отключён, используется long polling")
+        MAX_WEBHOOK_URL = ""
+    elif not MAX_WEBHOOK_SECRET_RE.fullmatch(MAX_WEBHOOK_SECRET):
+        log.warning(
+            "MAX_WEBHOOK_SECRET не соответствует формату 5–256 символов [A-Za-z0-9_-] — "
+            "MAX_WEBHOOK_URL отключён, используется long polling",
+        )
+        MAX_WEBHOOK_URL = ""
+    elif len(MAX_WEBHOOK_SECRET) < 16:
+        log.warning(
+            "MAX_WEBHOOK_SECRET короче 16 символов — рекомендуется задать более длинный случайный секрет",
+        )
 MAX_WEBHOOK_HOST = _env_str("MAX_WEBHOOK_HOST", "127.0.0.1") or "127.0.0.1"
 MAX_WEBHOOK_PORT = _env_num("MAX_WEBHOOK_PORT", 8081, int, 1, 65535)
 # Путь должен совпадать с тем, что отдаёт reverse proxy в публичном URL.

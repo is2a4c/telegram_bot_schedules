@@ -162,6 +162,7 @@ class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
             repl.assert_awaited()
 
     async def test_pub_join_respects_combine_capacity_and_never_duplicates_role(self):
+        db.set_schedule_status(self.sid, 'published')
         db.put_assignment(self.sid, self.clean, 0, self.a, 'confirmed')
         reply = await assignments.handle_schedule_callback('clean', self.sid, platform='tg', tg_id=703, username='vitya')
         self.assertIn('✅', reply)
@@ -176,7 +177,21 @@ class CombineDeclineAndVolunteerTests(unittest.IsolatedAsyncioTestCase):
 
         db.place_person(self.sid, self.clean, 1, self.b, 'pending', kind='responsible')
         pending_id = next(a['id'] for a in db.assignments_of(self.sid) if a['person_id'] == self.b)
-        r3 = await assignments.handle_schedule_callback('clean', self.sid, platform='max', username='borya', full_name='Боря')
+        spoof = await assignments.handle_schedule_callback(
+            'clean', self.sid, platform='max', username='borya', full_name='Боря', max_user_id='max-stranger'
+        )
+        self.assertNotIn('✅', spoof)
+        b_after_spoof = db.get_assignment(pending_id)
+        self.assertEqual(b_after_spoof['status'], 'pending', 'чужой MAX user_id с именем Бори не подтверждает слот Бори')
+        spoof_person = db.get_person_by_max_user_id('max-stranger')
+        if spoof_person is not None:
+            self.assertNotEqual(spoof_person['id'], self.b)
+            self.assertFalse([r for r in db.assignments_of(self.sid) if r['person_id'] == spoof_person['id']])
+
+        self.assertTrue(db.set_person_max_user_id(self.b, 'max-borya'))
+        r3 = await assignments.handle_schedule_callback(
+            'clean', self.sid, platform='max', username='other', full_name='Другое Имя', max_user_id='max-borya'
+        )
         self.assertIn('✅', r3)
         b_rows = [r for r in db.assignments_of(self.sid) if r['person_id'] == self.b]
         self.assertEqual(len(b_rows), 1)

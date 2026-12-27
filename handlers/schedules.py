@@ -98,7 +98,7 @@ def card_text(team_id: int, iso: str, full: bool = True) -> str:
         lead_text = ", ".join(
             f"{esc(a['name']) if a['person_id'] else '— пусто —'}{mark(a)}" for a in leads
         )
-        line = f"{role.emoji} {esc(role.title)}: {lead_text}"
+        line = f"{esc(role.emoji)} {esc(role.title)}: {lead_text}"
         if trainees:
             line += " · 🌱 " + ", ".join(esc(a["name"]) for a in trainees)
         body_lines.append(line)
@@ -653,10 +653,18 @@ def can_add_trainee(team_id: int, role_key: str, schedule_id: int, user_id: int)
 @router.callback_query(F.data.startswith("ta:"))
 async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
+    if len(parts) < 3:
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     _, iso, role_key = parts[:3]
+    try:
+        tid = int(parts[3]) if len(parts) > 3 else None
+    except ValueError:
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     team_id = (
-        await require_team_id(cb, state, int(parts[3]), role_curator_ok=True)
-        if len(parts) > 3 and parts[3].isdigit() else await require_team(cb, state, role_curator_ok=True)
+        await require_team_id(cb, state, tid, role_curator_ok=True)
+        if tid is not None else await require_team(cb, state, role_curator_ok=True)
     )
     if team_id is None:
         return
@@ -679,7 +687,8 @@ async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
     await safe_edit(
         cb,
-        f"Стажёр на роль {scheduler.role_display(team_id, role_key)} на {scheduler.human_date(s['date'])}:",
+        f"Стажёр на роль {esc(scheduler.role_display(team_id, role_key))} "
+        f"на {scheduler.human_date(s['date'])}:",
         kb.trainee_candidates_menu(iso, role_key, candidates, team_id),
     )
 
@@ -687,10 +696,18 @@ async def cb_add_trainee(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("tp:"))
 async def cb_add_trainee_person(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
+    if len(parts) < 4:
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     _, iso, role_key, person_id_raw = parts[:4]
+    try:
+        tid = int(parts[4]) if len(parts) > 4 else None
+    except ValueError:
+        await cb.answer("Некорректная кнопка", show_alert=True)
+        return
     team_id = (
-        await require_team_id(cb, state, int(parts[4]), role_curator_ok=True)
-        if len(parts) > 4 and parts[4].isdigit() else await require_team(cb, state, role_curator_ok=True)
+        await require_team_id(cb, state, tid, role_curator_ok=True)
+        if tid is not None else await require_team(cb, state, role_curator_ok=True)
     )
     if team_id is None:
         return
@@ -766,6 +783,7 @@ async def cb_reservation(cb: CallbackQuery, state: FSMContext):
     parts = cb.data.split(":")
     try:
         team_id = int(parts[1])
+        iso = parts[2]
         slot = int(parts[4]) if len(parts) > 4 else 0
         pid = int(parts[5]) if len(parts) > 5 else None
     except (IndexError, ValueError):
@@ -774,7 +792,6 @@ async def cb_reservation(cb: CallbackQuery, state: FSMContext):
     if not can_view(team_id, cb.from_user.id):
         await cb.answer("Нет доступа к команде", show_alert=True)
         return
-    iso = parts[2]
     try:
         date_cls.fromisoformat(iso)
         if scheduler.service_started(team_id, iso):

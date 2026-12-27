@@ -173,7 +173,7 @@ def learned_text(team_id: int) -> str:
 
     lines = [head]
     for role, rows in summary:
-        lines.append(f"\n{role.emoji} <b>{role.title}</b>")
+        lines.append(f"\n{esc(role.emoji)} <b>{esc(role.title)}</b>")
         for name, score, times in rows[:5]:
             if score > 0:
                 why = f"ставишь сюда сам ({times})" if times else "подтверждает и служит"

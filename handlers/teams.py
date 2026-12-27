@@ -79,7 +79,7 @@ def role_curators_view(team_id: int, role) -> tuple:
     ids = db.role_curators(team_id, role.key)
     who = "\n".join(f"• {esc(curator_name(t))}" for t in ids) or "пока никого"
     text = (
-        f"<b>Кураторы роли {role.emoji} {esc(role.title)}</b>\n{who}\n\n"
+        f"<b>Кураторы роли {esc(role.emoji)} {esc(role.title)}</b>\n{who}\n\n"
         "Куратор роли видит расписания и людей команды, но менять может только "
         "эту роль: ставить и заменять людей в её слотах, отмечать, кто её умеет. "
         "Уведомления по этой роли тоже приходят ему. Тап по куратору — снять."
@@ -229,7 +229,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         if scope is not None:
             mine = [r for r in db.roles_for_team(team_id) if r.key in scope]
             text += "\n\nТы куратор роли: " + ", ".join(
-                f"{r.emoji} {esc(r.title)}" for r in mine
+                f"{esc(r.emoji)} {esc(r.title)}" for r in mine
             )
         await cb.answer()
         await safe_edit(
@@ -302,7 +302,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
             await cb.answer()
             await safe_edit(
                 cb,
-                f"<b>Куратор роли {role.emoji} {esc(role.title)}</b>\n\n{WHO_HELP}",
+                f"<b>Куратор роли {esc(role.emoji)} {esc(role.title)}</b>\n\n{WHO_HELP}",
                 kb.cancel_to(f"tm:{team_id}:rcur_role:{role.key}"),
             )
             return
@@ -366,7 +366,7 @@ async def cb_team(cb: CallbackQuery, state: FSMContext):
         await state.update_data(team_id=team_id, role_key=arg)
         await cb.message.edit_text(
             f"Меняю «{esc(role.title)}».\n\n{ROLE_HELP}\n\n"
-            f"Сейчас: {role.emoji} {esc(role.title)} {role.slots}",
+            f"Сейчас: {esc(role.emoji)} {esc(role.title)} {role.slots}",
             reply_markup=kb.role_form_cancel(team_id),
         )
         await cb.answer()
@@ -517,10 +517,10 @@ async def on_role_input(message: Message, state: FSMContext):
             db.prune_responsible_slots(s["id"], [r for r in roles if r.key == key])
             if s["status"] == "published":
                 await sync_published_schedule(s["id"])
-        note = f"Поменял: {emoji} {esc(title)} ({slots})"
+        note = f"Поменял: {esc(emoji)} {esc(title)} ({slots})"
     else:
         db.add_role(team_id, emoji, title, slots, title)
-        note = f"Добавил: {emoji} {esc(title)} ({slots})"
+        note = f"Добавил: {esc(emoji)} {esc(title)} ({slots})"
     await state.clear()
     await state.update_data(team_id=team_id)
     await message.answer(note, reply_markup=kb.roles_menu(team_id))
@@ -607,7 +607,7 @@ async def on_role_curator_input(message: Message, state: FSMContext):
     try:
         await bot.send_message(
             tg_id,
-            f"Тебя назначили куратором роли {role.emoji} «{esc(role.title)}» в команде "
+            f"Тебя назначили куратором роли {esc(role.emoji)} «{esc(role.title)}» в команде "
             f"«{esc(team['name'])}». Открой /menu — там её расписание и люди.",
         )
     except Exception as e:

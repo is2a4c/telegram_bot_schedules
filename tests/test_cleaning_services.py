@@ -236,6 +236,7 @@ class PublicationWithoutAutoConfirmTests(unittest.IsolatedAsyncioTestCase):
         db.delete_role(self.team, self.camera)
         db.delete_role(self.team, self.sound)
         sid = db.create_schedule(self.team, self.iso)
+        db.set_schedule_status(sid, 'published')
         db.put_assignment(sid, support, 0, self.person, 'pending')
         with db.conn() as c:
             c.execute('UPDATE people SET tg_id = 501 WHERE id = ?', (self.person,))

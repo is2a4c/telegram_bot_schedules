@@ -242,7 +242,8 @@ async def _ask_person(assignment_id: int) -> bool:
         _warn_curator_once(
             f"no_tg_warn:{assignment_id}:{a['person_id']}",
             a["team_id"],
-            f"ℹ️ {esc(a['name'])} добавлен(а) в расписание на «{_question_title(a)}» ({scheduler.human_date(a['date'])}), "
+            f"ℹ️ {esc(a['name'])} добавлен(а) в расписание на «{esc(_question_title(a))}» "
+            f"({scheduler.human_date(a['date'])}), "
             "но Telegram у бота для него не привязан — в личку написать не могу. "
             "Откликнуться можно кнопкой «🙋 Могу участвовать» прямо под постом расписания.",
             role=a["role"],
@@ -341,7 +342,7 @@ async def _send_poll_inner(poll_id: int) -> bool:
         _warn_curator_once(
             f"poll_no_tg:{poll_id}",
             poll["team_id"],
-            f"⚠️ {esc(poll['name'])} без привязанного Telegram — предложение «{title}» на {human} "
+            f"⚠️ {esc(poll['name'])} без привязанного Telegram — предложение «{esc(title)}» на {human} "
             "не ушло в личку. Пусть откликнется кнопкой под постом расписания.",
         )
         return False
@@ -354,7 +355,7 @@ async def _send_poll_inner(poll_id: int) -> bool:
         _warn_curator_once(
             f"poll_blocked:{poll_id}",
             poll["team_id"],
-            f"⚠️ {esc(poll['name'])} закрыл(а) бота в личке — предложение «{title}» в личку не ушло. "
+            f"⚠️ {esc(poll['name'])} закрыл(а) бота в личке — предложение «{esc(title)}» в личку не ушло. "
             "Можно откликнуться кнопкой под постом расписания в общем чате.",
         )
         return False
@@ -1118,6 +1119,28 @@ def _pick_poll_target(poll):
 
 # ---------- кнопки в посте расписания ----------
 
+async def prepare_schedule_callback(
+    action: str,
+    schedule_id: int,
+    platform: str = "tg",
+    tg_id: Optional[int] = None,
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+    chat_id=None,
+    message_id=None,
+    max_user_id: Optional[str] = None,
+) -> tuple[str, Optional[dict]]:
+    async with answer_lock:
+        return _volunteer_db(
+            action, schedule_id, platform, tg_id, username, full_name,
+            max_user_id=max_user_id, chat_id=chat_id, message_id=message_id,
+        )
+
+
+async def run_volunteer_plan(plan: Optional[dict]) -> None:
+    await _run_volunteer_plan(plan)
+
+
 async def handle_schedule_callback(
     action: str,
     schedule_id: int,
@@ -1127,18 +1150,47 @@ async def handle_schedule_callback(
     full_name: Optional[str] = None,
     chat_id=None,
     message_id=None,
+    max_user_id: Optional[str] = None,
 ) -> str:
     """Отклик под постом расписания (для вызовов из MAX и тестов — ждёт и синхронизацию поста)."""
-    async with answer_lock:
-        reply_text, plan = _volunteer_db(action, schedule_id, platform, tg_id, username, full_name)
+    reply_text, plan = await prepare_schedule_callback(
+        action, schedule_id, platform=platform, tg_id=tg_id, username=username,
+        full_name=full_name, chat_id=chat_id, message_id=message_id, max_user_id=max_user_id,
+    )
     if plan:
-        await _run_volunteer_plan(plan)
+        await run_volunteer_plan(plan)
     return reply_text
+
+
+def _published_post_matches(sched, platform: str, chat_id, message_id) -> bool:
+    posts = [p for p in db.published_posts(sched["id"]) if p["platform"] == platform]
+    for p in posts:
+        if str(p["chat_id"]) != str(chat_id):
+            continue
+        if platform == "tg":
+            try:
+                if int(p["message_id"]) == int(message_id):
+                    return True
+            except (TypeError, ValueError):
+                continue
+        elif str(p["message_id"]) == str(message_id):
+            return True
+    if platform == "tg" and sched["published_chat_id"] and sched["published_message_id"]:
+        if str(sched["published_chat_id"]) == str(chat_id):
+            try:
+                if int(sched["published_message_id"]) == int(message_id):
+                    return True
+            except (TypeError, ValueError):
+                pass
+    # Если публикация не записала ни строки поста, сверять не с чем — полагаемся на статус.
+    return not posts and not (platform == "tg" and sched["published_message_id"])
 
 
 def _volunteer_db(
     action: str, schedule_id: int, platform: str, tg_id: Optional[int],
     username: Optional[str], full_name: Optional[str],
+    max_user_id: Optional[str] = None,
+    chat_id=None, message_id=None,
 ) -> tuple[str, Optional[dict]]:
     """Чистая синхронная запись отклика в SQLite (вызывается под answer_lock, без сети)."""
     sched = db.get_schedule_by_id(schedule_id)
@@ -1146,11 +1198,19 @@ def _volunteer_db(
         return "Это расписание уже неактуально — открой ближайшее.", None
     team_id = sched["team_id"]
     iso = sched["date"]
+    if sched["status"] != "published":
+        return "Это расписание ещё не опубликовано.", None
     if scheduler.service_started(team_id, iso):
         return "Служение уже началось — кнопка больше не меняет состав.", None
+    if (chat_id is not None and message_id is not None
+            and chat_id != "" and message_id != ""
+            and not _published_post_matches(sched, platform, chat_id, message_id)):
+        return "Эта кнопка относится не к опубликованному посту расписания.", None
 
     person = None
-    if platform == "tg" and tg_id is not None:
+    if platform == "tg":
+        if tg_id is None:
+            return "Не удалось определить аккаунт Telegram для отклика.", None
         p = db.get_person_by_tg_id(tg_id)
         if p and p["team_id"] != team_id:
             other_team = db.get_team(p["team_id"])
@@ -1166,14 +1226,18 @@ def _volunteer_db(
                 db.update_identity(person["id"], full_name, username)
                 person = db.get_person(person["id"])
     else:
-        uname = (username or "").lstrip("@").lower()
-        people = db.all_people(team_id)
-        if uname:
-            person = next((p for p in people if (p["username"] or "").lower() == uname), None)
-        if not person and full_name:
-            matches = [p for p in people if p["name"].strip().lower() == full_name.strip().lower()]
-            if len(matches) == 1:
-                person = matches[0]
+        max_uid = (max_user_id or "").strip()
+        if not max_uid:
+            return "Не удалось определить аккаунт MAX для отклика.", None
+        p = db.get_person_by_max_user_id(max_uid)
+        if p and p["team_id"] != team_id:
+            return "Этот MAX-аккаунт привязан к другой команде.", None
+        if p:
+            person = p
+        else:
+            person = db.upsert_passive_max_person(max_uid, full_name, team_id=team_id)
+            if person and person["team_id"] != team_id:
+                return "Этот MAX-аккаунт привязан к другой команде.", None
 
     if not person:
         return (
@@ -1327,7 +1391,7 @@ async def _run_volunteer_plan(plan: Optional[dict]):
             return
         await _notify_person(
             plan["person_id"],
-            f"✅ Записал тебя на {plan['human']}: {plan['title']}{plan['kind_note']}. Спасибо!",
+            f"✅ Записал тебя на {plan['human']}: {esc(plan['title'])}{plan['kind_note']}. Спасибо!",
             reply_markup=_cancel_only_markup(plan["aid"]),
         )
         await _notify_team_safe(plan["team_id"], plan["curator_text"], role=plan.get("curator_role"))
@@ -1429,9 +1493,13 @@ async def on_post_volunteer(cb: CallbackQuery):
     action = "join" if parts[1] == "join" else "clean"
     schedule_id = int(parts[2])
     u = cb.from_user
+    message = getattr(cb, "message", None)
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    message_id = getattr(message, "message_id", None)
     async with answer_lock:
         reply_text, plan = _volunteer_db(
-            action, schedule_id, "tg", u.id, getattr(u, "username", None), getattr(u, "first_name", None)
+            action, schedule_id, "tg", u.id, getattr(u, "username", None), getattr(u, "first_name", None),
+            chat_id=chat_id, message_id=message_id,
         )
     await _cb_answer(cb, reply_text, show_alert=False)
     await _run_volunteer_plan(plan)
@@ -1827,7 +1895,7 @@ async def notify_auto_assigned(schedule_id: int, unconfirmed: set[int]):
             label = _role_title(a["team_id"], a["role"]) if (role_obj and role_obj.combine) else f"{scheduler.role_display(a['team_id'], a['role'])}"
             await _notify_person(
                 a["person_id"],
-                f"Ты автоматически назначен(а) на «{label}» на {scheduler.human_date(a['date'])}, "
+                f"Ты автоматически назначен(а) на «{esc(label)}» на {scheduler.human_date(a['date'])}, "
                 "так как не успел(а) ответить. Если не сможешь — отмени кнопкой ниже.",
                 reply_markup=_cancel_only_markup(a["id"]),
             )
@@ -2168,7 +2236,7 @@ async def _notify_role_trainee_change(sched, entry: dict, added: bool):
     action = "добавлен" if added else "снят"
     text = (
         f"Стажёр {_person_display(entry['person_id'])} {action} "
-        f"в роли {scheduler.role_display(sched['team_id'], entry['role'])} "
+        f"в роли {esc(scheduler.role_display(sched['team_id'], entry['role']))} "
         f"на {scheduler.human_date(sched['date'])}."
     )
     rows = [
@@ -2234,7 +2302,7 @@ async def _notify_schedule_diff(sched, old: dict, new: dict):
         if key not in current:
             await _notify_person(
                 entry["person_id"],
-                f"Тебя сняли с расписания на {human}: {_participant_title(sched['team_id'], entry)}.",
+                f"Тебя сняли с расписания на {human}: {esc(_participant_title(sched['team_id'], entry))}.",
             )
             await _notify_role_trainee_change(sched, entry, added=False)
     for key, entry in current.items():
@@ -2242,13 +2310,13 @@ async def _notify_schedule_diff(sched, old: dict, new: dict):
         if before is None:
             await _notify_person(
                 entry["person_id"],
-                f"Ты включён в расписание на {human}: {_participant_title(sched['team_id'], entry)}.",
+                f"Ты включён в расписание на {human}: {esc(_participant_title(sched['team_id'], entry))}.",
             )
             await _notify_role_trainee_change(sched, entry, added=True)
         elif key not in previous or ("slot" in before and before["slot"] != entry["slot"]):
             await _notify_person(
                 entry["person_id"],
-                f"Тебя перевели в расписании на {human}: {_participant_title(sched['team_id'], entry)}.",
+                f"Тебя перевели в расписании на {human}: {esc(_participant_title(sched['team_id'], entry))}.",
             )
     if (old.get("description") != new.get("description")
             or old.get("service_start") != new.get("service_start")):
@@ -2310,7 +2378,7 @@ async def on_cant_pick(cb: CallbackQuery):
     await _cb_answer(cb, f"Снял тебя: {title}, {human}")
     await _safe_edit_message(
         cb.message,
-        f"❌ Понял, {human} тебя не ставим на «{title}». Обновил пост расписания.",
+        f"❌ Понял, {human} тебя не ставим на «{esc(title)}». Обновил пост расписания.",
         None,
     )
     if poll and cb.message and poll["message_id"] == getattr(cb.message, "message_id", None):
@@ -2322,7 +2390,7 @@ async def on_cant_pick(cb: CallbackQuery):
     if kind == "responsible":
         await _notify_team_safe(
             row["team_id"],
-            f"🔄 {esc(row['name'])} отменил(а) участие на «{title}» {human}. Слот свободен.",
+            f"🔄 {esc(row['name'])} отменил(а) участие на «{esc(title)}» {human}. Слот свободен.",
             role=role_key,
         )
     if kind in ("responsible", "trainee") and "slot" in row.keys():
@@ -2372,7 +2440,7 @@ async def _handle_cant_serve(message: Message):
         await sync_service_sheet(row["schedule_id"])
         title = _role_title(row["team_id"], role_key)
         human = scheduler.human_date(row["date"])
-        await message.answer(f"Понял, {human} тебя не ставим на «{title}». Пост расписания обновил.")
+        await message.answer(f"Понял, {human} тебя не ставим на «{esc(title)}». Пост расписания обновил.")
         if kind == "responsible":
             await _notify_team_safe(
                 row["team_id"],
@@ -2467,7 +2535,7 @@ async def try_text_confirmation(message: Message) -> bool:
         human_p = scheduler.human_date(fresh_a["date"]) if fresh_a else ""
         title_p = _question_title(fresh_a) if fresh_a else _role_title(obj["team_id"], obj["role"])
         await _run_confirm_tasks(aid_new, cleared_p, retire_p, own_poll_d, skip_message_id=None)
-        await message.answer(f"✅ Записал тебя на {human_p}: {title_p}. Пост расписания обновлён.")
+        await message.answer(f"✅ Записал тебя на {human_p}: {esc(title_p)}. Пост расписания обновлён.")
         return True
 
     a = obj
@@ -2489,8 +2557,8 @@ async def try_text_confirmation(message: Message) -> bool:
     title = _question_title(a)
     human = scheduler.human_date(a["date"])
     if a["message_id"]:
-        await _safe_edit_dm(a["tg_id"], a["message_id"], f"✅ Записал: {title} {human}. Спасибо!", None)
-    await message.answer(f"✅ Записал тебя: {title} на {human}. Пост расписания обновлён.")
+        await _safe_edit_dm(a["tg_id"], a["message_id"], f"✅ Записал: {esc(title)} {human}. Спасибо!", None)
+    await message.answer(f"✅ Записал тебя: {esc(title)} на {human}. Пост расписания обновлён.")
     if not done_already:
         await _run_confirm_tasks(a["id"], cleared, retire, own_poll)
     return True

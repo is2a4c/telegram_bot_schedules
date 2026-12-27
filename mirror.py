@@ -32,6 +32,8 @@ from aiogram.types import (
     InputMediaVideo,
 )
 
+import assignments
+import config
 import db
 import max_post
 from config import (
@@ -79,6 +81,8 @@ _poll_task: Optional[asyncio.Task] = None
 _channel_waiters: list[asyncio.Future] = []
 _webhook_running = False
 _max_bot_id: Optional[str] = None
+_max_bot_id_attempt = 0.0
+MAX_BOT_ID_RETRY_SEC = 300.0
 
 
 # ---------- настройки ----------
@@ -1314,6 +1318,35 @@ def _bot_added_info(update: dict) -> dict:
     return info
 
 
+def _trusted_bot_added(update: dict) -> bool:
+    """bot_added для /maxchannel: бота добавил в канал суперadmin из ADMINS."""
+    chat = update.get("chat") if isinstance(update.get("chat"), dict) else {}
+    is_channel = update.get("is_channel")
+    if is_channel is None:
+        is_channel = chat.get("is_channel")
+    if is_channel is not True:
+        return False
+    user = update.get("user") if isinstance(update.get("user"), dict) else {}
+    uid = user.get("user_id")
+    if uid is None:
+        uid = user.get("id")
+    if uid is None:
+        uid = update.get("user_id")
+    if uid is None or isinstance(uid, bool):
+        return False
+    try:
+        uid_int = int(uid)
+    except (TypeError, ValueError):
+        return False
+    for admin in config.ADMINS:
+        try:
+            if int(admin) == uid_int:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 async def _handle_max_callback(update: dict, client=None) -> None:
     callback = update.get("callback") or {}
     callback_id = str(callback.get("callback_id") or "")
@@ -1328,14 +1361,15 @@ async def _handle_max_callback(update: dict, client=None) -> None:
         schedule_id = int(payload.rsplit(":", 1)[1])
     except (ValueError, IndexError):
         if callback_id:
+            db.mirror_add("max_cb", callback_id, "callback")
             try:
                 await client.answer_callback(callback_id, "Некорректная кнопка")
             except Exception as error:
                 log.warning("MAX: не удалось ответить на некорректную кнопку: %s", error)
-            db.mirror_add("max_cb", callback_id, "callback")
         return
 
-    user = callback.get("user") or {}
+    user = callback.get("user") if isinstance(callback.get("user"), dict) else {}
+    max_user_id = str(user.get("user_id")) if user.get("user_id") is not None else None
     username = str(user.get("username") or "")
     full_name = " ".join(str(user[k]) for k in ("first_name", "last_name") if user.get(k)).strip()
     if not full_name:
@@ -1344,29 +1378,60 @@ async def _handle_max_callback(update: dict, client=None) -> None:
     mid = (message.get("body") or {}).get("mid")
     chat_id = (message.get("recipient") or {}).get("chat_id")
 
-    from assignments import handle_schedule_callback
     action = "join" if payload.startswith("pub:join:") else "clean"
     try:
-        reply_text = await handle_schedule_callback(
+        reply_text, plan = await assignments.prepare_schedule_callback(
             action, schedule_id, platform="max", username=username, full_name=full_name,
             chat_id=str(chat_id) if chat_id is not None else "",
             message_id=str(mid) if mid is not None else "",
+            max_user_id=max_user_id,
         )
     except Exception:
         log.exception("MAX callback: ошибка обработки кнопки %s", payload)
         raise
+    # Запись дедупликации синхронна и идёт сразу за коммитом SQLite без промежуточного
+    # await: таймаут вебхука 25 с не может отменить задачу между ними.
     if callback_id:
         db.mirror_add("max_cb", callback_id, "callback")
     try:
         await client.answer_callback(callback_id, str(reply_text or ""))
     except Exception as error:
         log.warning("MAX: не удалось отправить ответ на callback %s: %s", callback_id, error)
+    try:
+        await assignments.run_volunteer_plan(plan)
+    except Exception as error:
+        log.warning("MAX callback: ошибка фоновой синхронизации для %s: %s", payload, error)
+
+
+async def _ensure_max_bot_id(client=None, force: bool = False) -> None:
+    global _max_bot_id, _max_bot_id_attempt
+    if _max_bot_id and not force:
+        return
+    now = time.monotonic()
+    if not force and _max_bot_id_attempt and now - _max_bot_id_attempt < MAX_BOT_ID_RETRY_SEC:
+        return
+    _max_bot_id_attempt = now
+    if client is None:
+        client = max_post.MaxClient(MAX_BOT_TOKEN, MAX_API_URL, MAX_CA_FILE)
+    try:
+        me = await client.get_me()
+    except Exception as error:
+        log.warning("MAX: не удалось получить user_id бота через /me: %s", error)
+        return
+    uid = me.get("user_id") if isinstance(me, dict) else None
+    if uid is None and isinstance(me, dict):
+        uid = me.get("id")
+    if uid is not None:
+        _max_bot_id = str(uid)
 
 
 async def handle_max_update(bot, update, client=None) -> None:
     _maybe_cleanup()
     update_type = update.get("update_type")
     if update_type == "bot_added":
+        if not _trusted_bot_added(update):
+            log.warning("MAX: bot_added отклонён для поиска канала (нужен канал и суперadmin из ADMINS)")
+            return
         info = _bot_added_info(update)
         for fut in list(_channel_waiters):
             if not fut.done():
@@ -1391,6 +1456,8 @@ async def handle_max_update(bot, update, client=None) -> None:
         return
     sender = message.get("sender") or {}
     sender_id = sender.get("user_id") or sender.get("id")
+    if sender_id is not None and _max_bot_id is None:
+        await _ensure_max_bot_id(client)
     if _max_bot_id and sender_id is not None and str(sender_id) == str(_max_bot_id):
         ignore("max", mid)
         return
@@ -1434,6 +1501,8 @@ def webhook_problem() -> str:
         return f"путь должен быть {WEBHOOK_PATH}"
     if not MAX_WEBHOOK_SECRET:
         return "Задай MAX_WEBHOOK_SECRET в .env — без секрета вебхук небезопасен"
+    if not config.MAX_WEBHOOK_SECRET_RE.fullmatch(MAX_WEBHOOK_SECRET):
+        return "MAX_WEBHOOK_SECRET должен содержать 5–256 символов [A-Za-z0-9_-]"
     return ""
 
 
@@ -1473,17 +1542,18 @@ async def _process_webhook_update(bot, update: dict) -> None:
 def make_webhook_app(bot=None, secret=None) -> web.Application:
     """HTTP-приёмник вебхука: 200 только после синхронной обработки, иначе 500."""
     expected = MAX_WEBHOOK_SECRET if secret is None else secret
+    if not expected:
+        raise ValueError("MAX_WEBHOOK_SECRET не задан — вебхук без секрета запрещён")
 
     async def handle(request):
-        if expected:
-            given = request.headers.get("X-Max-Bot-Api-Secret", "") or ""
-            try:
-                valid = hmac.compare_digest(
-                    given.encode("utf-8"), expected.encode("utf-8"))
-            except Exception:
-                valid = False
-            if not valid:
-                return web.Response(status=403)
+        given = request.headers.get("X-Max-Bot-Api-Secret", "") or ""
+        try:
+            valid = hmac.compare_digest(
+                given.encode("utf-8"), expected.encode("utf-8"))
+        except Exception:
+            valid = False
+        if not valid:
+            return web.Response(status=403)
         try:
             payload = await request.json()
         except Exception as error:
@@ -1544,6 +1614,7 @@ async def start_webhook(bot):
         MAX_WEBHOOK_HOST, MAX_WEBHOOK_PORT, WEBHOOK_PATH, webhook_url(),
     )
     client = max_post.MaxClient(MAX_BOT_TOKEN, MAX_API_URL, MAX_CA_FILE)
+    _spawn(_ensure_max_bot_id(client, force=True))
     _spawn(_ensure_subscription(client))
     return runner, None
 
@@ -1633,6 +1704,7 @@ async def poll_max(bot) -> None:
     _poll_running = True
     _poll_task = asyncio.current_task()
     client = max_post.MaxClient(MAX_BOT_TOKEN, MAX_API_URL, MAX_CA_FILE)
+    await _ensure_max_bot_id(client, force=True)
     try:
         # Пока подписка на вебхук жива, MAX не отдаёт обновления long polling-ом.
         unsub_delay = 60
@@ -1751,5 +1823,5 @@ async def find_max_channel(timeout: float = 60.0) -> Optional[dict]:
         if next_marker is not None:
             marker = next_marker
         for update in updates:
-            if update.get("update_type") == "bot_added":
+            if update.get("update_type") == "bot_added" and _trusted_bot_added(update):
                 return _bot_added_info(update)
