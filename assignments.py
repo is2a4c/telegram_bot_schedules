@@ -1778,11 +1778,6 @@ def _max_client():
     return max_post.MaxClient(MAX_BOT_TOKEN, MAX_API_URL, MAX_CA_FILE)
 
 
-def _max_channel_id() -> str:
-    import config
-    return (db.get_app_setting("max_channel_id") or "").strip() or str(config.MAX_CHANNEL_ID or "").strip()
-
-
 async def _send_initial_tg_post(sched, chat: str, text: str) -> Optional[object]:
     try:
         return await bot.send_message(
@@ -1799,34 +1794,6 @@ async def _send_initial_tg_post(sched, chat: str, text: str) -> Optional[object]
             "Проверь, что бот в чате и у него есть права.",
         )
         return None
-
-
-async def _send_initial_max_post(sched, text: str) -> bool:
-    max_chat = _max_channel_id()
-    if not max_chat or not MAX_BOT_TOKEN:
-        return False
-    client = _max_client()
-    body = {
-        "text": text[:3900],
-        "attachments": [{"type": "inline_keyboard", "payload": {"buttons": _max_schedule_buttons(sched["id"])}}],
-    }
-    try:
-        payload = await client.send(max_chat, body)
-        mid = max_post.message_id(payload)
-        if not mid:
-            log.warning("MAX не вернул mid для поста расписания %s", sched["id"])
-            return False
-        db.add_published_post(sched["id"], "max", str(max_chat), mid)
-        db.mirror_add("max", mid, "schedule", str(sched["id"]))
-        return True
-    except Exception as e:
-        log.warning("не смог отправить пост расписания в MAX: %s", e)
-        _warn_curator_once(
-            f"publish_max_error:{sched['id']}:{str(e)[:120]}",
-            sched["team_id"],
-            f"⚠️ Пост расписания не удалось отправить в MAX ({esc(e)}). Проверь MAX_BOT_TOKEN и права бота в MAX-канале.",
-        )
-        return False
 
 
 async def publish_schedule(schedule_id: int, notify_missing: bool = True) -> bool:
@@ -1850,8 +1817,7 @@ async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
     text = scheduler.render(schedule_id, draft=False)
     html_text = scheduler.render(schedule_id, draft=False, mentions=True)
     chat = db.get_setting(sched["team_id"], "publish_chat") or None
-    max_chat = _max_channel_id() if MAX_BOT_TOKEN else ""
-    if not chat and not max_chat and not db.published_posts(schedule_id):
+    if not chat and not db.published_posts(schedule_id):
         key = f"publish_no_destination:{schedule_id}"
         if not db.get_app_setting(key):
             db.set_app_setting(key, "1")
@@ -1865,13 +1831,10 @@ async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
     has_posts_before = bool(db.published_posts(schedule_id))
     if chat and not has_posts_before:
         msg = await _send_initial_tg_post(sched, chat, html_text)
-        if not msg and not max_chat:
+        if msg is None:
             return False
-        if msg is not None:
-            message_id = msg.message_id
+        message_id = msg.message_id
 
-    if not any(p["platform"] == "max" for p in db.published_posts(schedule_id)) and max_chat:
-        await _send_initial_max_post(sched, text)
     if message_id is None and not db.published_posts(schedule_id):
         return False
 
@@ -1966,11 +1929,7 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
             if not sched["published_message_id"]:
                 db.save_publication(schedule_id, str(primary_chat), msg.message_id, sched["published_snapshot"] or "{}")
 
-    max_chat = _max_channel_id()
-    has_max = any(p["platform"] == "max" for p in db.published_posts(schedule_id))
-    if (ensure_new_destinations or not posts) and max_chat and not has_max and MAX_BOT_TOKEN:
-        await _send_initial_max_post(sched, text)
-
+    # Канал max_channel_id предназначен для зеркала и постов редакторов, расписания туда не создаются.
     db.update_published_snapshot(schedule_id, json.dumps(new, ensure_ascii=False))
     return all_ok, sched, old, new
 
