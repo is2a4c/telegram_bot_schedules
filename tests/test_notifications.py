@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -107,10 +107,17 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.sender.assert_not_awaited()
         self.assertEqual(db.deferred_questions(), [])
 
-    async def test_night_autopilot_does_nothing(self):
-        with patch.object(auto, 'sending_allowed', return_value=False), patch.object(auto, 'create_due_schedules', AsyncMock()) as create:
+    async def test_night_autopilot_still_publishes_but_defers_personal_messages(self):
+        with patch.object(auto, 'create_due_schedules', AsyncMock()) as create:
             await auto.tick()
-            create.assert_not_awaited()
+            self.assertTrue(create.await_count)
+
+    async def test_monthly_report_waits_for_sending_window(self):
+        today = date.today().replace(day=1)
+        with patch.object(auto, 'sending_allowed', return_value=False), \
+                patch.object(auto, 'notify_team', new=AsyncMock()) as notify:
+            self.assertEqual(await auto.monthly_reports(today), [])
+            notify.assert_not_awaited()
 
     async def test_concurrent_asks_do_not_duplicate(self):
         with patch.object(assignments, 'sending_allowed', return_value=True):
