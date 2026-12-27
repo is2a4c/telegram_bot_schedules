@@ -186,6 +186,7 @@ class AssignmentPollTests(unittest.IsolatedAsyncioTestCase):
         await assignments.on_poll_answer(
             FakeCallback(102, FakeMessage(poll['message_id']), f'bq:{poll["id"]}:yes')
         )
+        db.set_setting(self.team, 'publish_chat', '-1001')
         await assignments.publish_schedule(self.schedule)
 
         next_iso = (date.today() + timedelta(days=10)).isoformat()

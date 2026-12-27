@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -193,19 +194,19 @@ class ResponsibleSchedulingTests(unittest.TestCase):
         db.add_decline(sid, declined, self.sound)
         self.publish((self.base - timedelta(days=7)).isoformat(), lead=declined)
 
-        missing = scheduler.auto_assign_responsible(sid)
+        scheduler.build_draft(self.team, self.iso, keep_confirmed=True)
         rows = db.assignments_of(sid)
 
-        self.assertEqual(missing, [])
+        self.assertFalse(any(row['status'] == 'vacant' for row in rows))
         self.assertEqual(rows[0]['person_id'], best)
-        self.assertEqual(rows[0]['status'], 'confirmed')
+        self.assertEqual(rows[0]['status'], 'pending')
         self.assertEqual(rows[1]['person_id'], confirmed)
 
     def test_migration_preserves_old_database(self):
         import sqlite3
 
         old_path = Path(self.tmp.name) / 'old.db'
-        with sqlite3.connect(old_path) as c:
+        with closing(sqlite3.connect(old_path)) as c, c:
             c.executescript("""
                 CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
                     group_chat_id INTEGER, group_chat_title TEXT, curator_tg_id INTEGER, created_at TEXT NOT NULL);
@@ -247,7 +248,7 @@ class ResponsibleSchedulingTests(unittest.TestCase):
         import sqlite3
 
         old_path = Path(self.tmp.name) / 'single_team.db'
-        with sqlite3.connect(old_path) as c:
+        with closing(sqlite3.connect(old_path)) as c, c:
             c.executescript("""
                 CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
                     username TEXT, tg_id INTEGER UNIQUE, active INTEGER NOT NULL DEFAULT 1);

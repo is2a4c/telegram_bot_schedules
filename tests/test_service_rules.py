@@ -87,64 +87,56 @@ class PriorityAndCleaningTests(DbPathTestCase):
         self.assertEqual(rows_after[0]['kind'], 'confirm')
 
     def test_combine_role_priority_uses_role_gaps(self):
-            t = self.team
-            clean_key = db.add_role(t, '🧹', 'Уборка', 4, key='clean')
-            db.toggle_role_combine(t, clean_key)
-            long_ago = db.add_person(t, 'Давно убирал', None, [])
-            recent = db.add_person(t, 'Недавно убирал', None, [])
-            never_1 = db.add_person(t, 'Ни разу 1', None, [])
-            never_2 = db.add_person(t, 'Ни разу 2', None, [])
-            base = date.fromisoformat('2027-03-07')
-            target = (base + timedelta(days=7)).isoformat()
-
-            d1 = publish_service(t, '2027-02-28')
-            db.put_assignment(d1, clean_key, 0, long_ago, 'confirmed')
-            d2 = publish_service(t, base.isoformat())
-            db.put_assignment(d2, clean_key, 0, recent, 'confirmed')
-            # Обычная публикация без этого человека на основной роли — тоже считается в role_gaps
-            publish_service(t, (base + timedelta(days=1)).isoformat())
-
-            self.assertEqual(db.role_gaps(t, clean_key, target)[never_1], 3)
-            self.assertEqual(db.role_gaps(t, clean_key, target)[long_ago], 2)
-            self.assertEqual(db.role_gaps(t, clean_key, target)[recent], 1)
-
-            ranked = [p['id'] for p in scheduler.rank_candidates(t, clean_key, target, busy=set())]
-            self.assertEqual(ranked.index(never_1) < ranked.index(long_ago), True)
-            self.assertEqual(ranked.index(long_ago) < ranked.index(recent), True)
-            self.assertTrue(long_ago and never_2)
-
+        t = self.team
+        clean_key = db.add_role(t, '🧺', 'Поддержка', 1, key='support')
+        db.toggle_role_combine(t, clean_key)
+        long_ago = db.add_person(t, 'Давно помогал', None, [])
+        recent = db.add_person(t, 'Недавно помогал', None, [])
+        never_1 = db.add_person(t, 'Ни разу 1', None, [])
+        never_2 = db.add_person(t, 'Ни разу 2', None, [])
+        base = date.fromisoformat('2027-03-07')
+        target = (base + timedelta(days=7)).isoformat()
+        d1 = publish_service(t, '2027-02-28')
+        db.put_assignment(d1, clean_key, 0, long_ago, 'confirmed')
+        d2 = publish_service(t, base.isoformat())
+        db.put_assignment(d2, clean_key, 0, recent, 'confirmed')
+        publish_service(t, (base + timedelta(days=1)).isoformat())
+        self.assertEqual(db.role_gaps(t, clean_key, target)[never_1], 3)
+        self.assertEqual(db.role_gaps(t, clean_key, target)[long_ago], 2)
+        self.assertEqual(db.role_gaps(t, clean_key, target)[recent], 1)
+        ranked = [p['id'] for p in scheduler.rank_candidates(t, clean_key, target, busy=set())]
+        self.assertLess(ranked.index(never_1), ranked.index(long_ago))
+        self.assertLess(ranked.index(long_ago), ranked.index(recent))
+        self.assertTrue(long_ago and never_2)
 
     def test_combine_role_does_not_reset_main_gap_or_conflict(self):
-            t = self.team
-            clean_key = db.add_role(t, '🧹', 'Уборка', 2, key='clean')
-            db.toggle_role_combine(t, clean_key)
-            p = db.add_person(t, 'Только в доп. роли', None, [(self.sound, 'responsible')])
-            publish_service(t, '2027-02-07')
-            sid_clean = publish_service(t, '2027-02-14')
-            db.put_assignment(sid_clean, clean_key, 0, p, 'confirmed', kind='responsible')
-            gaps = db.service_gaps(t, '2027-02-28')
-            self.assertEqual(gaps[p], 2)
-            self.assertEqual(db.role_gaps(t, clean_key, '2027-02-28')[p], 0)
-            self.assertEqual(db.service_streaks(t, '2027-02-28').get(p, 0), 0)
-
+        t = self.team
+        clean_key = db.add_role(t, '🧺', 'Поддержка', 1, key='support')
+        db.toggle_role_combine(t, clean_key)
+        p = db.add_person(t, 'Только в доп. роли', None, [(self.sound, 'responsible')])
+        publish_service(t, '2027-02-07')
+        sid_clean = publish_service(t, '2027-02-14')
+        db.put_assignment(sid_clean, clean_key, 0, p, 'confirmed', kind='responsible')
+        gaps = db.service_gaps(t, '2027-02-28')
+        self.assertEqual(gaps[p], 2)
+        self.assertEqual(db.role_gaps(t, clean_key, '2027-02-28')[p], 0)
+        self.assertEqual(db.service_streaks(t, '2027-02-28').get(p, 0), 0)
 
     def test_combine_assignment_never_conflicts_and_survives_main_confirm(self):
-            t = self.team
-            clean_key = db.add_role(t, '🧹', 'Уборка', 2, key='clean')
-            db.toggle_role_combine(t, clean_key)
-            p = db.add_person(t, 'Иван', None, [(self.sound, 'responsible')])
-            iso = (date.today() + timedelta(days=5)).isoformat()
-            sid = db.create_schedule(t, iso)
-            db.put_assignment(sid, clean_key, 0, p, 'confirmed', kind='responsible')
-            db.put_assignment(sid, self.sound, 0, p, 'pending', kind='responsible')
-            row_combine = next(a for a in db.assignments_of(sid) if a['role'] == clean_key)
-            row_media = next(a for a in db.assignments_of(sid) if a['role'] == self.sound)
-
-            self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), self.sound, p))
-            self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), clean_key, p))
-            assignments._clear_provisional(db.get_schedule_by_id(sid), p, row_media['id'])
-            self.assertEqual(db.get_assignment(row_combine['id'])['status'], 'confirmed')
-
+        t = self.team
+        clean_key = db.add_role(t, '🧺', 'Поддержка', 1, key='support')
+        db.toggle_role_combine(t, clean_key)
+        p = db.add_person(t, 'Иван', None, [(self.sound, 'responsible')])
+        iso = (date.today() + timedelta(days=5)).isoformat()
+        sid = db.create_schedule(t, iso)
+        db.put_assignment(sid, clean_key, 0, p, 'confirmed')
+        db.put_assignment(sid, self.sound, 0, p, 'pending')
+        row_cleaning = next(a for a in db.assignments_of(sid) if a['role'] == clean_key)
+        row_media = next(a for a in db.assignments_of(sid) if a['role'] == self.sound)
+        self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), self.sound, p))
+        self.assertIsNone(assignments.busy_conflict(db.get_schedule_by_id(sid), clean_key, p, except_id=row_cleaning['id']))
+        assignments._clear_provisional(db.get_schedule_by_id(sid), p, row_media['id'])
+        self.assertEqual(db.get_assignment(row_cleaning['id'])['status'], 'confirmed')
 
 
 class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
@@ -205,7 +197,7 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
 
         await auto.create_due_schedules(self.team)
         near_sid = db.get_schedule(self.team, self.iso)['id']
-        self.assertEqual(db.get_schedule_by_id(near_sid)['status'], 'polling')
+        self.assertEqual(db.get_schedule_by_id(near_sid)['status'], 'published')
         far_rows = db.assignments_of(far_sid)
         self.assertEqual(len(far_rows), 1)
         self.assertEqual(far_rows[0]['status'], 'confirmed')
@@ -221,7 +213,7 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_publish_due_never_publishes_already_started_service(self):
         sid = scheduler.build_draft(self.team, self.iso)
-        with patch.object(auto, '_hours_left', return_value=-2):
+        with patch.object(auto.scheduler, 'service_started', return_value=True):
             self.assertEqual(await auto.publish_due(self.team), [])
         self.assertNotEqual(db.get_schedule_by_id(sid)['status'], 'published')
 
@@ -315,7 +307,7 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(c == '-1001' for c, _, _ in self.sent), 'новый пост вместо старого не создан')
 
     async def test_post_button_adopts_nick_row_without_tg_and_max_user_by_username(self):
-            clean_key = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
+            clean_key = db.add_role(self.team, '🧺', 'Поддержка', 1, key='support')
             db.toggle_role_combine(self.team, clean_key)
             nick_pid = db.add_person(self.team, 'Коля Ник', 'kolyanick', [(self.camera, 'responsible')])
             self.assertIsNone(db.get_person(nick_pid)['tg_id'])
@@ -326,10 +318,14 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Записал', reply)
 
             # Старая кнопка pub:clean: в ранее вышедшем посте ведёт на свободную combine-роль
-            clean_reply = await handle_schedule_callback('clean', sid, platform='max', username='kolyanick', full_name='Коля')
+            for row in db.assignments_of(sid):
+                if row['role'] == clean_key:
+                    db.vacate_assignment(row['id'])
+            cleaning_sid = sid
+            clean_reply = await handle_schedule_callback('clean', cleaning_sid, platform='max', username='kolyanick', full_name='Коля')
             self.assertIn('✅', clean_reply)
             self.assertEqual(db.get_person(nick_pid)['tg_id'], 777777)
-            combine_rows = [r for r in db.assignments_of(sid) if r['role'] == clean_key and r['person_id'] == nick_pid]
+            combine_rows = [r for r in db.assignments_of(cleaning_sid) if r['role'] == clean_key and r['person_id'] == nick_pid]
             self.assertTrue(combine_rows and combine_rows[0]['status'] == 'confirmed' and combine_rows[0]['kind'] == 'responsible')
 
 
@@ -360,16 +356,16 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_curator_combine_candidates_include_people_busy_on_main_roles(self):
             t = self.team
-            clean_key = db.add_role(t, '🧹', 'Доп. задачи', 2, key='extra')
+            clean_key = db.add_role(t, '🧺', 'Поддержка', 1, key='support')
             db.toggle_role_combine(t, clean_key)
-            db.add_person(t, 'Служит сегодня', None, [(self.sound, 'responsible')])
             sid = db.create_schedule(t, self.iso)
+            cleaning_sid = sid
             db.put_assignment(sid, self.sound, 0, self.a, 'confirmed')
 
-            cand = scheduler.manual_candidates(t, clean_key, 'responsible', self.iso, sid, 0)
+            cand = scheduler.manual_candidates(t, clean_key, 'responsible', self.iso, cleaning_sid, 0)
             cand_ids = {p['id'] for p, _ in cand}
-            self.assertIn(self.a, cand_ids, 'человек, занятый на основной роли, доступен для совмещаемой')
-            placed = db.place_person(sid, clean_key, 0, self.a, 'pending', kind='responsible')
+            self.assertIn(self.a, cand_ids, 'основной состав доступен для совмещаемой роли')
+            placed = db.place_person(cleaning_sid, clean_key, 0, self.a, 'pending')
             self.assertEqual(db.get_assignment(placed['id'])['person_id'], self.a)
 
 
@@ -419,7 +415,6 @@ class DatabaseIntegrityTests(DbPathTestCase):
             self.assertEqual(db.roles_for_team(db.create_team('Пустая')), [])
             worship = db.add_role(self.team, '🎤', 'Прославление', 1, key='worship')
             clean_key = db.add_role(self.team, '🧹', 'Уборка', 2, key='clean')
-            db.toggle_role_combine(self.team, clean_key)
             db.delete_role(self.team, worship)
             db.delete_role(self.team, clean_key)
             db.init()
@@ -453,9 +448,11 @@ class DatabaseIntegrityTests(DbPathTestCase):
 
         t2 = db.create_team('Другая')
         db.set_team_group(self.team, -100500, 'Группа')
-        db.set_team_group(t2, -100500, 'Группа')
-        self.assertIsNone(db.get_team(self.team)['group_chat_id'])
-        self.assertEqual(db.team_by_group(-100500)['id'], t2)
+        with self.assertRaises(ValueError):
+            db.set_team_group(t2, -100500, 'Группа')
+        self.assertEqual(db.get_team(self.team)['group_chat_id'], -100500)
+        self.assertIsNone(db.get_team(t2)['group_chat_id'])
+        self.assertEqual(db.team_by_group(-100500)['id'], self.team)
 
     def test_build_draft_keeps_asked_pending_ids(self):
         t = self.team
