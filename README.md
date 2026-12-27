@@ -43,13 +43,32 @@ ADMINS=111111111
 (бот из конструктора), его нужно снять, иначе Telegram не отдаст апдейты:
 
 ```bash
-set -a && . ./.env && set +a && curl -s "https://api.telegram.org/bot$BOT_TOKEN/deleteWebhook"
+python3 - <<'PY' | curl -s --config -
+from pathlib import Path
+for line in Path(".env").read_text(encoding="utf-8").splitlines():
+    if line.strip().startswith("BOT_TOKEN="):
+        tok = line.split("=", 1)[1].strip().strip("\"'")
+        print(f'url = "https://api.telegram.org/bot{tok}/deleteWebhook"\nrequest = "POST"')
+        break
+PY
 ```
 
-Запуск:
+Запуск (без исполнения `.env` как shell-кода):
 
 ```bash
-set -a && . ./.env && set +a && .venv/bin/python bot.py
+python3 - <<'PY'
+import os, runpy
+from pathlib import Path
+for line in Path(".env").read_text(encoding="utf-8").splitlines():
+    s = line.strip()
+    if s and not s.startswith("#") and "=" in s:
+        k, v = s.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("\"", "'"):
+            v = v[1:-1]
+        os.environ.setdefault(k.strip(), v)
+runpy.run_path("bot.py", run_name="__main__")
+PY
 ```
 
 Боевое развёртывание на Proxmox (LXC + systemd, Docker, бэкапы) —
@@ -126,7 +145,7 @@ set -a && . ./.env && set +a && .venv/bin/python bot.py
 
 - Нажал человек с открытым `pending` назначением — его предложенный слот сразу становится подтверждённым.
 - Нажал свободный человек — бот выбирает свободное место именно в расписании под этим постом и ставит `confirmed` только после явного отклика.
-- Если человека не было в ростере, бот заводит его по данным Telegram-аккаунта или привязывает `tg_id` к строке с тем же @ником. Личка боту не нужна — результат виден сразу в изменённом посте и во всплывающем ответе кнопки. В MAX кнопка тоже работает — человек сопоставляется с ростером по @нику или единственному точному имени.
+- Если человека не было в ростере, бот заводит его по данным Telegram-аккаунта или привязывает `tg_id` к строке с тем же @ником. Личка боту не нужна — результат виден сразу в изменённом посте и во всплывающем ответе кнопки. В MAX кнопка тоже работает, но только при опубликованном расписании и из зарегистрированного поста: человек сопоставляется строго по серверному `max_user_id` (`people.max_user_id`), по имени или @нику в MAX чужую карточку занять нельзя. Записи без привязанного `max_user_id` создаётся отдельная карточка под его MAX-аккаунтом.
 - Старые кнопки `pub:clean:` продолжают работать для произвольных совмещаемых ролей в том же расписании.
 
 Как работают ответы в личке:
