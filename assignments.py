@@ -1546,11 +1546,21 @@ def _attendance_summary(row) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def _attendance_used_people(row) -> set[int]:
+    target = db.role_by_key(row["team_id"], row["role"])
+    target_combine = bool(target and target.combine)
+    combine_keys = {r.key for r in db.roles_for_team(row["team_id"]) if r.combine}
+    used = set()
+    for a in db.assignments_of(row["schedule_id"]):
+        if not a["person_id"] or a["id"] == row["id"] or a["status"] not in {"pending", "confirmed"}:
+            continue
+        if a["role"] == row["role"] or (not target_combine and a["role"] not in combine_keys):
+            used.add(a["person_id"])
+    return used
+
+
 def _attendance_replacement_markup(row) -> InlineKeyboardMarkup:
-    used = {
-        a["person_id"] for a in db.assignments_of(row["schedule_id"])
-        if a["person_id"] and a["id"] != row["id"] and a["status"] in {"pending", "confirmed"}
-    }
+    used = _attendance_used_people(row)
     people = [
         p for p in db.all_people(row["team_id"])
         if p["active"] and p["id"] not in used and p["id"] != row["person_id"]
@@ -1630,9 +1640,13 @@ async def on_attendance_mark(cb: CallbackQuery):
         return
     status = "confirmed" if answer == "yes" else "declined"
     db.set_assignment_status(assignment_id, status)
-    db.add_signal("confirm" if answer == "yes" else "decline", row["person_id"], row["role"], row["date"])
-    if answer == "yes":
-        db.remove_decline(row["schedule_id"], row["person_id"], row["role"])
+    if row["person_id"] is not None:
+        db.add_signal("confirm" if answer == "yes" else "decline", row["person_id"], row["role"], row["date"])
+        if answer == "yes":
+            db.delete_signal("not_served", row["person_id"], row["role"], row["date"])
+            db.remove_decline(row["schedule_id"], row["person_id"], row["role"])
+        else:
+            db.add_signal("not_served", row["person_id"], row["role"], row["date"])
     await cb.answer("Отмечено")
     text, markup = _attendance_summary(db.get_assignment(assignment_id))
     await safe_edit(cb, text, markup)
@@ -1670,10 +1684,7 @@ async def on_attendance_person(cb: CallbackQuery):
     if not person or person["team_id"] != row["team_id"] or not person["active"]:
         await cb.answer("Этого человека нет в активном ростере", show_alert=True)
         return
-    if any(
-        a["person_id"] == person_id and a["id"] != assignment_id and a["status"] in {"pending", "confirmed"}
-        for a in db.assignments_of(row["schedule_id"])
-    ):
+    if person_id in _attendance_used_people(row):
         await cb.answer("Этот человек уже отмечен в другом месте", show_alert=True)
         return
     if row["person_id"]:
