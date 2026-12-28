@@ -270,6 +270,18 @@ class ServiceFlowAsyncTests(unittest.IsolatedAsyncioTestCase):
             warn_msgs = [t for c, t, _ in self.sent if 'не создаю дубль' in t]
             self.assertEqual(len(warn_msgs), 1)
 
+    async def test_published_schedule_without_registered_post_is_never_created_again(self):
+        for offset, action in enumerate((sync_published_schedule, assignments.publish_schedule), start=1):
+            iso = (date.fromisoformat(self.iso) + timedelta(days=offset)).isoformat()
+            sid = publish_service(self.team, iso)
+            db.put_assignment(sid, self.sound, 0, self.a, 'confirmed')
+            self.sent.clear()
+
+            await action(sid)
+
+            self.assertFalse(any(chat_id == '-1001' for chat_id, _, _ in self.sent))
+            self.assertEqual(db.published_posts(sid), [])
+
     async def test_schedule_is_not_published_to_max_mirror_channel(self):
         db.set_skill(self.b, self.camera, 'responsible')
         db.set_app_setting('max_channel_id', 'max-mirror-chan')

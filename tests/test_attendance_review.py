@@ -90,6 +90,20 @@ class AttendanceReviewTests(unittest.IsolatedAsyncioTestCase):
         await assignments.review_attendance(self.sid)
         self.assertEqual(len(self.sent), 2)
 
+    async def test_service_older_than_30_days_does_not_send_questions(self):
+        old_iso = (local_now().date() - timedelta(days=31)).isoformat()
+        old_sid = db.create_schedule(self.team, old_iso)
+        db.set_schedule_status(old_sid, 'published')
+        db.put_assignment(old_sid, self.sound, 0, self.pending, 'pending')
+        db.add_published_post(old_sid, 'tg', '-1001', '88')
+        self.sent.clear()
+
+        with patch.object(app.bot, 'edit_message_reply_markup', new=AsyncMock()) as edit_post:
+            self.assertEqual(await assignments.review_attendance(old_sid), 0)
+
+        self.assertEqual(self.sent, [])
+        edit_post.assert_awaited_once()
+
     async def test_role_curator_marks_served_and_foreign_user_cannot(self):
         foreign = FakeCallback(902, f'atm:{self.pending_id}:yes')
         foreign.message = FakeMessage(902, message_id=55)
@@ -270,7 +284,7 @@ class AttendanceReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row['person_id'], self.replacement)
         self.assertEqual(row['status'], 'confirmed')
 
-    async def test_sync_never_creates_post_while_explicit_publish_still_delivers(self):
+    async def test_sync_and_explicit_republish_never_create_post(self):
         db.set_setting(self.team, 'publish_chat', '-1001')
         future_iso = (local_now().date() + timedelta(days=7)).isoformat()
         sid = db.create_schedule(self.team, future_iso)
@@ -282,13 +296,13 @@ class AttendanceReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.published_posts(sid), [])
 
         self.assertTrue(await assignments.publish_schedule(sid))
-        self.assertTrue(any(cid == -1001 or str(cid) == '-1001' for cid, _, _ in self.sent))
-        self.assertEqual(len(db.published_posts(sid)), 1)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(db.published_posts(sid), [])
 
-    async def test_review_prompts_limited_to_recent_window_but_buttons_still_cleared(self):
+    async def test_review_prompts_stop_after_30_days_but_existing_post_can_be_edited(self):
         self.assertEqual(db.service_start_for(self.team, self.iso), '00:00')
         yesterday = (local_now().date() - timedelta(days=1)).isoformat()
-        old_iso = (local_now().date() - timedelta(days=10)).isoformat()
+        old_iso = (local_now().date() - timedelta(days=31)).isoformat()
         y_sid = db.create_schedule(self.team, yesterday)
         old_sid = db.create_schedule(self.team, old_iso)
         for sid in (y_sid, old_sid):

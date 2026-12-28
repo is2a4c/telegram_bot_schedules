@@ -258,14 +258,14 @@ class MaxPostHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(state.state)
         self.assertTrue(any('не везде' in text for text, _ in cb.message.answers))
 
-    async def test_edit_not_modified_and_not_found_paths(self):
+    async def test_edit_not_modified_and_not_found_never_republishes(self):
         draft = mx.empty_draft()
         mx.max_apply(draft, 'Текст https://youtu.be/abc123')
         draft.update(
             sent_max=True, sent_max_mid='mx-old',
             sent_tg=True, sent_tg_message_id=9, sent_tg_chat='-100123',
         )
-        state = FakeState({'maxpost': draft})
+        state = FakeState({'maxpost': draft}, state=mx.MaxPost.collecting.state)
         cb = FakeCallback(42, 'mx:go')
         not_modified = TelegramBadRequest(
             method=SimpleNamespace(), message='Bad Request: message is not modified')
@@ -285,8 +285,22 @@ class MaxPostHandlerTests(unittest.IsolatedAsyncioTestCase):
             patch.object(mx, 'show_teams_screen', new=AsyncMock()),
         ):
             await mx.cb_maxpost_publish(cb, state)
-        fresh_pub.assert_awaited_once()
-        self.assertTrue(any('Готово, опубликовал' in text for text, _ in cb.message.answers))
+        fresh_pub.assert_not_awaited()
+        self.assertIsNotNone(state.state)
+        self.assertTrue(any('не везде' in text for text, _ in cb.message.answers))
+
+    async def test_telegram_not_found_edit_never_republishes(self):
+        draft = mx.empty_draft()
+        mx.max_apply(draft, 'Текст https://youtu.be/abc123')
+        draft.update(sent_tg=True, sent_tg_message_id=9, sent_tg_chat='-100123')
+        error = TelegramBadRequest(method=SimpleNamespace(), message='Bad Request: message to edit not found')
+        with (
+            patch.object(app.bot, 'edit_message_text', new=AsyncMock(side_effect=error)),
+            patch.object(mx, 'publish_telegram', new=AsyncMock()) as fresh_tg,
+        ):
+            ok, _ = await mx._send_or_edit_tg(draft)
+        self.assertFalse(ok)
+        fresh_tg.assert_not_awaited()
 
     async def test_collecting_requires_rights_and_private_chat(self):
         draft = mx.empty_draft()
