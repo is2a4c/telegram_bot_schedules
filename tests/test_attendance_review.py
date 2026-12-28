@@ -241,6 +241,77 @@ class AttendanceReviewTests(unittest.IsolatedAsyncioTestCase):
         stats = db.monthly_stats(self.team, self.iso, self.iso)
         self.assertIn(trainee, {row['person_id'] for row in stats['not_served']})
 
+    async def test_attendance_buttons_on_untracked_past_schedule_never_post_to_group(self):
+        db.set_setting(self.team, 'publish_chat', '-1001')
+        past_iso = (local_now().date() - timedelta(days=64)).isoformat()
+        sid = db.create_schedule(self.team, past_iso)
+        db.set_schedule_status(sid, 'published')
+        db.put_assignment(sid, self.sound, 0, self.pending, 'pending')
+        aid = next(a['id'] for a in db.assignments_of(sid) if a['person_id'] == self.pending)
+
+        with patch.object(app.bot, 'edit_message_reply_markup', new=AsyncMock()), \
+                patch.object(app.bot, 'edit_message_text', new=AsyncMock()) as edit_post:
+            no = FakeCallback(901, f'atm:{aid}:no')
+            no.message = FakeMessage(901, message_id=55)
+            await assignments.on_attendance_mark(no)
+            choose = FakeCallback(901, f'atp:{aid}:{self.replacement}')
+            choose.message = FakeMessage(901, message_id=56)
+            await assignments.on_attendance_person(choose)
+            sched = db.get_schedule_by_id(sid)
+            self.assertIsNone(
+                await assignments._send_initial_tg_post(sched, '-1001', 'test')
+            )
+
+        self.assertEqual(self.sent, [])
+        edit_post.assert_not_awaited()
+        self.assertEqual(db.published_posts(sid), [])
+        self.assertIsNone(db.get_schedule_by_id(sid)['published_message_id'])
+        row = db.get_assignment(aid)
+        self.assertEqual(row['person_id'], self.replacement)
+        self.assertEqual(row['status'], 'confirmed')
+
+    async def test_sync_never_creates_post_while_explicit_publish_still_delivers(self):
+        db.set_setting(self.team, 'publish_chat', '-1001')
+        future_iso = (local_now().date() + timedelta(days=7)).isoformat()
+        sid = db.create_schedule(self.team, future_iso)
+        db.set_schedule_status(sid, 'published')
+        db.put_assignment(sid, self.sound, 0, self.pending, 'pending')
+
+        self.assertTrue(await assignments.sync_published_schedule(sid))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(db.published_posts(sid), [])
+
+        self.assertTrue(await assignments.publish_schedule(sid))
+        self.assertTrue(any(cid == -1001 or str(cid) == '-1001' for cid, _, _ in self.sent))
+        self.assertEqual(len(db.published_posts(sid)), 1)
+
+    async def test_review_prompts_limited_to_recent_window_but_buttons_still_cleared(self):
+        self.assertEqual(db.service_start_for(self.team, self.iso), '00:00')
+        yesterday = (local_now().date() - timedelta(days=1)).isoformat()
+        old_iso = (local_now().date() - timedelta(days=10)).isoformat()
+        y_sid = db.create_schedule(self.team, yesterday)
+        old_sid = db.create_schedule(self.team, old_iso)
+        for sid in (y_sid, old_sid):
+            db.set_schedule_status(sid, 'published')
+        db.put_assignment(y_sid, self.sound, 0, self.pending, 'pending')
+        db.put_assignment(old_sid, self.sound, 0, self.pending, 'pending')
+        db.add_published_post(y_sid, 'tg', '-1001', 555)
+        db.add_published_post(old_sid, 'tg', '-1001', 556)
+
+        with patch.object(app.bot, 'edit_message_reply_markup', new=AsyncMock()) as rm_buttons:
+            self.assertEqual(await assignments.review_attendance(y_sid), 2)
+            self.assertEqual({cid for cid, _, _ in self.sent}, {900, 901})
+            self.assertTrue(db.get_app_setting(f'attendance_prompt:{y_sid}:{self.sound}:901'))
+
+            self.sent.clear()
+            self.assertEqual(await assignments.review_attendance(old_sid), 0)
+            self.assertEqual(self.sent, [])
+            self.assertFalse(db.get_app_setting(f'attendance_prompt:{old_sid}:{self.sound}:901'))
+            self.assertTrue(
+                db.get_app_setting(f'attendance_post_buttons_removed:{old_sid}:tg:556')
+            )
+            self.assertEqual(rm_buttons.await_count, 2)
+
     async def test_participant_cannot_confirm_after_start(self):
         cb = FakeCallback(501, f'ans:{self.pending_id}:yes')
         cb.message = FakeMessage(501, message_id=55)

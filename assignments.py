@@ -1523,6 +1523,16 @@ def _attendance_button(row) -> InlineKeyboardButton:
     )
 
 
+ATTENDANCE_PROMPT_MAX_AGE_HOURS = 48
+
+
+def _attendance_prompt_due(sched) -> bool:
+    start = db.service_start_for(sched["team_id"], sched["date"]) or "00:00"
+    started_at = datetime.fromisoformat(f"{sched['date']}T{start}")
+    age = local_now() - started_at
+    return timedelta(0) <= age <= timedelta(hours=ATTENDANCE_PROMPT_MAX_AGE_HOURS)
+
+
 def _attendance_retry_due(key: str) -> bool:
     previous = db.get_app_setting(key)
     if previous == "1":
@@ -1537,7 +1547,7 @@ def _attendance_retry_due(key: str) -> bool:
 
 
 async def review_attendance(schedule_id: int) -> int:
-    """После начала спросить кураторов только о неподтверждённых; участникам не пишем."""
+    """В первые 48 часов после начала спросить кураторов о неподтверждённых; участникам не пишем."""
     sched = db.get_schedule_by_id(schedule_id)
     if not sched or sched["status"] != "published" or not scheduler.service_started(sched["team_id"], sched["date"]):
         return 0
@@ -1573,7 +1583,7 @@ async def review_attendance(schedule_id: int) -> int:
             except Exception as e:
                 log.debug("кнопки MAX начавшегося расписания ещё не сняты: %s", e)
         db.set_app_setting(post_key, "1" if cleared else local_now().isoformat(timespec="seconds"))
-    if not sending_allowed():
+    if not sending_allowed() or not _attendance_prompt_due(sched):
         return 0
     sent = 0
     for role, pending in pending_by_role.items():
@@ -1779,6 +1789,9 @@ def _max_client():
 
 
 async def _send_initial_tg_post(sched, chat: str, text: str) -> Optional[object]:
+    if scheduler.service_started(sched["team_id"], sched["date"]):
+        log.warning("не создаю первичный пост для уже начавшегося расписания %s (%s)", sched["id"], sched["date"])
+        return None
     try:
         return await bot.send_message(
             chat, text, parse_mode="HTML",
@@ -1922,7 +1935,7 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
             ok = True
         all_ok = all_ok and ok
 
-    if primary_chat and str(primary_chat) not in existing_tg_chats:
+    if ensure_new_destinations and primary_chat and str(primary_chat) not in existing_tg_chats:
         msg = await _send_initial_tg_post(sched, primary_chat, html_text)
         if msg is not None:
             db.add_published_post(schedule_id, "tg", str(primary_chat), str(msg.message_id))
