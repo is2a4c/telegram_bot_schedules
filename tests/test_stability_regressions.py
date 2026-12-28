@@ -12,8 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
 
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 
+import access
 import assignments
 import db
 from fakes import FakeCallback, FakeMessage
@@ -77,6 +78,20 @@ class StabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         message.edit_text = AsyncMock(side_effect=TelegramNetworkError(method=SimpleNamespace(), message='timeout'))
         with patch('assignments.send_with_retry', new=AsyncMock()) as send:
             self.assertFalse(await assignments._safe_edit_message(message, 'Готово'))
+            send.assert_not_awaited()
+
+    async def test_missing_message_edit_never_sends_fallback(self):
+        error = TelegramBadRequest(method=SimpleNamespace(), message='Bad Request: message to edit not found')
+        message = FakeMessage(501, message_id=10)
+        message.edit_text = AsyncMock(side_effect=error)
+        with patch('assignments.send_with_retry', new=AsyncMock()) as send:
+            self.assertFalse(await assignments._safe_edit_message(message, 'Готово'))
+            send.assert_not_awaited()
+
+        callback = FakeCallback(501, 'menu')
+        callback.message = message
+        with patch.object(access.bot, 'send_message', new=AsyncMock()) as send:
+            self.assertFalse(await access.safe_edit(callback, 'Экран'))
             send.assert_not_awaited()
 
     async def test_trainee_decline_is_not_a_responsible_absence(self):

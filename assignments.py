@@ -8,7 +8,7 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from aiogram import F, Router
@@ -76,27 +76,15 @@ async def _safe_edit_message(message, text: str, reply_markup=None) -> bool:
         await message.edit_text(text, reply_markup=reply_markup)
         return True
     except TelegramBadRequest as e:
-        low = str(e).lower()
-        if "not modified" in low:
+        if "not modified" in str(e).lower():
             return True
-        log.warning("не смог отредактировать сообщение ответа: %s", e)
-        if not any(part in low for part in ("not found", "can't be edited", "message to edit")):
-            return False
+        log.warning("не смог отредактировать сообщение ответа; новое НЕ создаю: %s", e)
+        return False
     except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as e:
-        # Таймаут не доказывает, что правка не применилась: новое сообщение было бы дублем.
         log.warning("сбой сети при редактировании сообщения ответа: %s", e)
         return False
     except Exception as e:
         log.warning("сбой при редактировании сообщения ответа: %s", e)
-        return False
-    chat_id = getattr(getattr(message, "chat", None), "id", None) or getattr(message, "_chat_id", None)
-    if chat_id is None:
-        return False
-    try:
-        await send_with_retry(chat_id, text, reply_markup=reply_markup)
-        return True
-    except Exception as e:
-        log.warning("не смог отправить резервное подтверждение в чат %s: %s", chat_id, e)
         return False
 
 
@@ -1523,14 +1511,12 @@ def _attendance_button(row) -> InlineKeyboardButton:
     )
 
 
-ATTENDANCE_PROMPT_MAX_AGE_HOURS = 48
+ATTENDANCE_PROMPT_MAX_AGE_DAYS = 30
 
 
 def _attendance_prompt_due(sched) -> bool:
-    start = db.service_start_for(sched["team_id"], sched["date"]) or "00:00"
-    started_at = datetime.fromisoformat(f"{sched['date']}T{start}")
-    age = local_now() - started_at
-    return timedelta(0) <= age <= timedelta(hours=ATTENDANCE_PROMPT_MAX_AGE_HOURS)
+    cutoff = local_now().date() - timedelta(days=ATTENDANCE_PROMPT_MAX_AGE_DAYS)
+    return date.fromisoformat(sched["date"]) >= cutoff
 
 
 def _attendance_retry_due(key: str) -> bool:
@@ -1547,7 +1533,7 @@ def _attendance_retry_due(key: str) -> bool:
 
 
 async def review_attendance(schedule_id: int) -> int:
-    """В первые 48 часов после начала спросить кураторов о неподтверждённых; участникам не пишем."""
+    """До 30 дней спросить кураторов о неподтверждённых; участникам не пишем."""
     sched = db.get_schedule_by_id(schedule_id)
     if not sched or sched["status"] != "published" or not scheduler.service_started(sched["team_id"], sched["date"]):
         return 0
@@ -1820,7 +1806,7 @@ async def _publish_schedule(schedule_id: int, notify_missing: bool) -> bool:
     if not sched or scheduler.service_started(sched["team_id"], sched["date"]):
         return False
     if sched["status"] == "published":
-        return await _sync_published_schedule_core(schedule_id, ensure_new_destinations=True)
+        return await _sync_published_schedule_core(schedule_id)
 
     before_rows = db.assignments_of(schedule_id)
     if not before_rows:
@@ -1896,8 +1882,8 @@ async def sync_published_schedule(schedule_id: int) -> bool:
     return ok
 
 
-async def _sync_published_schedule_core(schedule_id: int, ensure_new_destinations: bool = False) -> bool:
-    ok, sched, old, new = await _sync_published_schedule_core_return(schedule_id, ensure_new_destinations)
+async def _sync_published_schedule_core(schedule_id: int) -> bool:
+    ok, sched, old, new = await _sync_published_schedule_core_return(schedule_id)
     if (ok and sched and old is not None and new is not None and old != new
             and not scheduler.service_started(sched["team_id"], sched["date"])):
         try:
@@ -1907,7 +1893,7 @@ async def _sync_published_schedule_core(schedule_id: int, ensure_new_destination
     return ok
 
 
-async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_destinations: bool = False) -> tuple:
+async def _sync_published_schedule_core_return(schedule_id: int) -> tuple:
     sched = db.get_schedule_by_id(schedule_id)
     if not sched or sched["status"] != "published":
         return False, None, None, None
@@ -1917,9 +1903,6 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
     text = new.get("rendered_text") or scheduler.render(schedule_id, draft=False)
     html_text = new.get("rendered_html") or scheduler.render(schedule_id, draft=False, mentions=True)
     posts = db.published_posts(schedule_id)
-    primary_chat = sched["published_chat_id"] or db.get_setting(sched["team_id"], "publish_chat")
-    existing_tg_chats = {p["chat_id"] for p in posts if p["platform"] == "tg"}
-
     changed = new != old
     all_ok = True
     for post in posts:
@@ -1934,13 +1917,6 @@ async def _sync_published_schedule_core_return(schedule_id: int, ensure_new_dest
         else:
             ok = True
         all_ok = all_ok and ok
-
-    if ensure_new_destinations and primary_chat and str(primary_chat) not in existing_tg_chats:
-        msg = await _send_initial_tg_post(sched, primary_chat, html_text)
-        if msg is not None:
-            db.add_published_post(schedule_id, "tg", str(primary_chat), str(msg.message_id))
-            if not sched["published_message_id"]:
-                db.save_publication(schedule_id, str(primary_chat), msg.message_id, sched["published_snapshot"] or "{}")
 
     # Канал max_channel_id предназначен для зеркала и постов редакторов, расписания туда не создаются.
     db.update_published_snapshot(schedule_id, json.dumps(new, ensure_ascii=False))

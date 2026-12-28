@@ -83,17 +83,9 @@ async def safe_edit(cb: CallbackQuery, text: str, reply_markup=None) -> bool:
         await msg.edit_text(text, reply_markup=reply_markup)
         return True
     except TelegramBadRequest as e:
-        low = str(e).lower()
-        if "not modified" in low:
+        if "not modified" in str(e).lower():
             return True
-        if any(part in low for part in ("not found", "can't be edited", "message to edit")):
-            try:
-                await bot.send_message(cb.from_user.id, text, reply_markup=reply_markup)
-                return True
-            except Exception as send_err:
-                log.warning("не смог отправить новый экран %s: %s", cb.from_user.id, send_err)
-                return False
-        log.warning("не смог отредактировать экран: %s", e)
+        log.warning("не смог отредактировать экран; новый НЕ создаю: %s", e)
         return False
     except (TelegramNetworkError, TelegramServerError) as e:
         log.warning("сбой сети при отрисовке экрана: %s", e)

@@ -211,14 +211,6 @@ async def publish_telegram(chat_id, draft: dict):
             chat_id, full[:4096], reply_markup=markup, parse_mode=None)
 
 
-def _is_not_found_error(error: Exception) -> bool:
-    msg = str(error).lower()
-    return any(token in msg for token in (
-        "not found", "message_not_found", "message to edit not found", "404",
-        "не найден", "deleted",
-    ))
-
-
 async def _clear_keep_team(state: FSMContext) -> None:
     data = await state.get_data()
     team_id = data.get("team_id")
@@ -245,7 +237,6 @@ async def _send_or_edit_max(draft: dict) -> tuple[bool, str]:
     links = draft.get("links") or {}
     text = draft.get("text") or "Трансляция"
     mid = str(draft.get("sent_max_mid") or "")
-    resent = False
     if mid:
         client = max_post.MaxClient(MAX_BOT_TOKEN, MAX_API_URL, MAX_CA_FILE)
         buttons = max_post.keyboard(links)["payload"]["buttons"] if links else []
@@ -263,11 +254,8 @@ async def _send_or_edit_max(draft: dict) -> tuple[bool, str]:
         except Exception as error:
             if "not modified" in str(error).lower():
                 return True, "MAX ✅ (без изменений)"
-            if not _is_not_found_error(error):
-                log.exception("MAX: не удалось отредактировать пост %s", mid)
-                return False, f"MAX ❌ {error}"
-            log.warning("MAX: старый пост %s недоступен для правки, публикую заново: %s", mid, error)
-            resent = True
+            log.exception("MAX: не удалось отредактировать пост %s; новый НЕ создаю", mid)
+            return False, f"MAX ❌ {error}"
 
     image, filename, content_type = await _draft_image(draft)
     payload, mode = await max_post.publish(
@@ -286,14 +274,12 @@ async def _send_or_edit_max(draft: dict) -> tuple[bool, str]:
             mirror.ignore("max", sent_mid)
     except Exception as error:
         log.warning("MAX: пост отправлен, но не удалось записать mirror_map: %s", error)
-    suffix = " — обновил пост заново" if resent else ""
-    return True, f"MAX ✅ ({mode}){suffix}"
+    return True, f"MAX ✅ ({mode})"
 
 
 async def _send_or_edit_tg(draft: dict) -> tuple[bool, str]:
     chat = _as_chat_id(draft.get("sent_tg_chat") or tg_post_channel())
     msg_id = draft.get("sent_tg_message_id")
-    resent = False
     if msg_id:
         markup = telegram_markup(draft.get("links") or {})
         text = draft.get("text") or ""
@@ -312,11 +298,8 @@ async def _send_or_edit_tg(draft: dict) -> tuple[bool, str]:
         except Exception as error:
             if "not modified" in str(error).lower():
                 return True, "Telegram ✅ (без изменений)"
-            if not _is_not_found_error(error):
-                log.exception("Telegram: не удалось отредактировать пост %s", msg_id)
-                return False, f"Telegram ❌ {error}"
-            log.warning("Telegram: пост %s недоступен для правки, публикую заново: %s", msg_id, error)
-            resent = True
+            log.exception("Telegram: не удалось отредактировать пост %s; новый НЕ создаю", msg_id)
+            return False, f"Telegram ❌ {error}"
 
     tg_chat = tg_post_channel()
     sent = await publish_telegram(tg_chat, draft)
@@ -329,8 +312,7 @@ async def _send_or_edit_tg(draft: dict) -> tuple[bool, str]:
             mirror.ignore("tg", mirror.tg_post_key(tg_chat, sent_id))
     except Exception as error:
         log.warning("TG: пост отправлен, но не удалось записать mirror_map: %s", error)
-    suffix = " (обновил пост заново)" if resent else ""
-    return True, f"Telegram ✅{suffix}"
+    return True, "Telegram ✅"
 
 
 async def _check_collecting(message: Message, state: FSMContext) -> bool:
