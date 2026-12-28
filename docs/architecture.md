@@ -1,7 +1,8 @@
 # Устройство проекта
 
 Техническая карта для разработчиков и агентов. Пользовательские сценарии —
-в [README.md](../README.md), команды проверок и соглашения — в
+в [README.md](../README.md), справочник по каждому модулю — в
+[modules/README.md](modules/README.md), команды проверок и соглашения — в
 [development.md](development.md), эксплуатация — в
 [deploy/README.md](../deploy/README.md).
 
@@ -31,25 +32,28 @@ handlers/* или assignments.py: aiogram-роутер
 
 ## Модули
 
+Нажатие на имя файла ведёт на подробную страницу модуля в [modules/](modules/README.md).
+
 | Файл | Ответственность |
 |---|---|
-| `bot.py` | точка входа: регистрация роутеров, `main()`, heartbeat и фоновый цикл автопилота |
-| `app.py` | единственные экземпляры `Bot`, `Dispatcher`, `AiohttpSession`, `PERSON_KEYBOARD`, `BOT_USERNAME` |
-| `access.py` | права (`can_*`, `role_scope`), HTML-экранирование, `require_team` и `require_schedule_team` |
-| `notifier.py` | отправка сообщений кураторам и участникам без бизнес-правил |
-| `assignments.py` | личные вопросы и предложения (`polls`), быстрые ответы, отмена `confirmed`, кнопки поста (`pub:join:`/`pub:clean:`), `publish_schedule()`, `sync_published_schedule()` и `sync_service_sheet()` |
-| `handlers/` | aiogram-роутеры экранов: `schedules`, `people`, `teams`, `autopilot`, `common`, `maxpost` |
-| `config.py` | чтение env, таймауты, параметры обучения, `DEFAULT_ROLES` только для старта и миграций |
-| `db.py` | схема SQLite, идемпотентные миграции, SQL-запросы и транзакции |
-| `scheduler.py` | min-cost max-flow распределение слотов, ранжирование кандидатов, текст расписания |
-| `auto.py` | автопилот (всегда включён): только ближайшее служение, автопубликация, реконсиляция поста и месячные отчёты |
-| `notifications.py` | `local_now()` — единое текущее время в `NOTIFICATION_TIMEZONE`, и дневное окно отправок |
-| `keyboards.py` | inline- и reply-клавиатуры без бизнес-логики |
-| `max_post.py` | MAX Bot API и публикация поста о трансляции в Telegram и MAX |
-| `mirror.py` | двустороннее зеркало каналов, защита от петли, MAX webhook/long polling |
-| `seed.py`, `import_history.py` | разовая загрузка людей и импорт истории |
+| [bot.py](modules/bot.md) | точка входа: регистрация роутеров, `main()`, heartbeat и фоновый цикл автопилота |
+| [app.py](modules/app.md) | единственные экземпляры `Bot`, `Dispatcher`, `AiohttpSession`, `PERSON_KEYBOARD`, `BOT_USERNAME` |
+| [access.py](modules/access.md) | права (`can_*`, `role_scope`), HTML-экранирование, `require_team` и `require_schedule_team` |
+| [notifier.py](modules/notifier.md) | отправка сообщений кураторам и участникам без бизнес-правил |
+| [assignments.py](modules/assignments.md) | личные вопросы и предложения (`polls`), быстрые ответы, отмена `confirmed`, кнопки поста (`pub:join:`/`pub:clean:`), `publish_schedule()`, `sync_published_schedule()` и `sync_service_sheet()` |
+| [handlers/](modules/handlers.md) | aiogram-роутеры экранов: [schedules](modules/handlers-schedules.md), [people](modules/handlers-people.md), [teams](modules/handlers-teams.md), [autopilot](modules/handlers-autopilot.md), [common](modules/handlers-common.md), [maxpost](modules/handlers-maxpost.md) |
+| [config.py](modules/config.md) | чтение env, таймауты, параметры обучения, `DEFAULT_ROLES` только для старта и миграций |
+| [db.py](modules/db.md) | схема SQLite, идемпотентные миграции, SQL-запросы и транзакции |
+| [scheduler.py](modules/scheduler.md) | min-cost max-flow распределение слотов, ранжирование кандидатов, текст расписания |
+| [auto.py](modules/auto.md) | автопилот (всегда включён): только ближайшее служение, автопубликация, реконсиляция поста и месячные отчёты |
+| [notifications.py](modules/notifications.md) | `local_now()` — единое текущее время в `NOTIFICATION_TIMEZONE`, и дневное окно отправок |
+| [keyboards.py](modules/keyboards.md) | inline- и reply-клавиатуры без бизнес-логики |
+| [max_post.py](modules/max_post.md) | клиент MAX Bot API и публикация поста о трансляции в Telegram и MAX |
+| [mirror.py](modules/mirror.md) | двустороннее зеркало каналов, защита от петли, MAX webhook/long polling |
+| [seed.py](modules/seed.md), [import_history.py](modules/import_history.md) | разовая загрузка людей и импорт истории |
+| [docker_entrypoint.py](modules/docker_entrypoint.md) | владелец тома `/data` и сброс привилегий до uid 10001 в Docker |
 | `tests/` | изолированные тесты `unittest`; Telegram и MAX мокируются |
-| `deploy/` | systemd, бэкапы, watchdog, сетевые утилиты, Xray и обновление сервера |
+| [deploy/](../deploy/README.md) | systemd, бэкапы, watchdog, сетевые утилиты, Xray и обновление сервера |
 
 ## Команды и доступ
 
@@ -142,8 +146,11 @@ handlers/* или assignments.py: aiogram-роутер
 **Публикация и синхронизация во всех источниках.** `publish_schedule()` под `_publish_lock` при необходимости
 вызывает `build_draft()` только для совсем несобранного расписания, спрашивает всех `pending` через
 `ask_everyone()`, не меняет их статус и не блокирует пост вакансиями.
-Пост ставится в единый чат `teams.group_chat_id` и MAX-канал (если настроены) и регистрируется в
-`published_posts`. TG-версия содержит HTML-упоминания `tg://user?id=...`, MAX и внутренние карточки — обычный текст.
+Пост ставится только в единый Telegram-чат команды `teams.group_chat_id` (читается через
+`get_setting(team_id, "publish_chat")`, для форума учитывается `publish_thread_id`) и регистрируется
+в `published_posts`. Новые посты расписания в MAX не создаются: `MaxClient` правит только уже
+зарегистрированные MAX-копии из `published_posts`. TG-версия содержит HTML-упоминания
+`tg://user?id=...`, MAX и внутренние карточки — обычный текст.
 Отправки и ретраи 429 выполняются через `notifier.send_with_retry` и лимитер/ретраи `MaxClient`.
 
 **Итоги.** `service_started()` блокирует изменения плана, старые ответы и запись по кнопке. `review_attendance()`
