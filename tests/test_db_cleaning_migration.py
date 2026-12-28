@@ -44,7 +44,7 @@ def _make_old_db(path: str, group_chat_id=None, group_chat_title=None):
             INSERT INTO people (id, team_id, name, tg_id) VALUES
                 (1, 1, 'Аня', 101), (2, 1, 'Боря', 102), (3, 1, 'Вера', 103);
             CREATE TABLE skills (
-                person_id INTEGER NOT NULL, role TEXT NOT NULL,
+                person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE, role TEXT NOT NULL,
                 mastery TEXT NOT NULL DEFAULT 'responsible',
                 PRIMARY KEY (person_id, role));
             INSERT INTO skills (person_id, role, mastery) VALUES
@@ -184,6 +184,36 @@ class CleaningMigrationTests(unittest.TestCase):
         snapshot_before = self._snapshot_counts()
         db.init()
         self.assertEqual(self._snapshot_counts(), snapshot_before)
+
+    def test_legacy_people_follow_team_cascade(self):
+        _make_old_db(self.db_path)
+        with closing(sqlite3.connect(self.db_path)) as c, c:
+            c.execute('ALTER TABLE people ADD COLUMN max_user_id TEXT')
+            c.execute(
+                "UPDATE people SET username = 'anya', max_user_id = 'max-1', active = 0, "
+                "keyboard_sent = 1, created_at = '2025-12-01' WHERE id = 1"
+            )
+            c.execute("INSERT INTO teams (id, name, created_at) VALUES (2, 'Удалённая', '2026-01-01')")
+            c.execute("INSERT INTO people (id, team_id, name, tg_id) VALUES (4, 2, 'Остаток', 104)")
+            c.execute("INSERT INTO skills (person_id, role) VALUES (4, 'sound')")
+            c.execute('DELETE FROM teams WHERE id = 2')
+        db.init()
+        self.assertIsNone(db.get_person(4))
+        self.assertEqual(db.skills_of(4), [])
+        original = db.get_person(1)
+        self.assertEqual(original['username'], 'anya')
+        self.assertEqual(original['max_user_id'], 'max-1')
+        self.assertEqual(original['active'], 0)
+        self.assertEqual(original['keyboard_sent'], 1)
+        self.assertEqual(original['created_at'], '2025-12-01')
+
+        team = db.create_team('Удаляемая')
+        person = db.add_person(team, 'Временный', None, [('sound', 'responsible')])
+        db.delete_team(team)
+
+        self.assertIsNone(db.get_person(person))
+        self.assertEqual(db.skills_of(person), [])
+        self.assertIsNotNone(db.get_person(1))
 
     def _make_pr_cleaning_db(self):
         _make_old_db(self.db_path)

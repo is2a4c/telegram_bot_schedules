@@ -295,6 +295,7 @@ def init():
         if "combine" not in role_cols:
             c.execute("ALTER TABLE roles ADD COLUMN combine INTEGER NOT NULL DEFAULT 0")
     _migrate_to_teams()
+    _ensure_people_team_fk()
     # Новые колонки добавляем после _migrate_to_teams(): иначе _rebuild_schedules
     # пересоздаёт старую таблицу без team_id и теряет эти колонки до перезапуска.
     with conn() as c:
@@ -737,6 +738,47 @@ def _dedupe_schedules_by_date(c, team_expr: str):
                  old["published_snapshot"], old["sheet_chat_id"], old["sheet_message_id"], keep["id"]),
             )
             c.execute("DELETE FROM schedules WHERE id = ?", (old["id"],))
+
+
+def _ensure_people_team_fk() -> None:
+    """Восстановить каскад у старых people, где team_id добавлен простым ALTER TABLE."""
+    with conn() as c:
+        foreign_keys = c.execute("PRAGMA foreign_key_list(people)").fetchall()
+        if any(
+            fk["table"] == "teams" and fk["from"] == "team_id" and fk["on_delete"] == "CASCADE"
+            for fk in foreign_keys
+        ):
+            return
+        orphan_people = "SELECT id FROM people WHERE team_id NOT IN (SELECT id FROM teams)"
+        c.execute(
+            f"""DELETE FROM deferred_questions WHERE person_id IN ({orphan_people})
+                   OR assignment_id IN (
+                       SELECT id FROM assignments WHERE person_id IN ({orphan_people})
+                   )"""
+        )
+        c.execute(f"UPDATE assignments SET person_id = NULL WHERE person_id IN ({orphan_people})")
+        c.execute(f"DELETE FROM people WHERE id IN ({orphan_people})")
+
+    columns = (
+        "id", "team_id", "name", "username", "tg_id", "max_user_id",
+        "active", "keyboard_sent", "created_at",
+    )
+    ddl = """
+        CREATE TABLE people (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            username TEXT,
+            tg_id INTEGER UNIQUE,
+            max_user_id TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            keyboard_sent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT
+        )
+    """
+    with _rebuild_conn() as c:
+        _rebuild_table(c, "people", ddl, ", ".join(columns), ", ".join(columns))
+    _check_foreign_keys()
 
 
 def _rebuild_schedules(team_id: Optional[int] = None):
