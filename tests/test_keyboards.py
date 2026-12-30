@@ -11,6 +11,7 @@ os.environ['BOT_TOKEN'] = '123456:TEST_TOKEN'
 
 import db
 import keyboards
+from notifications import local_now
 
 
 def callbacks(markup):
@@ -187,12 +188,13 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(markup.inline_keyboard[-1][0].callback_data, f'tm:{self.team}:cat:team')
 
     def test_service_time_menu_marks_days_and_clear_button(self):
-        db.set_service_start(self.team, 2, '18:30')
+        wd = next(d for d in (2, 6) if d != local_now().weekday())
+        db.set_service_start(self.team, wd, '18:30')
         markup = keyboards.service_time_menu(
             self.team, db.service_start_times(self.team), db.service_days(self.team)
         )
         texts = button_texts(markup)
-        self.assertIn('• Ср · 18:30', texts)
+        self.assertIn(f'• {keyboards.WEEKDAYS[wd]} · 18:30', texts)
         self.assertIn('  Пн · —', texts)
         self.assertIn('🗑 Убрать все дни', texts)
         self.assertEqual(callbacks(keyboards.service_time_menu(

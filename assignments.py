@@ -488,7 +488,8 @@ async def escalate_silent_assignments(
         await notify_team(
             a["team_id"],
             f"⚠️ {esc(a['name'])} молчит более {ASSIGNMENT_SILENCE_HOURS:g} ч. "
-            f"на {scheduler.human_date(a['date'])} — роль "
+            f"на {scheduler.human_date(a['date'])} — "
+            f"{'стажёр' if a['kind'] == 'trainee' else 'ответственный'} роли "
             f"«{esc(scheduler.role_display(a['team_id'], a['role']))}». "
             "Можно предложить роль другим:",
             markup=kb.offer_candidates(
@@ -697,9 +698,14 @@ async def _ask_next_replacement(
             kind=kind, reserved=False, source="auto",
         )
         if await ask_person(slot_id):
+            search_text = (
+                f"🌱 Ищу стажёра на «{esc(title)}» {human}: спрашиваю {esc(person['name'])}."
+                if kind == "trainee" else
+                f"🔄 Ищу ответственного на «{esc(title)}» {human}: спрашиваю {esc(person['name'])}."
+            )
             await notify_team(
                 sched["team_id"],
-                f"🔄 Ищу замену на «{esc(title)}» {human}: спрашиваю {esc(person['name'])}.",
+                search_text,
                 role=role_key,
             )
             await sync_published_schedule(schedule_id)
@@ -714,10 +720,29 @@ async def _ask_next_replacement(
     db.vacate_assignment(slot_id)
     await sync_published_schedule(schedule_id)
     await sync_service_sheet(schedule_id)
+    if kind == "trainee":
+        await notify_team(
+            sched["team_id"],
+            f"🌱 Стажёра на «{esc(title)}» {human} больше некого спросить автоматически — "
+            "можно оставить без стажёра или добавить вручную в карточке расписания.",
+            markup=kb.open_schedule(sched["team_id"], sched["date"]),
+            role=role_key,
+        )
+        return False
+    trainees = [
+        a["name"] for a in db.assignments_of(schedule_id)
+        if a["role"] == role_key and a["kind"] == "trainee"
+        and a["person_id"] and a["status"] in {"pending", "confirmed"} and a["name"]
+    ]
+    trainee_note = (
+        f" Стажёр на эту роль уже есть ({', '.join(esc(n) for n in trainees)}) — "
+        "но место ответственного это не закрывает."
+        if trainees else ""
+    )
     await notify_team(
         sched["team_id"],
-        f"🚨 На «{esc(title)}» {human} больше некого спросить автоматически. "
-        "Можно поставить любого свободного человека в карточке расписания.",
+        f"🚨 На «{esc(title)}» {human} больше некого спросить автоматически на место ответственного. "
+        "Можно поставить любого свободного человека в карточке расписания." + trainee_note,
         markup=kb.open_schedule(sched["team_id"], sched["date"]),
         role=role_key,
     )
@@ -782,9 +807,16 @@ async def _run_confirm_tasks(assignment_id: int, cleared: list, retire_polls: li
     await sync_published_schedule(schedule_id)
     await sync_service_sheet(schedule_id)
     title = _question_title(fresh)
+    human = scheduler.human_date(fresh["date"])
+    if fresh["kind"] == "trainee":
+        confirm_text = f"🌱 {esc(fresh['name'])} подтвердил(а) «{esc(title)}» (стажёр) на {human}."
+        if scheduler.open_slots(schedule_id, fresh["role"]):
+            confirm_text += " Ответственный на эту роль пока не подтверждён."
+    else:
+        confirm_text = f"✅ {esc(fresh['name'])} подтвердил(а) «{esc(title)}» (ответственный) на {human}."
     await notify_team(
         fresh["team_id"],
-        f"✅ {esc(fresh['name'])} подтвердил(а) «{esc(title)}» на {scheduler.human_date(fresh['date'])}.",
+        confirm_text,
         role=fresh["role"],
     )
     if fresh["kind"] == "responsible":
@@ -793,10 +825,11 @@ async def _run_confirm_tasks(assignment_id: int, cleared: list, retire_polls: li
         await _ask_ready_trainees(schedule_id)
     for old in cleared:
         old_title = _role_title(old["team_id"], old["role"])
+        old_kind_note = " (стажёр)" if old["kind"] == "trainee" else " (ответственный)"
         await notify_team(
             old["team_id"],
             f"↩️ {esc(fresh['name'])} подтвердил(а) другую роль — освободилось место "
-            f"«{esc(old_title)}». Ищу замену.",
+            f"«{esc(old_title)}»{old_kind_note}. Ищу замену.",
             role=old["role"],
         )
         await ask_next_replacement(old["schedule_id"], old["role"], old["slot"], old["kind"])
@@ -823,12 +856,16 @@ async def _run_decline_tasks(a: dict, poll: Optional[dict], skip_message_id: Opt
     await sync_published_schedule(schedule_id)
     await sync_service_sheet(schedule_id)
     title = _question_title(a)
+    human = scheduler.human_date(a["date"])
     if a["kind"] == "responsible":
-        await notify_team(
-            a["team_id"],
-            f"🔄 {esc(a['name'])} не может на «{esc(title)}» ({scheduler.human_date(a['date'])}). Ищу замену.",
-            role=a["role"],
-        )
+        decline_text = f"🔄 {esc(a['name'])} не может как ответственный на «{esc(title)}» ({human}). Ищу замену."
+    else:
+        decline_text = f"🌱 {esc(a['name'])} не может как стажёр на «{esc(title)}» ({human}). Ищу другого стажёра."
+    await notify_team(
+        a["team_id"],
+        decline_text,
+        role=a["role"],
+    )
     await ask_next_replacement(
         schedule_id, a["role"], a["slot"], a["kind"],
         exclude_person_id=a["person_id"] if a["kind"] == "trainee" else None,
@@ -1062,8 +1099,9 @@ async def on_poll_answer(cb: CallbackQuery):
                     if affected:
                         await notify_team(
                             sched["team_id"],
-                            f"🔄 {esc(poll_d['name'])} не может «{esc(_role_title(poll_d['team_id'], poll_d['role']))}» "
-                            f"на {scheduler.human_date(poll_d['date'])}.",
+                            f"🔄 {esc(poll_d['name'])} не может как ответственный "
+                            f"на «{esc(_role_title(poll_d['team_id'], poll_d['role']))}» "
+                            f"({scheduler.human_date(poll_d['date'])}).",
                             role=poll_d["role"],
                         )
                         if poll_d["kind"] == "responsible":
@@ -1358,7 +1396,10 @@ def _media_join_db(sched, person: dict, human: str) -> tuple[str, Optional[dict]
         "name": person["name"], "team_id": team_id, "human": human, "already": False,
         "aid": aid, "old_dm_mid": a_now["message_id"] if a_now else None, "closed_polls": placed.get("closed_polls", []),
         "title": role_title, "kind_note": kind_note,
-        "curator_text": f"🙋 {esc(person['name'])} откликнулся(ась) и записан(а) на «{esc(role_title)}» {human}.",
+        "curator_text": (
+            f"🙋 {esc(person['name'])} откликнулся(ась) и записан(а) на «{esc(role_title)}»"
+            f"{kind_note or ' (ответственный)'} {human}."
+        ),
         "curator_role": chosen_role,
     }
     return f"✅ Записал тебя: {role_title}{kind_note} на {human}! Уже добавил в пост.", plan
@@ -2338,7 +2379,7 @@ async def on_cant_pick(cb: CallbackQuery):
     if kind == "responsible":
         await _notify_team_safe(
             row["team_id"],
-            f"🔄 {esc(row['name'])} отменил(а) участие на «{esc(title)}» {human}. Слот свободен.",
+            f"🔄 {esc(row['name'])} отменил(а) участие как ответственный на «{esc(title)}» {human}. Слот свободен.",
             role=role_key,
         )
     if kind in ("responsible", "trainee") and "slot" in row.keys():
@@ -2392,7 +2433,7 @@ async def _handle_cant_serve(message: Message):
         if kind == "responsible":
             await _notify_team_safe(
                 row["team_id"],
-                f"🔄 {esc(row['name'])} не может на «{esc(title)}» {human}. Слот освобождён.",
+                f"🔄 {esc(row['name'])} не может как ответственный на «{esc(title)}» {human}. Слот освобождён.",
                 role=role_key,
             )
         if kind in ("responsible", "trainee") and "slot" in row.keys():

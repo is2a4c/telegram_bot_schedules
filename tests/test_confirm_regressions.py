@@ -380,5 +380,110 @@ class ConfirmRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cb.message.edits)
 
 
+class TraineeVsResponsibleNotifyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path_patch = patch.object(db, 'DB_PATH', str(Path(self.tmp.name) / 'test.db'))
+        self.path_patch.start()
+        db.init()
+        self.team = db.create_team('Медиа')
+        self.role = db.add_role(self.team, '🎬', 'Режиссура', 1, key='directing')
+        db.set_team_curator(self.team, 900)
+        self.roma = db.add_person_by_tg_id(self.team, 104)
+        db.rename(self.roma, 'Рома')
+        db.set_skill(self.roma, self.role, 'trainee')
+        self.angelika = db.add_person_by_tg_id(self.team, 105)
+        db.rename(self.angelika, 'Анжелика')
+        db.set_skill(self.angelika, self.role, 'responsible')
+        self.iso = (local_now().date() + timedelta(days=4)).isoformat()
+        self.sid = db.create_schedule(self.team, self.iso)
+        db.set_schedule_status(self.sid, 'polling')
+
+        self.sent = []
+
+        async def fake_send(chat_id, text, **kwargs):
+            self.sent.append((chat_id, text, kwargs))
+            return SimpleNamespace(message_id=700 + len(self.sent))
+
+        self.patches = [
+            patch.object(app.bot, 'send_message', side_effect=fake_send),
+            patch.object(app.bot, 'edit_message_text', new=AsyncMock()),
+            patch.object(app.bot, 'delete_message', new=AsyncMock()),
+            patch.object(app.bot, 'edit_message_reply_markup', new=AsyncMock()),
+            patch.object(assignments, 'sending_allowed', return_value=True),
+            patch.object(config, 'ADMINS', {900}),
+        ]
+        for p in self.patches:
+            p.start()
+        for name in ('answer_lock', '_question_lock', '_poll_lock', '_replacement_lock'):
+            setattr(assignments, name, asyncio.Lock())
+
+    async def asyncTearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.path_patch.stop()
+        self.tmp.cleanup()
+
+    def _curator_texts(self):
+        return [t for c, t, _ in self.sent if c == 900]
+
+    async def test_trainee_confirm_is_marked_as_trainee_and_responsible_gap_is_explicit(self):
+        db.put_assignment(self.sid, self.role, 0, self.angelika, 'pending', kind='responsible')
+        db.put_assignment(self.sid, self.role, 0, self.roma, 'pending', kind='trainee')
+        t_row = next(a for a in db.assignments_of(self.sid) if a['kind'] == 'trainee')
+
+        await assignments.on_answer(FakeCb(104, f'ans:{t_row["id"]}:yes'))
+
+        texts = self._curator_texts()
+        self.assertEqual(len(texts), 1)
+        self.assertIn('стажёр', texts[0].lower())
+        self.assertIn('Рома', texts[0])
+        self.assertIn('Ответственный', texts[0])
+        self.assertIn('не подтверждён', texts[0])
+        self.assertNotIn('(ответственный)', texts[0])
+
+    async def test_responsible_confirm_is_marked_as_responsible(self):
+        db.put_assignment(self.sid, self.role, 0, self.angelika, 'pending', kind='responsible')
+        r_row = next(a for a in db.assignments_of(self.sid) if a['kind'] == 'responsible')
+
+        await assignments.on_answer(FakeCb(105, f'ans:{r_row["id"]}:yes'))
+
+        texts = self._curator_texts()
+        self.assertEqual(len(texts), 1)
+        self.assertIn('ответственный', texts[0].lower())
+        self.assertIn('Анжелика', texts[0])
+        self.assertNotIn('стаж', texts[0].lower())
+
+    async def test_decline_after_trainee_confirmed_alert_names_responsible_slot_and_trainee(self):
+        db.put_assignment(self.sid, self.role, 0, self.angelika, 'confirmed', kind='responsible')
+        db.put_assignment(self.sid, self.role, 0, self.roma, 'confirmed', kind='trainee')
+        r_row = next(a for a in db.assignments_of(self.sid) if a['kind'] == 'responsible')
+
+        await assignments.on_answer(FakeCb(105, f'ans:{r_row["id"]}:no'))
+
+        texts = self._curator_texts()
+        self.assertTrue(any('Анжелика' in t and 'ответственн' in t.lower() for t in texts))
+        alarms = [t for t in texts if t.startswith('🚨')]
+        self.assertEqual(len(alarms), 1)
+        self.assertIn('ответственного', alarms[0])
+        self.assertIn('Рома', alarms[0])
+        self.assertIn('стажёр', alarms[0].lower())
+        # Стажёрский слот остаётся подтверждённым — поиск ответственного не трогает стажёра
+        t_row = next(a for a in db.assignments_of(self.sid) if a['kind'] == 'trainee')
+        self.assertEqual(t_row['person_id'], self.roma)
+        self.assertEqual(t_row['status'], 'confirmed')
+
+    async def test_trainee_decline_without_replacement_sends_no_red_alarm(self):
+        db.put_assignment(self.sid, self.role, 0, self.roma, 'pending', kind='trainee')
+        t_row = next(a for a in db.assignments_of(self.sid) if a['kind'] == 'trainee')
+
+        await assignments.on_answer(FakeCb(104, f'ans:{t_row["id"]}:no'))
+
+        texts = self._curator_texts()
+        self.assertFalse(any(t.startswith('🚨') for t in texts))
+        self.assertTrue(any('стажёр' in t.lower() and 'Рома' in t for t in texts))
+        self.assertTrue(any('без стажёра' in t for t in texts))
+
+
 if __name__ == '__main__':
     unittest.main()
