@@ -98,7 +98,7 @@ def card_text(team_id: int, iso: str, full: bool = True) -> str:
         lead_text = ", ".join(
             f"{esc(a['name']) if a['person_id'] else '— пусто —'}{mark(a)}" for a in leads
         )
-        line = f"{esc(role.emoji)} {esc(role.title)}: {lead_text}"
+        line = f"<b>{esc(role.emoji)} {esc(role.title)}</b>: {lead_text}"
         if trainees:
             line += " · 🌱 " + ", ".join(esc(a["name"]) for a in trainees)
         body_lines.append(line)
