@@ -195,6 +195,25 @@ class IndependentCleaningTests(unittest.TestCase):
         self.assertIn('<a href="tg://user?id=123">Аня &lt;&amp;&gt;</a>', text)
         self.assertIn('⏳', text)
 
+    def test_tg_render_uses_html_markup_and_single_blank_before_description(self):
+        sid = db.create_schedule(self.team, self.iso)
+        db.put_assignment(sid, self.sound, 0, self.lead, 'confirmed')
+        db.put_assignment(sid, self.support, 0, self.lead, 'pending')
+        db.put_assignment(sid, self.support, 1, self.free, 'pending')
+        db.set_schedule_description(sid, 'Детали & <важно>')
+
+        html_text = scheduler.render(sid, draft=False, mentions=True)
+        self.assertTrue(html_text.startswith('<b>РАСПИСАНИЕ · '))
+        self.assertIn('<b>🎧 Звук</b> • ', html_text)
+        self.assertIn('<b>🧺 Поддержка</b>:', html_text)
+        self.assertIn('\n\nДетали &amp; &lt;важно&gt;', html_text)
+        self.assertNotIn('\n\n\n', html_text)
+
+        plain_text = scheduler.render(sid, draft=False)
+        self.assertNotIn('<b>', plain_text)
+        self.assertIn('\n\nДетали & <важно>', plain_text)
+        self.assertNotIn('\n\n\n', plain_text)
+
 
 class PublicationWithoutAutoConfirmTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
