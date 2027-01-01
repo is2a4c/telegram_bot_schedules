@@ -831,6 +831,8 @@ def render(schedule_id: int, draft: bool = False, mentions: bool = False) -> str
     header = f"РАСПИСАНИЕ · {human_date(sched['date'])}"
     if start:
         header += f" · {start}"
+    if mentions:
+        header = f"<b>{header}</b>"
     lines = [header, ""]
     by_role: dict = {}
     for row in rows:
@@ -839,6 +841,11 @@ def render(schedule_id: int, draft: bool = False, mentions: bool = False) -> str
         role_title = html.escape(role.title, quote=False) if mentions else role.title
         role_plural = html.escape(role.plural, quote=False) if mentions else role.plural
         role_emoji = html.escape(role.emoji or "", quote=False) if mentions else (role.emoji or "")
+        role_head = f"{role_emoji} {role_title}"
+        role_head_plural = f"{role_emoji} {role_plural}"
+        if mentions:
+            role_head = f"<b>{role_head}</b>"
+            role_head_plural = f"<b>{role_head_plural}</b>"
         items = sorted(
             by_role.get(role.key, []), key=lambda r: (r["kind"] != "responsible", r["slot"])
         )
@@ -848,9 +855,9 @@ def render(schedule_id: int, draft: bool = False, mentions: bool = False) -> str
             continue
         if len(leads) == 1 and role.slots == 1:
             a = leads[0]
-            lines.append(f"{role_emoji} {role_title} • {_who(a, mentions)}{_status_mark(a)}")
+            lines.append(f"{role_head} • {_who(a, mentions)}{_status_mark(a)}")
         else:
-            lines.append(f"{role_emoji} {role_plural}:")
+            lines.append(f"{role_head_plural}:")
             for a in leads:
                 lines.append(f"  • {_who(a, mentions)}{_status_mark(a)}")
         for a in trainees:
@@ -858,7 +865,8 @@ def render(schedule_id: int, draft: bool = False, mentions: bool = False) -> str
         lines.append("")
 
     if sched["description"]:
-        lines.extend(["", html.escape(sched["description"], quote=False) if mentions else sched["description"]])
+        description = html.escape(sched["description"], quote=False) if mentions else sched["description"]
+        lines.append(description)
     return _limit_post_lines(lines, mentions)
 
 def _status_mark(a, draft: bool = True) -> str:

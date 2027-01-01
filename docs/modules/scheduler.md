@@ -30,7 +30,8 @@
 - `service_started`, `parse_date`, `human_date`, `role_display`, `services_word`,
   `missed_services_text`.
 - `render(schedule_id, draft=False, mentions=False)` — текст поста: `draft=True` для
-  черновика/карточки, `mentions=True` для HTML-упоминаний `tg://user?id=...` в Telegram.
+  черновика/карточки, `mentions=True` для Telegram-версии с HTML-разметкой (жирные заголовок
+  и названия ролей) и упоминаниями `tg://user?id=...`.
 - `service_sheet_text(schedule_id)` — автообновляемый «📊 Лист служения»: кто стоит
   в роли (🔵), кто свободен (🟢), отказы, пропуски, серии и месячная нагрузка.
 - `promotion_hints`, `learned_summary` — подсказки о стажёрах на повышение и сводка

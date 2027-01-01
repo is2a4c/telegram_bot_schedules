@@ -96,7 +96,8 @@ class ScheduleSecurityTests(unittest.IsolatedAsyncioTestCase):
         html_text = scheduler.render(sid, mentions=True)
         self.assertIn('&lt;b&gt; Звук &lt;u&gt;', html_text)
         self.assertIn('Описание &lt;script&gt; &amp;', html_text)
-        self.assertNotIn('<b>', html_text)
+        self.assertNotIn('<u>', html_text)
+        self.assertNotIn('<script>', html_text)
 
         plain_text = scheduler.render(sid, mentions=False)
         self.assertIn('<b> Звук <u>', plain_text)
