@@ -146,8 +146,10 @@ class UiSimplificationTests(unittest.IsolatedAsyncioTestCase):
         db.put_assignment(sid, self.words, 1, self.p3, 'pending', kind='trainee')
 
         text = schedules_handler.card_text(self.team, self.iso)
-        self.assertEqual(text.count('<b>'), 1)
-        self.assertEqual(text.count('</b>'), 1)
+        self.assertEqual(text.count('<b>'), 3)
+        self.assertEqual(text.count('</b>'), 3)
+        self.assertIn('<b>🎧 Звук</b>: Аня ✅, — пусто —', text)
+        self.assertIn('<b>🎤 Слово</b>: Боря ⏳ · 🌱 Вера', text)
         for forbidden in ('Статус:', '✅ подтвердил ·', 'Люди без лички', 'Могу участвовать', 'личку'):
             self.assertNotIn(forbidden, text)
         self.assertNotIn('↳', text.replace('Вера', ''))
